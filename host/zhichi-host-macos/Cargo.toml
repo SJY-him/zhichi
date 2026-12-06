@@ -1,0 +1,8 @@
+[package]
+name = "zhichi-host-macos"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zhichi-host-core = { path = "../zhichi-host-core" }
+zhichi-proto = { path = "../zhichi-proto" }

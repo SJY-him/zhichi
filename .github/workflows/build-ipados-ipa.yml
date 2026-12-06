@@ -1,0 +1,53 @@
+name: Build Zhichi iPadOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'clients/ipad/**'
+      - '.github/workflows/build-ipados-ipa.yml'
+
+jobs:
+  build-ipados-ipa:
+    name: Build Unsigned Zhichi iPadOS IPA
+    runs-on: macos-15
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: clients/ipad
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        working-directory: clients/ipad
+        run: |
+          xcodebuild \
+            -project Zhichi.xcodeproj \
+            -scheme Zhichi \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package Zhichi-iPadOS.ipa
+        working-directory: clients/ipad
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -r build/DerivedData/Build/Products/Release-iphoneos/Zhichi.app build/ipa/Payload/
+          cd build/ipa
+          zip -r Zhichi-iPadOS.ipa Payload
+
+      - name: Upload Zhichi-iPadOS.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zhichi-iPadOS-IPA
+          path: clients/ipad/build/ipa/Zhichi-iPadOS.ipa
+          retention-days: 14

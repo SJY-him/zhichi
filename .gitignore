@@ -1,0 +1,17 @@
+# Rust
+/host/target/
+**/*.rs.bk
+
+# Xcode / iPadOS
+clients/ipad/*.xcodeproj/
+clients/ipad/build/
+*.ipa
+*.xcarchive
+.DS_Store
+
+# Local configs / logs / binaries
+*.log
+*.exe
+*.dll
+zhichi-host.toml
+dist/

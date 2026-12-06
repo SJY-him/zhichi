@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "zhichi-proto",
+    "zhichi-host-core",
+    "zhichi-host-win",
+    "zhichi-host-macos",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0.98"
+bytes = "1.11.1"
+env_logger = "0.11.6"
+hmac = "0.12.1"
+log = "0.4.22"
+rand = "0.8.5"
+serde = { version = "1.0.228", features = ["derive"] }
+sha2 = "0.10.8"
+tokio = { version = "1.44.2", features = ["full"] }
+toml = "0.8.2"

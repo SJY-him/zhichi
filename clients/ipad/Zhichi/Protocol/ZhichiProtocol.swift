@@ -1,0 +1,362 @@
+import CryptoKit
+import Foundation
+
+enum ZhichiProto {
+    static let version: UInt16 = 1
+    static let maxFrameLen: Int = 16 * 1024 * 1024
+    static let udpMagicBind: UInt8 = 0xF0
+    static let udpMagicVideoChunk: UInt8 = 0xF1
+    static let udpVideoHeaderLen: Int = 27
+    static let videoFlagKeyframe: UInt8 = 0x01
+
+    enum HostOs: UInt8 {
+        case windows = 1
+        case macOS = 2
+    }
+
+    enum VideoCodec: UInt8, Codable, CaseIterable, Identifiable {
+        case h265 = 1
+        case h264 = 2
+
+        var id: UInt8 { rawValue }
+        var label: String {
+            switch self {
+            case .h265: return "H.265"
+            case .h264: return "H.264"
+            }
+        }
+    }
+
+    enum MouseButton: UInt8 {
+        case left = 1
+        case right = 2
+        case middle = 3
+        case back = 4
+        case forward = 5
+    }
+
+    enum TouchPhase: UInt8 {
+        case down = 0
+        case move = 1
+        case up = 2
+        case cancel = 3
+    }
+
+    enum VideoControlAction: UInt8 {
+        case requestKeyFrame = 1
+        case updateConfig = 2
+        case setTransportTcp = 3
+        case setTransportUdp = 4
+    }
+
+    static func computeAuthHMAC(secret: String, nonce: Data) -> Data {
+        let key = SymmetricKey(data: Data(secret.utf8))
+        var hmac = HMAC<SHA256>(key: key)
+        hmac.update(data: Data("zhichi-v1".utf8))
+        hmac.update(data: nonce)
+        return Data(hmac.finalize())
+    }
+
+    static func makeUdpBindPacket(sessionToken: UInt64) -> Data {
+        var data = Data(capacity: 9)
+        data.append(udpMagicBind)
+        data.appendBE(sessionToken)
+        return data
+    }
+}
+
+enum ControlMessage {
+    case authChallenge(version: UInt16, nonce: Data, hostOs: ZhichiProto.HostOs, width: UInt16, height: UInt16)
+    case authResponse(hmac: Data, clientUdpPort: UInt16, preferCodec: ZhichiProto.VideoCodec, targetFps: UInt8, bitrateKbps: UInt32)
+    case authResult(ok: Bool, serverUdpPort: UInt16, codec: ZhichiProto.VideoCodec, width: UInt16, height: UInt16, sessionToken: UInt64)
+    case ping(clientTsUs: UInt64)
+    case pong(clientTsUs: UInt64, serverTsUs: UInt64)
+    case videoControl(action: ZhichiProto.VideoControlAction, codec: ZhichiProto.VideoCodec, fps: UInt8, bitrateKbps: UInt32)
+    case videoFrameTcp(frameId: UInt32, codec: ZhichiProto.VideoCodec, flags: UInt8, ptsUs: UInt64, data: Data)
+    case mouseMoveRelative(dx: Int16, dy: Int16)
+    case mouseMoveAbsolute(x: Int32, y: Int32)
+    case mouseButton(button: ZhichiProto.MouseButton, down: Bool)
+    case mouseWheel(dx: Int16, dy: Int16)
+    case keyEvent(usbHid: UInt16, down: Bool)
+    case touchEvent(slot: UInt8, phase: ZhichiProto.TouchPhase, x: Int32, y: Int32)
+    case penEvent(phase: ZhichiProto.TouchPhase, flags: UInt8, x: Int32, y: Int32, pressure: UInt16)
+    case cursorState(visible: Bool, x: Int32, y: Int32)
+    case queryTextCaret
+    case textCaretRect(valid: Bool, left: Int32, top: Int32, right: Int32, bottom: Int32)
+    case clipboardText(String)
+    case setPrivacyMode(enabled: Bool)
+    case privacyModeState(enabled: Bool, code: UInt8)
+
+    func encodeFramed() -> Data {
+        var body = Data()
+        switch self {
+        case let .authResponse(hmac, clientUdpPort, preferCodec, targetFps, bitrateKbps):
+            body.append(0x02)
+            body.append(hmac)
+            body.appendBE(clientUdpPort)
+            body.append(preferCodec.rawValue)
+            body.append(targetFps)
+            body.appendBE(bitrateKbps)
+        case let .ping(clientTsUs):
+            body.append(0x04)
+            body.appendBE(clientTsUs)
+        case let .videoControl(action, codec, fps, bitrateKbps):
+            body.append(0x10)
+            body.append(action.rawValue)
+            body.append(codec.rawValue)
+            body.append(fps)
+            body.appendBE(bitrateKbps)
+        case let .mouseMoveRelative(dx, dy):
+            body.append(0x20)
+            body.appendBE(dx)
+            body.appendBE(dy)
+        case let .mouseMoveAbsolute(x, y):
+            body.append(0x21)
+            body.appendBE(x)
+            body.appendBE(y)
+        case let .mouseButton(button, down):
+            body.append(0x22)
+            body.append(button.rawValue)
+            body.append(down ? 1 : 0)
+        case let .mouseWheel(dx, dy):
+            body.append(0x23)
+            body.appendBE(dx)
+            body.appendBE(dy)
+        case let .keyEvent(usbHid, down):
+            body.append(0x24)
+            body.appendBE(usbHid)
+            body.append(down ? 1 : 0)
+        case let .touchEvent(slot, phase, x, y):
+            body.append(0x25)
+            body.append(slot)
+            body.append(phase.rawValue)
+            body.appendBE(x)
+            body.appendBE(y)
+        case let .penEvent(phase, flags, x, y, pressure):
+            body.append(0x26)
+            body.append(phase.rawValue)
+            body.append(flags)
+            body.appendBE(x)
+            body.appendBE(y)
+            body.appendBE(pressure)
+        case .queryTextCaret:
+            body.append(0x31)
+        case let .clipboardText(text):
+            body.append(0x40)
+            body.append(Data(text.utf8))
+        case let .setPrivacyMode(enabled):
+            body.append(0x41)
+            body.append(enabled ? 1 : 0)
+        default:
+            break
+        }
+        var frame = Data(capacity: 4 + body.count)
+        frame.appendBE(UInt32(body.count))
+        frame.append(body)
+        return frame
+    }
+
+    static func decode(payload: Data) -> ControlMessage? {
+        guard !payload.isEmpty else { return nil }
+        var r = ByteReader(payload)
+        guard let type = r.readU8() else { return nil }
+        switch type {
+        case 0x01:
+            guard let ver = r.readU16(),
+                  let nonce = r.readBytes(32),
+                  let osRaw = r.readU8(),
+                  let os = ZhichiProto.HostOs(rawValue: osRaw),
+                  let w = r.readU16(),
+                  let h = r.readU16() else { return nil }
+            return .authChallenge(version: ver, nonce: nonce, hostOs: os, width: w, height: h)
+        case 0x03:
+            guard let ok = r.readU8(),
+                  let udpPort = r.readU16(),
+                  let codecRaw = r.readU8(),
+                  let codec = ZhichiProto.VideoCodec(rawValue: codecRaw),
+                  let w = r.readU16(),
+                  let h = r.readU16(),
+                  let tok = r.readU64() else { return nil }
+            return .authResult(ok: ok != 0, serverUdpPort: udpPort, codec: codec, width: w, height: h, sessionToken: tok)
+        case 0x05:
+            guard let c = r.readU64(), let s = r.readU64() else { return nil }
+            return .pong(clientTsUs: c, serverTsUs: s)
+        case 0x11:
+            guard let fid = r.readU32(),
+                  let codecRaw = r.readU8(),
+                  let codec = ZhichiProto.VideoCodec(rawValue: codecRaw),
+                  let flags = r.readU8(),
+                  let pts = r.readU64() else { return nil }
+            return .videoFrameTcp(frameId: fid, codec: codec, flags: flags, ptsUs: pts, data: r.readRemaining())
+        case 0x30:
+            guard let vis = r.readU8(),
+                  let x = r.readI32(),
+                  let y = r.readI32() else { return nil }
+            return .cursorState(visible: vis != 0, x: x, y: y)
+        case 0x32:
+            guard let valid = r.readU8(),
+                  let l = r.readI32(),
+                  let t = r.readI32(),
+                  let ri = r.readI32(),
+                  let b = r.readI32() else { return nil }
+            return .textCaretRect(valid: valid != 0, left: l, top: t, right: ri, bottom: b)
+        case 0x40:
+            let str = String(data: r.readRemaining(), encoding: .utf8) ?? ""
+            return .clipboardText(str)
+        case 0x42:
+            guard let en = r.readU8(), let code = r.readU8() else { return nil }
+            return .privacyModeState(enabled: en != 0, code: code)
+        default:
+            return nil
+        }
+    }
+}
+
+/// Zero-queue UDP video frame reassembler: drops incomplete older frames immediately
+/// and signals keyframe request on gap.
+final class UdpVideoAssembler {
+    private var currentFrameId: UInt32 = 0
+    private var expectedCount: Int = 0
+    private var receivedCount: Int = 0
+    private var chunks: [Data?] = []
+    private var codec: ZhichiProto.VideoCodec = .h265
+    private var flags: UInt8 = 0
+    private var ptsUs: UInt64 = 0
+    private var lastDeliveredFrameId: UInt32 = 0
+
+    struct AssembledFrame {
+        let frameId: UInt32
+        let codec: ZhichiProto.VideoCodec
+        let isKeyframe: Bool
+        let ptsUs: UInt64
+        let data: Data
+    }
+
+    func push(datagram: Data, expectedToken: UInt64, onDrop: () -> Void) -> AssembledFrame? {
+        guard datagram.count > ZhichiProto.udpVideoHeaderLen else { return nil }
+        var r = ByteReader(datagram)
+        guard r.readU8() == ZhichiProto.udpMagicVideoChunk,
+              let token = r.readU64(), token == expectedToken,
+              let frameId = r.readU32(),
+              let idx = r.readU16(),
+              let cnt = r.readU16(), cnt > 0, idx < cnt,
+              let codecRaw = r.readU8(),
+              let codec = ZhichiProto.VideoCodec(rawValue: codecRaw),
+              let flags = r.readU8(),
+              let ptsUs = r.readU64() else { return nil }
+
+        let payload = r.readRemaining()
+        if frameId < lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 10000 {
+            return nil
+        }
+
+        if frameId != currentFrameId {
+            if currentFrameId != 0 && receivedCount < expectedCount {
+                onDrop()
+            }
+            currentFrameId = frameId
+            expectedCount = Int(cnt)
+            receivedCount = 0
+            chunks = Array(repeating: nil, count: expectedCount)
+            self.codec = codec
+            self.flags = flags
+            self.ptsUs = ptsUs
+        }
+
+        let i = Int(idx)
+        if i < chunks.count && chunks[i] == nil {
+            chunks[i] = payload
+            receivedCount += 1
+        }
+
+        if receivedCount == expectedCount {
+            var totalLen = 0
+            for c in chunks { totalLen += c?.count ?? 0 }
+            var full = Data(capacity: totalLen)
+            for c in chunks {
+                if let c { full.append(c) }
+            }
+            lastDeliveredFrameId = frameId
+            expectedCount = 0
+            receivedCount = 0
+            chunks.removeAll(keepingCapacity: true)
+            return AssembledFrame(
+                frameId: frameId,
+                codec: self.codec,
+                isKeyframe: (self.flags & ZhichiProto.videoFlagKeyframe) != 0,
+                ptsUs: self.ptsUs,
+                data: full
+            )
+        }
+        return nil
+    }
+}
+
+private struct ByteReader {
+    private let data: Data
+    private var offset: Int
+
+    init(_ data: Data) {
+        self.data = data
+        self.offset = data.startIndex
+    }
+
+    mutating func readU8() -> UInt8? {
+        guard offset < data.endIndex else { return nil }
+        let v = data[offset]
+        offset += 1
+        return v
+    }
+
+    mutating func readU16() -> UInt16? {
+        guard offset + 2 <= data.endIndex else { return nil }
+        let v = (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+        offset += 2
+        return v
+    }
+
+    mutating func readU32() -> UInt32? {
+        guard offset + 4 <= data.endIndex else { return nil }
+        let v = (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+        offset += 4
+        return v
+    }
+
+    mutating func readI32() -> Int32? {
+        guard let u = readU32() else { return nil }
+        return Int32(bitPattern: u)
+    }
+
+    mutating func readU64() -> UInt64? {
+        guard offset + 8 <= data.endIndex else { return nil }
+        var v: UInt64 = 0
+        for i in 0..<8 {
+            v = (v << 8) | UInt64(data[offset + i])
+        }
+        offset += 8
+        return v
+    }
+
+    mutating func readBytes(_ count: Int) -> Data? {
+        guard offset + count <= data.endIndex else { return nil }
+        let slice = data.subdata(in: offset..<(offset + count))
+        offset += count
+        return slice
+    }
+
+    mutating func readRemaining() -> Data {
+        let slice = data.subdata(in: offset..<data.endIndex)
+        offset = data.endIndex
+        return slice
+    }
+}
+
+private extension Data {
+    mutating func appendBE<T: FixedWidthInteger>(_ value: T) {
+        var be = value.bigEndian
+        Swift.withUnsafeBytes(of: &be) { append(contentsOf: $0) }
+    }
+}

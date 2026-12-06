@@ -1,0 +1,311 @@
+import CoreVideo
+import Foundation
+import Network
+import Combine
+
+/// Manages a live Zhichi remote session over EasyTier / LAN direct IP:
+/// - TCP (`noDelay = true`) control & input channel with HMAC-SHA256 auth
+/// - UDP zero-head-of-line video channel (with automatic TCP fallback)
+final class ZhichiSession: ObservableObject {
+    enum ConnectionState: Equatable {
+        case disconnected
+        case connecting
+        case authenticating
+        case connected
+        case failed(String)
+    }
+
+    @Published private(set) var state: ConnectionState = .disconnected
+    @Published private(set) var remoteSize: CGSize = CGSize(width: 2560, height: 1600)
+    @Published private(set) var activeCodec: ZhichiProto.VideoCodec = .h265
+    @Published private(set) var useTcpVideo: Bool = false
+    @Published private(set) var rttMs: Int = 0
+    @Published private(set) var fps: Int = 0
+    @Published private(set) var cursorVisible: Bool = true
+    @Published private(set) var cursorPosition: CGPoint = .zero
+    @Published private(set) var hostOs: ZhichiProto.HostOs = .windows
+
+    let decoder = VideoDecoder()
+    var onTextCaretRect: ((CGRect?) -> Void)?
+
+    private let queue = DispatchQueue(label: "com.zhichi.session.net", qos: .userInteractive)
+    private var tcpConn: NWConnection?
+    private var udpConn: NWConnection?
+    private var readBuffer = Data()
+    private var sessionToken: UInt64 = 0
+    private var hostProfile: HostProfile?
+    private let udpAssembler = UdpVideoAssembler()
+
+    private var pingTimer: DispatchSourceTimer?
+    private var fpsTimer: DispatchSourceTimer?
+    private var framesThisSecond: Int = 0
+    private var lastKeyframeRequestAt: Date = .distantPast
+
+    func connect(to profile: HostProfile) {
+        disconnect()
+        hostProfile = profile
+        DispatchQueue.main.async {
+            self.state = .connecting
+            self.activeCodec = profile.preferCodec
+        }
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+
+        guard let port = NWEndpoint.Port(rawValue: profile.port) else {
+            DispatchQueue.main.async { self.state = .failed("端口无效") }
+            return
+        }
+
+        let conn = NWConnection(host: NWEndpoint.Host(profile.host), port: port, using: params)
+        tcpConn = conn
+        readBuffer.removeAll(keepingCapacity: true)
+
+        conn.stateUpdateHandler = { [weak self] newState in
+            guard let self else { return }
+            switch newState {
+            case .ready:
+                DispatchQueue.main.async { self.state = .authenticating }
+                self.startTcpReceiveLoop()
+            case .failed(let err):
+                DispatchQueue.main.async { self.state = .failed(err.localizedDescription) }
+                self.cleanupConnections()
+            case .cancelled:
+                DispatchQueue.main.async {
+                    if case .failed = self.state { return }
+                    self.state = .disconnected
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    func disconnect() {
+        queue.async { [weak self] in
+            self?.cleanupConnections()
+            DispatchQueue.main.async {
+                self?.state = .disconnected
+                self?.fps = 0
+                self?.rttMs = 0
+            }
+        }
+    }
+
+    private func cleanupConnections() {
+        pingTimer?.cancel()
+        pingTimer = nil
+        fpsTimer?.cancel()
+        fpsTimer = nil
+        tcpConn?.cancel()
+        tcpConn = nil
+        udpConn?.cancel()
+        udpConn = nil
+        sessionToken = 0
+        readBuffer.removeAll(keepingCapacity: false)
+        decoder.invalidate()
+    }
+
+    func send(_ message: ControlMessage) {
+        let data = message.encodeFramed()
+        queue.async { [weak self] in
+            self?.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func requestKeyFrame() {
+        let now = Date()
+        guard now.timeIntervalSince(lastKeyframeRequestAt) > 0.25 else { return }
+        lastKeyframeRequestAt = now
+        let fpsVal = UInt8(hostProfile?.targetFps ?? 60)
+        let brVal = UInt32(hostProfile?.bitrateMbps ?? 20) * 1000
+        send(.videoControl(action: .requestKeyFrame, codec: activeCodec, fps: fpsVal, bitrateKbps: brVal))
+    }
+
+    func updateVideoConfig(fps: Int, bitrateMbps: Int) {
+        let clampedFps = UInt8(max(15, min(120, fps)))
+        let clampedBr = UInt32(max(2, min(80, bitrateMbps))) * 1000
+        send(.videoControl(action: .updateConfig, codec: activeCodec, fps: clampedFps, bitrateKbps: clampedBr))
+    }
+
+    func setTcpVideoMode(_ enabled: Bool) {
+        DispatchQueue.main.async { self.useTcpVideo = enabled }
+        let action: ZhichiProto.VideoControlAction = enabled ? .setTransportTcp : .setTransportUdp
+        send(.videoControl(action: action, codec: activeCodec, fps: 0, bitrateKbps: 0))
+    }
+
+    private func startTcpReceiveLoop() {
+        tcpConn?.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.readBuffer.append(data)
+                self.drainTcpFrames()
+            }
+            if isComplete || error != nil {
+                DispatchQueue.main.async {
+                    if self.state == .connected || self.state == .authenticating {
+                        self.state = .failed(error?.localizedDescription ?? "连接已断开")
+                    }
+                }
+                self.cleanupConnections()
+                return
+            }
+            self.startTcpReceiveLoop()
+        }
+    }
+
+    private func drainTcpFrames() {
+        while readBuffer.count >= 4 {
+            let b0 = UInt32(readBuffer[readBuffer.startIndex])
+            let b1 = UInt32(readBuffer[readBuffer.startIndex + 1])
+            let b2 = UInt32(readBuffer[readBuffer.startIndex + 2])
+            let b3 = UInt32(readBuffer[readBuffer.startIndex + 3])
+            let len = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            guard len > 0 && len <= ZhichiProto.maxFrameLen else {
+                cleanupConnections()
+                return
+            }
+            guard readBuffer.count >= 4 + len else { break }
+            let payload = readBuffer.subdata(in: (readBuffer.startIndex + 4)..<(readBuffer.startIndex + 4 + len))
+            readBuffer.removeFirst(4 + len)
+            if let msg = ControlMessage.decode(payload: payload) {
+                handleControlMessage(msg)
+            }
+        }
+    }
+
+    private func handleControlMessage(_ msg: ControlMessage) {
+        switch msg {
+        case let .authChallenge(_, nonce, os, w, h):
+            guard let profile = hostProfile else { return }
+            let hmac = ZhichiProto.computeAuthHMAC(secret: profile.secret, nonce: nonce)
+            let fpsVal = UInt8(max(15, min(120, profile.targetFps)))
+            let brVal = UInt32(max(2, min(80, profile.bitrateMbps))) * 1000
+            DispatchQueue.main.async {
+                self.hostOs = os
+                self.remoteSize = CGSize(width: Int(w), height: Int(h))
+            }
+            send(.authResponse(
+                hmac: hmac,
+                clientUdpPort: 0,
+                preferCodec: profile.preferCodec,
+                targetFps: fpsVal,
+                bitrateKbps: brVal
+            ))
+
+        case let .authResult(ok, serverUdpPort, codec, w, h, token):
+            guard ok else {
+                DispatchQueue.main.async { self.state = .failed("口令认证失败") }
+                cleanupConnections()
+                return
+            }
+            sessionToken = token
+            DispatchQueue.main.async {
+                self.activeCodec = codec
+                self.remoteSize = CGSize(width: Int(w), height: Int(h))
+                self.state = .connected
+            }
+            startUdpMediaChannel(serverUdpPort: serverUdpPort, token: token)
+            startTimers()
+
+        case let .pong(clientTsUs, _):
+            let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+            if nowUs >= clientTsUs {
+                let rtt = Int((nowUs - clientTsUs) / 1000)
+                DispatchQueue.main.async { self.rttMs = rtt }
+            }
+
+        case let .videoFrameTcp(_, codec, _, _, data):
+            framesThisSecond += 1
+            decoder.decode(annexB: data, codec: codec)
+
+        case let .cursorState(visible, x, y):
+            DispatchQueue.main.async {
+                self.cursorVisible = visible
+                self.cursorPosition = CGPoint(x: Int(x), y: Int(y))
+            }
+
+        case let .textCaretRect(valid, l, t, r, b):
+            let rect: CGRect? = valid
+                ? CGRect(x: Int(l), y: Int(t), width: max(2, Int(r - l)), height: max(12, Int(b - t)))
+                : nil
+            DispatchQueue.main.async {
+                self.onTextCaretRect?(rect)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func startUdpMediaChannel(serverUdpPort: UInt16, token: UInt64) {
+        guard let profile = hostProfile,
+              let port = NWEndpoint.Port(rawValue: serverUdpPort) else { return }
+
+        let conn = NWConnection(host: NWEndpoint.Host(profile.host), port: port, using: .udp)
+        udpConn = conn
+        conn.stateUpdateHandler = { [weak self] st in
+            guard let self else { return }
+            if case .ready = st {
+                let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: token)
+                // Send 3 quick bind probes so host immediately learns our EasyTier/NAT UDP endpoint
+                for delayMs in [0, 80, 220] {
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                        self?.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
+                    }
+                }
+                self.startUdpReceiveLoop()
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func startUdpReceiveLoop() {
+        udpConn?.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                if let frame = self.udpAssembler.push(
+                    datagram: data,
+                    expectedToken: self.sessionToken,
+                    onDrop: { [weak self] in self?.requestKeyFrame() }
+                ) {
+                    self.framesThisSecond += 1
+                    self.decoder.decode(annexB: frame.data, codec: frame.codec)
+                }
+            }
+            if error == nil && self.udpConn != nil {
+                self.startUdpReceiveLoop()
+            }
+        }
+    }
+
+    private func startTimers() {
+        let pt = DispatchSource.makeTimerSource(queue: queue)
+        pt.schedule(deadline: .now() + 1, repeating: 2.0)
+        pt.setEventHandler { [weak self] in
+            guard let self else { return }
+            let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+            self.send(.ping(clientTsUs: nowUs))
+            if self.sessionToken != 0 && !self.useTcpVideo {
+                let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: self.sessionToken)
+                self.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
+            }
+        }
+        pt.resume()
+        pingTimer = pt
+
+        let ft = DispatchSource.makeTimerSource(queue: queue)
+        ft.schedule(deadline: .now() + 1, repeating: 1.0)
+        ft.setEventHandler { [weak self] in
+            guard let self else { return }
+            let count = self.framesThisSecond
+            self.framesThisSecond = 0
+            DispatchQueue.main.async { self.fps = count }
+        }
+        ft.resume()
+        fpsTimer = ft
+    }
+}
