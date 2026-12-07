@@ -597,6 +597,7 @@ impl WinInputEngine {
     }
 
     pub fn mouse_move_relative(&self, dx: i16, dy: i16) {
+        crate::service::sync_thread_to_input_desktop_throttled();
         if dx == 0 && dy == 0 {
             return;
         }
@@ -619,6 +620,7 @@ impl WinInputEngine {
     }
 
     pub fn mouse_move_absolute(&self, x: i32, y: i32) {
+        crate::service::sync_thread_to_input_desktop_throttled();
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -644,6 +646,7 @@ impl WinInputEngine {
     }
 
     pub fn mouse_button(&self, button: MouseButtonKind, down: bool) {
+        crate::service::sync_thread_to_input_desktop_throttled();
         let (flags, data) = match (button, down) {
             (MouseButtonKind::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButtonKind::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -675,6 +678,7 @@ impl WinInputEngine {
     }
 
     pub fn mouse_wheel(&self, dx: i16, dy: i16) {
+        crate::service::sync_thread_to_input_desktop_throttled();
         let mut inputs = Vec::with_capacity(2);
         if dy != 0 {
             inputs.push(INPUT {
@@ -714,6 +718,7 @@ impl WinInputEngine {
     }
 
     pub fn key_event(&self, usb_hid: u16, down: bool) {
+        crate::service::sync_thread_to_input_desktop_throttled();
         let mut pressed = self.pressed_keys.lock().unwrap();
         if down {
             pressed.insert(usb_hid);
@@ -755,6 +760,7 @@ impl WinInputEngine {
     }
 
     pub fn touch_event(&self, slot_u8: u8, phase: TouchPhase, x: i32, y: i32) {
+        crate::service::sync_thread_to_input_desktop_throttled();
         LAST_REMOTE_TOUCH_MS.store(now_unix_ms(), Ordering::Relaxed);
         let slot = (slot_u8 as usize).min(MAX_TOUCH_CONTACTS - 1);
         self.ensure_heartbeat();

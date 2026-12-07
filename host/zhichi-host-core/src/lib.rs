@@ -187,6 +187,27 @@ impl HostRuntimeState {
         Ok(updated)
     }
 
+    pub fn reload_from_disk(&self) -> Result<HostConfig> {
+        let loaded = HostConfig::load_or_create(&self.config_path)?;
+        {
+            let mut guard = self.config.lock().unwrap();
+            *guard = loaded.clone();
+        }
+        if let Some(fps_atom) = self.active_fps_override.lock().unwrap().as_ref() {
+            fps_atom.store(loaded.default_fps.clamp(15, 120), Ordering::Relaxed);
+        }
+        if let Some(br_atom) = self.active_bitrate_override.lock().unwrap().as_ref() {
+            br_atom.store(
+                loaded.default_bitrate_kbps.clamp(1_000, 80_000),
+                Ordering::Relaxed,
+            );
+        }
+        if let Some(kf_atom) = self.active_force_kf.lock().unwrap().as_ref() {
+            kf_atom.store(true, Ordering::Relaxed);
+        }
+        Ok(loaded)
+    }
+
     pub fn set_error(&self, err: Option<String>) {
         *self.last_error.lock().unwrap() = err;
     }
@@ -292,18 +313,63 @@ pub async fn run_server_with_state<P: HostPlatform>(
     state: Arc<HostRuntimeState>,
     platform: Arc<P>,
 ) -> Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    run_server_with_shutdown(state, platform, shutdown, notify).await
+}
+
+pub async fn run_server_with_shutdown<P: HostPlatform>(
+    state: Arc<HostRuntimeState>,
+    platform: Arc<P>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) -> Result<()> {
     let initial_cfg = state.config_snapshot();
     let tcp_addr = format!("{}:{}", initial_cfg.bind_addr, initial_cfg.tcp_port);
     let udp_addr = format!("{}:{}", initial_cfg.bind_addr, initial_cfg.udp_port);
 
-    let tcp_listener = TcpListener::bind(&tcp_addr)
-        .await
-        .with_context(|| format!("failed binding TCP {tcp_addr}"))?;
-    let udp_socket = Arc::new(
-        UdpSocket::bind(&udp_addr)
-            .await
-            .with_context(|| format!("failed binding UDP {udp_addr}"))?,
-    );
+    // Retry binding briefly to allow graceful port handoff between standalone GUI and Service worker
+    let mut tcp_listener_opt = None;
+    for attempt in 0..20 {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match TcpListener::bind(&tcp_addr).await {
+            Ok(l) => {
+                tcp_listener_opt = Some(l);
+                break;
+            }
+            Err(e) if attempt < 19 => {
+                log::debug!("Waiting for TCP {tcp_addr} ({e}), retry {}...", attempt + 1);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed binding TCP {tcp_addr}"));
+            }
+        }
+    }
+    let tcp_listener = tcp_listener_opt.unwrap();
+
+    let mut udp_socket_opt = None;
+    for attempt in 0..20 {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match UdpSocket::bind(&udp_addr).await {
+            Ok(s) => {
+                udp_socket_opt = Some(Arc::new(s));
+                break;
+            }
+            Err(e) if attempt < 19 => {
+                log::debug!("Waiting for UDP {udp_addr} ({e}), retry {}...", attempt + 1);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed binding UDP {udp_addr}"));
+            }
+        }
+    }
+    let udp_socket = udp_socket_opt.unwrap();
 
     let (w, h) = platform.display_size();
     state.display_width.store(w as u32, Ordering::Relaxed);
@@ -320,7 +386,7 @@ pub async fn run_server_with_state<P: HostPlatform>(
     let active_force_keyframe: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
     // Background UDP bind listener
-    {
+    let udp_bind_task = {
         let sock = udp_socket.clone();
         let token_ref = active_token.clone();
         let peer_ref = active_udp_peer.clone();
@@ -350,11 +416,18 @@ pub async fn run_server_with_state<P: HostPlatform>(
                     }
                 }
             }
-        });
-    }
+        })
+    };
 
     loop {
-        let (stream, peer_addr) = tcp_listener.accept().await?;
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let accepted = tokio::select! {
+            _ = shutdown_notify.notified() => break,
+            res = tcp_listener.accept() => res,
+        };
+        let (stream, peer_addr) = accepted?;
         let _ = stream.set_nodelay(true);
         log::info!("Incoming connection from {peer_addr}");
 
@@ -384,6 +457,11 @@ pub async fn run_server_with_state<P: HostPlatform>(
             }
         });
     }
+
+    udp_bind_task.abort();
+    state.listening.store(false, Ordering::Relaxed);
+    log::info!("Zhichi host server stopped cleanly");
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

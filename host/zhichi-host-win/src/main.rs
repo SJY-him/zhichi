@@ -5,14 +5,16 @@ mod caret;
 mod gui;
 mod hid;
 mod input;
+mod ipc;
 mod privacy;
+mod service;
 mod sysinfo;
 mod video;
 
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -22,8 +24,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use zhichi_host_core::{
-    run_server_with_state, CaretRect, CursorSnapshot, EncodedAudioPacket, EncodedVideoPacket,
-    HostConfig, HostPlatform, HostRuntimeState, VideoStreamConfig,
+    run_server_with_shutdown, run_server_with_state, CaretRect, CursorSnapshot, EncodedAudioPacket,
+    EncodedVideoPacket, HostConfig, HostPlatform, HostRuntimeState, VideoStreamConfig,
 };
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
 
@@ -134,6 +136,82 @@ impl HostPlatform for WindowsPlatform {
     }
 }
 
+struct ActiveEmbedded {
+    shutdown: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Manages the optional in-process server used when Windows Service Mode is OFF.
+/// Can be stopped cleanly in <50 ms when switching to Service Mode, and restarted when uninstalling.
+pub struct EmbeddedServerController {
+    runtime: Arc<HostRuntimeState>,
+    platform: Arc<WindowsPlatform>,
+    inner: Mutex<Option<ActiveEmbedded>>,
+}
+
+impl EmbeddedServerController {
+    fn new(runtime: Arc<HostRuntimeState>, platform: Arc<WindowsPlatform>) -> Self {
+        Self {
+            runtime,
+            platform,
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub fn start(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let st = self.runtime.clone();
+        let plat = self.platform.clone();
+        let sd = shutdown.clone();
+        let nf = notify.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("zhichi-server".into())
+            .spawn(move || {
+                match tokio::runtime::Runtime::new() {
+                    Ok(rt) => {
+                        if let Err(e) =
+                            rt.block_on(run_server_with_shutdown(st.clone(), plat, sd, nf))
+                        {
+                            log::error!("Zhichi standalone server exited: {e:#}");
+                            st.set_error(Some(format!("{e:#}")));
+                        }
+                    }
+                    Err(e) => {
+                        st.set_error(Some(format!("tokio runtime: {e:#}")));
+                    }
+                }
+            })
+            .ok();
+
+        *guard = Some(ActiveEmbedded {
+            shutdown,
+            notify,
+            handle,
+        });
+    }
+
+    pub fn stop(&self) {
+        let taken = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.take()
+        };
+        if let Some(mut active) = taken {
+            active.shutdown.store(true, Ordering::Relaxed);
+            active.notify.notify_waiters();
+            if let Some(h) = active.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 fn run_video_self_test() -> Result<()> {
     log::info!("Running 2-second DXGI + Media Foundation hardware encode self-test...");
     let stop = Arc::new(AtomicBool::new(false));
@@ -181,16 +259,97 @@ fn run_video_self_test() -> Result<()> {
     Ok(())
 }
 
+fn init_logging(log_filename: Option<&str>) {
+    let mut log_builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Some(name) = log_filename {
+        if let Some(log_path) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(name)))
+        {
+            if let Ok(file) = std::fs::File::create(&log_path) {
+                log_builder.target(env_logger::Target::Pipe(Box::new(file)));
+            }
+        }
+    }
+    log_builder.init();
+}
+
+fn config_file_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("zhichi-host.toml")))
+        .unwrap_or_else(|| PathBuf::from("zhichi-host.toml"))
+}
+
+/// Runs inside the active interactive console session as `LOCAL SYSTEM` (spawned by `--service`).
+/// Owns TCP/UDP streaming, DXGI capture (Default + Winlogon/UAC), WASAPI audio, input injection,
+/// privacy curtain, and the local Named Pipe IPC bridge to the user's desktop GUI.
+fn run_service_worker() -> Result<()> {
+    let config_path = config_file_path();
+    let config = HostConfig::load_or_create(&config_path)?;
+    let runtime = Arc::new(HostRuntimeState::new(config_path, config));
+    let privacy = Arc::new(PrivacyController::new());
+    let platform = Arc::new(WindowsPlatform::new(privacy.clone()));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+
+    ipc::spawn_ipc_server(runtime.clone(), privacy.clone(), shutdown.clone());
+
+    // Poll the Session-0 stop event so `sc stop ZhichiHostService` shuts down cleanly
+    {
+        let sd = shutdown.clone();
+        let nf = shutdown_notify.clone();
+        let priv_ref = privacy.clone();
+        let plat_ref = platform.clone();
+        std::thread::Builder::new()
+            .name("zhichi-stop-watch".into())
+            .spawn(move || {
+                while !sd.load(Ordering::Relaxed) {
+                    if service::is_worker_stop_signaled() {
+                        log::info!("Worker stop event signaled by Session-0 service");
+                        let _ = priv_ref.set_enabled(false);
+                        plat_ref.release_all_inputs();
+                        sd.store(true, Ordering::Relaxed);
+                        nf.notify_waiters();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            })?;
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let res = rt.block_on(run_server_with_shutdown(
+        runtime,
+        platform.clone(),
+        shutdown.clone(),
+        shutdown_notify,
+    ));
+    let _ = privacy.set_enabled(false);
+    platform.release_all_inputs();
+    shutdown.store(true, Ordering::Relaxed);
+    res
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+
+    let is_service = args.iter().any(|a| a == "--service");
+    let is_worker = args.iter().any(|a| a == "--server-worker");
+    let is_install = args.iter().any(|a| a == "--install-service");
+    let is_uninstall = args.iter().any(|a| a == "--uninstall-service");
+
     let cli_mode = args.iter().any(|a| {
         a == "--self-test-video"
             || a == "--self-test-encoder"
             || a == "--self-test-audio"
             || a == "--self-test-privacy"
+            || a == "--self-test-service"
             || a == "--headless"
     });
-    if cli_mode {
+    if cli_mode || is_install || is_uninstall {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
@@ -199,19 +358,29 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let mut log_builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if !cli_mode {
-        if let Some(log_path) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("zhichi-host.log")))
-        {
-            if let Ok(file) = std::fs::File::create(&log_path) {
-                log_builder.target(env_logger::Target::Pipe(Box::new(file)));
-            }
-        }
+
+    if is_service {
+        init_logging(Some("zhichi-service.log"));
+        return service::run_service_main();
     }
-    log_builder.init();
+    if is_worker {
+        init_logging(Some("zhichi-worker.log"));
+        return run_service_worker();
+    }
+    if is_install {
+        init_logging(None);
+        return service::install_and_start_service();
+    }
+    if is_uninstall {
+        init_logging(None);
+        return service::uninstall_service();
+    }
+
+    if cli_mode {
+        init_logging(None);
+    } else {
+        init_logging(Some("zhichi-host.log"));
+    }
 
     if args.iter().any(|a| a == "--self-test-video") {
         return run_video_self_test();
@@ -225,12 +394,11 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--self-test-privacy") {
         return privacy::run_privacy_self_test();
     }
+    if args.iter().any(|a| a == "--self-test-service") {
+        return service::run_service_self_test();
+    }
 
-    let config_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("zhichi-host.toml")))
-        .unwrap_or_else(|| PathBuf::from("zhichi-host.toml"));
-
+    let config_path = config_file_path();
     let config = HostConfig::load_or_create(&config_path)?;
     let runtime = Arc::new(HostRuntimeState::new(config_path, config));
     let privacy = Arc::new(PrivacyController::new());
@@ -241,7 +409,7 @@ fn main() -> Result<()> {
         return rt.block_on(run_server_with_state(runtime, platform));
     }
 
-    // Single-instance guard: focus existing window instead of double-binding port 21980
+    // Single-instance guard for the interactive GUI process only
     let _instance_mutex = unsafe {
         let handle = CreateMutexW(None, false, w!("Local\\ZhichiHostWinSingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -251,25 +419,15 @@ fn main() -> Result<()> {
         handle
     };
 
-    // Spawn async server on a dedicated background runtime thread
-    let server_state = runtime.clone();
-    let server_platform = platform.clone();
-    std::thread::Builder::new()
-        .name("zhichi-server".into())
-        .spawn(move || {
-            match tokio::runtime::Runtime::new() {
-                Ok(rt) => {
-                    if let Err(e) = rt.block_on(run_server_with_state(server_state.clone(), server_platform)) {
-                        log::error!("Zhichi server exited: {e:#}");
-                        server_state.set_error(Some(format!("{e:#}")));
-                    }
-                }
-                Err(e) => {
-                    server_state.set_error(Some(format!("tokio runtime: {e:#}")));
-                }
-            }
-        })?;
+    let embedded = Arc::new(EmbeddedServerController::new(runtime.clone(), platform));
+    if !service::is_service_running() && ipc::query_status().is_none() {
+        embedded.start();
+    } else {
+        log::info!("Detected active ZhichiHostService; desktop GUI running in Service-Backed mode");
+    }
 
     let start_minimized = args.iter().any(|a| a == "--minimized");
-    gui::run_gui(runtime, privacy, start_minimized)
+    let res = gui::run_gui(runtime, privacy, embedded.clone(), start_minimized);
+    embedded.stop();
+    res
 }

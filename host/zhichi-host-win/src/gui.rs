@@ -65,17 +65,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zhichi_host_core::{HostRuntimeState, HostStatusSnapshot};
 use zhichi_proto::VideoCodec;
 
+use crate::ipc::{self, WorkerRemoteSnapshot};
 use crate::privacy::PrivacyController;
+use crate::service;
 use crate::sysinfo::{
     enumerate_ipv4_addresses, is_autostart_enabled, read_clipboard_text, set_autostart_enabled,
     write_clipboard_text, NetAddress,
 };
+use crate::EmbeddedServerController;
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("ZhichiHostWindowClass");
 const WINDOW_TITLE: PCWSTR = w!("咫尺");
 
 const LOGICAL_WIDTH: f32 = 420.0;
-const LOGICAL_HEIGHT: f32 = 532.0;
+const LOGICAL_HEIGHT: f32 = 582.0;
 
 const WM_APP_TRAY: u32 = WM_APP + 10;
 const WM_APP_SHOW: u32 = WM_APP + 11;
@@ -110,6 +113,7 @@ enum HitId {
     SecretEditSave,
     Fps(u8),
     Bitrate(u32),
+    ServiceToggle,
     AutostartToggle,
     PrivacyToggle,
     QuitApp,
@@ -378,6 +382,10 @@ struct AppState {
     hwnd: HWND,
     runtime: Arc<HostRuntimeState>,
     privacy: Arc<PrivacyController>,
+    embedded: Arc<EmbeddedServerController>,
+    service_running: bool,
+    service_busy: Arc<std::sync::atomic::AtomicBool>,
+    remote_worker: Option<WorkerRemoteSnapshot>,
     gfx: GfxResources,
     dpi: u32,
     dark_mode: bool,
@@ -475,6 +483,9 @@ impl AppState {
                 .update_config(|c| c.secret = trimmed.clone())
                 .is_ok()
             {
+                if self.service_running {
+                    let _ = ipc::send_reload();
+                }
                 self.show_toast("口令已更新");
             }
         }
@@ -613,6 +624,9 @@ impl AppState {
             }
             HitId::Fps(v) => {
                 if self.runtime.update_config(|c| c.default_fps = v).is_ok() {
+                    if self.service_running {
+                        let _ = ipc::send_reload();
+                    }
                     self.invalidate();
                 }
             }
@@ -622,8 +636,42 @@ impl AppState {
                     .update_config(|c| c.default_bitrate_kbps = mbps * 1000)
                     .is_ok()
                 {
+                    if self.service_running {
+                        let _ = ipc::send_reload();
+                    }
                     self.invalidate();
                 }
+            }
+            HitId::ServiceToggle => {
+                if self.service_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    return;
+                }
+                let currently_on = self.service_running;
+                let busy = self.service_busy.clone();
+                let embedded = self.embedded.clone();
+                self.show_toast(if currently_on {
+                    "正在卸载服务..."
+                } else {
+                    "正在安装服务..."
+                });
+                self.invalidate();
+
+                std::thread::spawn(move || {
+                    if currently_on {
+                        let _ = service::launch_elevated_self("--uninstall-service");
+                        if !service::is_service_running() {
+                            embedded.start();
+                        }
+                    } else {
+                        embedded.stop();
+                        let _ = service::launch_elevated_self("--install-service");
+                        if !service::is_service_running() {
+                            // User cancelled UAC or install failed -> seamlessly resume standalone mode
+                            embedded.start();
+                        }
+                    }
+                    busy.store(false, std::sync::atomic::Ordering::Release);
+                });
             }
             HitId::AutostartToggle => {
                 let target = !self.autostart;
@@ -633,8 +681,16 @@ impl AppState {
                 }
             }
             HitId::PrivacyToggle => {
-                let target = !self.privacy.is_enabled();
-                let (actual, code) = self.privacy.set_enabled(target);
+                let cur_on = self.effective_privacy_active();
+                let target = !cur_on;
+                let (actual, code) = if self.service_running {
+                    ipc::send_set_privacy(target).unwrap_or((cur_on, 1))
+                } else {
+                    self.privacy.set_enabled(target)
+                };
+                if let Some(ref mut rw) = self.remote_worker {
+                    rw.privacy_active = actual;
+                }
                 if code != 0 {
                     self.show_toast("隐私屏启动失败");
                 } else if actual {
@@ -645,9 +701,52 @@ impl AppState {
                 self.invalidate();
             }
             HitId::QuitApp => {
-                let _ = self.privacy.set_enabled(false);
+                if !self.service_running {
+                    let _ = self.privacy.set_enabled(false);
+                }
                 self.remove_tray_icon();
                 let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn effective_privacy_active(&self) -> bool {
+        if self.service_running {
+            self.remote_worker
+                .as_ref()
+                .map(|r| r.privacy_active)
+                .unwrap_or(false)
+        } else {
+            self.privacy.is_enabled()
+        }
+    }
+
+    fn effective_status_snapshot(&self) -> HostStatusSnapshot {
+        if self.service_running {
+            if let Some(rw) = self.remote_worker.clone() {
+                return rw.into_host_status(self.runtime.config_snapshot()).0;
+            }
+        }
+        self.runtime.status_snapshot()
+    }
+
+    fn poll_service_state(&mut self) {
+        let was_running = self.service_running;
+        let svc_running = service::is_service_running();
+        let remote = if svc_running {
+            ipc::query_status()
+        } else {
+            None
+        };
+        self.service_running = svc_running || remote.is_some();
+        self.remote_worker = remote;
+        if was_running != self.service_running && !self.service_busy.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.service_running {
+                self.embedded.stop();
+                self.show_toast("服务模式已开启");
+            } else {
+                self.embedded.start();
+                self.show_toast("已切回普通模式");
             }
         }
     }
@@ -667,7 +766,7 @@ impl AppState {
         let scale = self.dpi_scale();
         let dip_w = px_w as f32 / scale;
         let dip_h = px_h as f32 / scale;
-        let snap = self.runtime.status_snapshot();
+        let snap = self.effective_status_snapshot();
         let pal = palette_for(self.dark_mode);
 
         let dib_dc = match self.gfx.ensure_dib(px_w, px_h) {
@@ -819,7 +918,11 @@ impl AppState {
         let status_left = if let Some(peer) = &snap.connected_peer {
             format!("已连接 · {peer}")
         } else if snap.listening {
-            "监听中".to_string()
+            if self.service_running {
+                "服务监听中".to_string()
+            } else {
+                "监听中".to_string()
+            }
         } else {
             "启动中".to_string()
         };
@@ -1085,83 +1188,88 @@ impl AppState {
             );
         }
 
-        // --- 6. Bottom Controls: Autostart + Privacy Screen + Quit ---
+        // --- 6. Bottom Controls Card (Row 1: Service Mode + Privacy Screen; Row 2: Autostart + Quit) ---
         y += 138.0;
-        let footer_r = rect(pad, y, content_w, 52.0);
+        let footer_r = rect(pad, y, content_w, 102.0);
         rt.FillRoundedRectangle(&rrect(footer_r, 14.0), &b_card);
         rt.DrawRoundedRectangle(&rrect(footer_r, 14.0), &b_border, 1.0, None);
 
+        // Helper closure-style draw for monochrome switches
+        let draw_toggle = |r: D2D_RECT_F, on: bool| {
+            if on {
+                rt.FillRoundedRectangle(&rrect(r, 12.0), &b_accent);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt2(r.right - 12.0, r.top + 12.0),
+                        radiusX: 8.5,
+                        radiusY: 8.5,
+                    },
+                    &b_accent_fg,
+                );
+            } else {
+                rt.FillRoundedRectangle(&rrect(r, 12.0), &b_card_sub);
+                rt.DrawRoundedRectangle(&rrect(r, 12.0), &b_border_strong, 1.0, None);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt2(r.left + 12.0, r.top + 12.0),
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &b_sec,
+                );
+            }
+        };
+
+        // Row 1 (y: +0..+50): 服务模式 + 隐私屏
+        let row1_top = footer_r.top;
         draw_text(
             rt,
-            "开机自启",
+            "服务模式",
             &self.gfx.fmt_body,
-            rect(footer_r.left + 14.0, footer_r.top, 70.0, 52.0),
+            rect(footer_r.left + 16.0, row1_top, 74.0, 50.0),
             &b_text,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
+        let svc_sw_r = rect(footer_r.left + 92.0, row1_top + 13.0, 42.0, 24.0);
+        self.push_hit(HitId::ServiceToggle, svc_sw_r, false);
+        draw_toggle(svc_sw_r, self.service_running);
 
-        let sw_r = rect(footer_r.left + 84.0, footer_r.top + 14.0, 40.0, 24.0);
-        self.push_hit(HitId::AutostartToggle, sw_r, false);
-        if self.autostart {
-            rt.FillRoundedRectangle(&rrect(sw_r, 12.0), &b_accent);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt2(sw_r.right - 12.0, sw_r.top + 12.0),
-                    radiusX: 8.5,
-                    radiusY: 8.5,
-                },
-                &b_accent_fg,
-            );
-        } else {
-            rt.FillRoundedRectangle(&rrect(sw_r, 12.0), &b_card_sub);
-            rt.DrawRoundedRectangle(&rrect(sw_r, 12.0), &b_border_strong, 1.0, None);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt2(sw_r.left + 12.0, sw_r.top + 12.0),
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                },
-                &b_sec,
-            );
-        }
-
-        // Privacy Screen toggle
         draw_text(
             rt,
             "隐私屏",
             &self.gfx.fmt_body,
-            rect(footer_r.left + 144.0, footer_r.top, 56.0, 52.0),
+            rect(footer_r.right - 122.0, row1_top, 60.0, 50.0),
             &b_text,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
-
-        let priv_on = self.privacy.is_enabled();
-        let priv_r = rect(footer_r.left + 200.0, footer_r.top + 14.0, 40.0, 24.0);
+        let priv_r = rect(footer_r.right - 56.0, row1_top + 13.0, 42.0, 24.0);
         self.push_hit(HitId::PrivacyToggle, priv_r, false);
-        if priv_on {
-            rt.FillRoundedRectangle(&rrect(priv_r, 12.0), &b_accent);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt2(priv_r.right - 12.0, priv_r.top + 12.0),
-                    radiusX: 8.5,
-                    radiusY: 8.5,
-                },
-                &b_accent_fg,
-            );
-        } else {
-            rt.FillRoundedRectangle(&rrect(priv_r, 12.0), &b_card_sub);
-            rt.DrawRoundedRectangle(&rrect(priv_r, 12.0), &b_border_strong, 1.0, None);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt2(priv_r.left + 12.0, priv_r.top + 12.0),
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                },
-                &b_sec,
-            );
-        }
+        draw_toggle(priv_r, self.effective_privacy_active());
 
-        let quit_r = rect(footer_r.right - 72.0, footer_r.top + 10.0, 58.0, 32.0);
+        // Hairline divider between Row 1 and Row 2
+        rt.DrawLine(
+            pt2(footer_r.left + 14.0, footer_r.top + 51.0),
+            pt2(footer_r.right - 14.0, footer_r.top + 51.0),
+            &b_border,
+            0.8,
+            None,
+        );
+
+        // Row 2 (y: +52..+102): 开机自启 + 退出
+        let row2_top = footer_r.top + 52.0;
+        draw_text(
+            rt,
+            "开机自启",
+            &self.gfx.fmt_body,
+            rect(footer_r.left + 16.0, row2_top, 74.0, 50.0),
+            &b_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let sw_r = rect(footer_r.left + 92.0, row2_top + 13.0, 42.0, 24.0);
+        self.push_hit(HitId::AutostartToggle, sw_r, false);
+        draw_toggle(sw_r, self.autostart);
+
+        let quit_r = rect(footer_r.right - 72.0, row2_top + 9.0, 58.0, 32.0);
         self.push_hit(HitId::QuitApp, quit_r, false);
         if self.hover == Some(HitId::QuitApp) {
             rt.FillRoundedRectangle(&rrect(quit_r, 9.0), &b_hover);
@@ -1359,13 +1467,14 @@ pub fn focus_existing_instance() -> bool {
 pub fn run_gui(
     runtime: Arc<HostRuntimeState>,
     privacy: Arc<PrivacyController>,
+    embedded: Arc<EmbeddedServerController>,
     start_minimized: bool,
 ) -> Result<()> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let should_uninit = hr.is_ok();
 
-        let res = run_gui_inner(runtime, privacy, start_minimized);
+        let res = run_gui_inner(runtime, privacy, embedded, start_minimized);
 
         if should_uninit {
             CoUninitialize();
@@ -1377,6 +1486,7 @@ pub fn run_gui(
 unsafe fn run_gui_inner(
     runtime: Arc<HostRuntimeState>,
     privacy: Arc<PrivacyController>,
+    embedded: Arc<EmbeddedServerController>,
     start_minimized: bool,
 ) -> Result<()> {
     let hinstance = GetModuleHandleW(None)?;
@@ -1437,10 +1547,20 @@ unsafe fn run_gui_inner(
             | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
     );
 
+    let initial_svc = service::is_service_running();
+    let initial_remote = if initial_svc {
+        ipc::query_status()
+    } else {
+        None
+    };
     let state = Box::new(AppState {
         hwnd,
         runtime,
         privacy,
+        embedded,
+        service_running: initial_svc || initial_remote.is_some(),
+        service_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        remote_worker: initial_remote,
         gfx,
         dpi,
         dark_mode,
@@ -1641,6 +1761,9 @@ unsafe extern "system" fn wnd_proc(
                 st.tick_counter = st.tick_counter.wrapping_add(1);
                 if st.editing_secret {
                     st.caret_visible = !st.caret_visible;
+                }
+                if st.tick_counter % 2 == 0 {
+                    st.poll_service_state();
                 }
                 if st.tick_counter % 10 == 0 {
                     st.addresses = enumerate_ipv4_addresses();

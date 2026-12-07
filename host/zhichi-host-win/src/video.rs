@@ -1208,6 +1208,7 @@ pub fn run_win_video_pipeline(
                 if capture_opt.is_none() || encoder_opt.is_none() {
                     encoder_opt = None;
                     capture_opt = None;
+                    crate::service::sync_thread_to_input_desktop();
                     match DxgiCapture::new() {
                         Ok(cap) => {
                             match MfEncoder::new(
