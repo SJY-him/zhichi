@@ -171,7 +171,8 @@ struct ZhichiRootView: View {
     var body: some View {
         Group {
             if let host = activeHost {
-                RemoteSessionView(profile: host) {
+                let latest = store.hosts.first(where: { $0.id == host.id }) ?? host
+                RemoteSessionView(profile: latest, hostStore: store) {
                     activeHost = nil
                 }
             } else {

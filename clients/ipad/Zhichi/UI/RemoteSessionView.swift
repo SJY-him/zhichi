@@ -2,22 +2,25 @@ import SwiftUI
 
 struct RemoteSessionView: View {
     let profile: HostProfile
+    @ObservedObject var hostStore: HostStore
     let onExit: () -> Void
 
     @StateObject private var session = ZhichiSession()
     @StateObject private var keyboardController = NativeKeyboardController()
     @StateObject private var keymapStore = GameKeymapStore()
 
-    @State private var touchMode = true
+    // Persistent user preferences remembered across reconnects and app launches
+    @AppStorage("zhichi.pref.touchMode") private var touchMode = true
+    @AppStorage("zhichi.pref.virtualMouse") private var virtualMouseActive = false
+    @AppStorage("zhichi.pref.canvasLocked") private var canvasLocked = false
+    @AppStorage("zhichi.pref.mouseSpeed") private var mouseSpeed: Double = 2.2
+    @AppStorage("zhichi.pref.scrollSpeed") private var scrollSpeed: Double = 2.5
+
     @State private var showToolbar = true
     @State private var showNativeKeyboard = false
     @State private var showControlMenu = false
     @State private var showKeymapMenu = false
-    @State private var virtualMouseActive = false
-    @State private var canvasLocked = false
 
-    @State private var mouseSpeed: Double = 2.2
-    @State private var scrollSpeed: Double = 2.5
     @State private var targetFps: Int = 60
     @State private var bitrateMbps: Int = 20
     @State private var resetTrigger = 0
@@ -146,7 +149,15 @@ struct RemoteSessionView: View {
                         scrollSpeed: $scrollSpeed,
                         targetFps: $targetFps,
                         bitrateMbps: $bitrateMbps,
-                        onResetCanvas: { resetTrigger += 1 }
+                        onResetCanvas: { resetTrigger += 1 },
+                        onPersistStreamConfig: { fps, br, tcp in
+                            hostStore.updateStreamSettings(
+                                id: profile.id,
+                                fps: fps,
+                                bitrateMbps: br,
+                                preferTcpVideo: tcp
+                            )
+                        }
                     )
                 }
 
@@ -208,6 +219,7 @@ struct RemoteSessionView: View {
                     .foregroundColor(.white.opacity(0.85))
                 Button("切换 TCP 传输") {
                     session.setTcpVideoMode(true)
+                    hostStore.updateStreamSettings(id: profile.id, preferTcpVideo: true)
                 }
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(.white.opacity(0.85))
@@ -226,7 +238,10 @@ struct RemoteSessionView: View {
                         .padding(.vertical, 8)
                         .background(Color(white: 0.2))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Button("重连") { session.connect(to: profile) }
+                    Button("重连") {
+                        let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
+                        session.connect(to: latest)
+                    }
                         .foregroundColor(.black)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
@@ -248,7 +263,10 @@ struct RemoteSessionView: View {
                         .padding(.vertical, 8)
                         .background(Color(white: 0.2))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Button("重试") { session.connect(to: profile) }
+                    Button("重试") {
+                        let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
+                        session.connect(to: latest)
+                    }
                         .foregroundColor(.black)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)

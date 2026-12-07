@@ -13,12 +13,13 @@ struct RemoteControlMenuView: View {
     @Binding var targetFps: Int
     @Binding var bitrateMbps: Int
     let onResetCanvas: () -> Void
+    let onPersistStreamConfig: (Int?, Int?, Bool?) -> Void
 
     @State private var selectedTab: Int = 0
     @State private var clipboardSentHint = false
 
     private let fpsChoices = [30, 60, 90, 120]
-    private let bitrateChoices = [8, 16, 24, 40]
+    private let bitrateChoices = [10, 20, 35, 50]
 
     var body: some View {
         ZStack {
@@ -170,7 +171,10 @@ struct RemoteControlMenuView: View {
                     "TCP 视频直传",
                     isOn: Binding(
                         get: { session.useTcpVideo },
-                        set: { session.setTcpVideoMode($0) }
+                        set: { enabled in
+                            session.setTcpVideoMode(enabled)
+                            onPersistStreamConfig(nil, nil, enabled)
+                        }
                     )
                 )
             }
@@ -186,6 +190,7 @@ struct RemoteControlMenuView: View {
                         Button {
                             targetFps = v
                             session.updateVideoConfig(fps: v, bitrateMbps: bitrateMbps)
+                            onPersistStreamConfig(v, nil, nil)
                         } label: {
                             Text("\(v)")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -213,6 +218,7 @@ struct RemoteControlMenuView: View {
                         Button {
                             bitrateMbps = mbps
                             session.updateVideoConfig(fps: targetFps, bitrateMbps: mbps)
+                            onPersistStreamConfig(nil, mbps, nil)
                         } label: {
                             Text("\(mbps)M")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))

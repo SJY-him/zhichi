@@ -36,6 +36,7 @@ final class ZhichiSession: ObservableObject {
     private var udpConn: NWConnection?
     private var readBuffer = Data()
     private var sessionToken: UInt64 = 0
+    private var serverUdpPort: UInt16 = 21981
     private var hostProfile: HostProfile?
     private let udpAssembler = UdpVideoAssembler()
 
@@ -99,7 +100,7 @@ final class ZhichiSession: ObservableObject {
                 self.state = .connecting
                 self.statusDetail = "\(trimmedHost):\(profile.port)"
                 self.hasReceivedFrame = false
-                self.useTcpVideo = false
+                self.useTcpVideo = cleanProfile.preferTcpVideo
                 self.fps = 0
                 self.rttMs = 0
                 self.activeCodec = cleanProfile.preferCodec
@@ -206,6 +207,16 @@ final class ZhichiSession: ObservableObject {
     }
 
     func setTcpVideoMode(_ enabled: Bool) {
+        let shouldStartUdp = !enabled
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.hostProfile?.preferTcpVideo = enabled
+            let gen = self.connectionGen
+            let token = self.sessionToken
+            if shouldStartUdp && self.udpConn == nil && token != 0 {
+                self.startUdpMediaChannel(serverUdpPort: self.serverUdpPort, token: token, gen: gen)
+            }
+        }
         DispatchQueue.main.async { self.useTcpVideo = enabled }
         let action: ZhichiProto.VideoControlAction = enabled ? .setTransportTcp : .setTransportUdp
         send(.videoControl(action: action, codec: activeCodec, fps: 0, bitrateKbps: 0))
@@ -290,13 +301,20 @@ final class ZhichiSession: ObservableObject {
                 return
             }
             sessionToken = token
+            self.serverUdpPort = serverUdpPort
+            let wantTcp = hostProfile?.preferTcpVideo ?? false
             DispatchQueue.main.async {
                 self.activeCodec = codec
                 self.remoteSize = CGSize(width: Int(w), height: Int(h))
+                self.useTcpVideo = wantTcp
                 self.state = .connected
                 self.statusDetail = ""
             }
-            startUdpMediaChannel(serverUdpPort: serverUdpPort, token: token, gen: gen)
+            if wantTcp {
+                send(.videoControl(action: .setTransportTcp, codec: codec, fps: 0, bitrateKbps: 0))
+            } else {
+                startUdpMediaChannel(serverUdpPort: serverUdpPort, token: token, gen: gen)
+            }
             startTimers(gen: gen)
             scheduleFirstFrameWatchdogs(gen: gen)
 
