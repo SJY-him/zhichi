@@ -13,7 +13,10 @@ final class VideoDecoder {
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+    private let stateLock = NSLock()
     private var consecutiveErrors: Int = 0
+    private var needsSessionReset: Bool = false
+    private var waitingForKeyframe: Bool = true
 
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
     var onDecodeError: ((OSStatus) -> Void)?
@@ -32,6 +35,11 @@ final class VideoDecoder {
         sps = nil
         pps = nil
         currentCodec = nil
+        stateLock.lock()
+        consecutiveErrors = 0
+        needsSessionReset = false
+        stateLock.unlock()
+        waitingForKeyframe = true
     }
 
     func decode(annexB: Data, codec: ZhichiProto.VideoCodec) {
@@ -40,10 +48,23 @@ final class VideoDecoder {
             currentCodec = codec
         }
 
+        stateLock.lock()
+        let shouldReset = needsSessionReset
+        needsSessionReset = false
+        stateLock.unlock()
+        if shouldReset {
+            if let session {
+                VTDecompressionSessionInvalidate(session)
+                self.session = nil
+            }
+            waitingForKeyframe = true
+        }
+
         let nalus = splitAnnexB(annexB)
         guard !nalus.isEmpty else { return }
 
         var paramChanged = false
+        var isKeyframe = false
         var sliceNalus: [Data] = []
         sliceNalus.reserveCapacity(nalus.count)
 
@@ -61,6 +82,9 @@ final class VideoDecoder {
                     if pps != nalu { pps = nalu; paramChanged = true }
                 case 35, 39, 40: // AUD / SEI
                     continue
+                case 19, 20, 21: // IDR_W_RADL / IDR_N_LP / CRA_NUT
+                    isKeyframe = true
+                    sliceNalus.append(nalu)
                 default:
                     sliceNalus.append(nalu)
                 }
@@ -73,6 +97,9 @@ final class VideoDecoder {
                     if pps != nalu { pps = nalu; paramChanged = true }
                 case 6, 9: // SEI / AUD
                     continue
+                case 5: // IDR slice
+                    isKeyframe = true
+                    sliceNalus.append(nalu)
                 default:
                     sliceNalus.append(nalu)
                 }
@@ -82,7 +109,18 @@ final class VideoDecoder {
         if paramChanged || session == nil {
             rebuildSession(codec: codec)
         }
-        guard let session, let formatDesc, !sliceNalus.isEmpty else { return }
+        guard !sliceNalus.isEmpty else { return }
+        guard let session, let formatDesc else {
+            onDecodeError?(0)
+            return
+        }
+        if waitingForKeyframe {
+            guard isKeyframe else {
+                onDecodeError?(0)
+                return
+            }
+            waitingForKeyframe = false
+        }
 
         // Pack slice NALUs with 4-byte big-endian length prefixes (AVCC/HVCC)
         var totalLen = 0
@@ -161,7 +199,9 @@ final class VideoDecoder {
                 }
                 return
             }
+            self.stateLock.lock()
             self.consecutiveErrors = 0
+            self.stateLock.unlock()
             self.onPixelBuffer?(pixelBuffer)
         }
         if decStatus != noErr {
@@ -170,14 +210,13 @@ final class VideoDecoder {
     }
 
     private func handleDecodeFailure(_ status: OSStatus) {
+        stateLock.lock()
         consecutiveErrors += 1
         if consecutiveErrors >= 3 {
             consecutiveErrors = 0
-            if let s = session {
-                VTDecompressionSessionInvalidate(s)
-                session = nil
-            }
+            needsSessionReset = true
         }
+        stateLock.unlock()
         onDecodeError?(status)
     }
 
@@ -253,6 +292,7 @@ final class VideoDecoder {
         if createStatus == noErr, let newSession {
             VTSessionSetProperty(newSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
             session = newSession
+            waitingForKeyframe = true
         }
     }
 

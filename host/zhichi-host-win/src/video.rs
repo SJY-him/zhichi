@@ -45,6 +45,9 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
     DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
@@ -1176,6 +1179,61 @@ pub fn run_encoder_only_self_test() -> Result<()> {
     }
 }
 
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+fn set_display_keep_awake(active: bool) {
+    unsafe {
+        let flags = if active {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+/// Sends a zero-net-movement mouse nudge tagged as Zhichi remote input so Windows wakes
+/// a turned-off monitor and DWM immediately emits frame #0 even on a static desktop.
+fn wake_display_nudge() {
+    unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 1,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: crate::input::ZHICHI_INPUT_EXTRA_INFO,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: -1,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: crate::input::ZHICHI_INPUT_EXTRA_INFO,
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 pub fn run_win_video_pipeline(
     initial: VideoStreamConfig,
     stop: Arc<AtomicBool>,
@@ -1185,6 +1243,9 @@ pub fn run_win_video_pipeline(
     mut on_packet: Box<dyn FnMut(EncodedVideoPacket) + Send>,
 ) -> Result<()> {
     unsafe {
+        set_display_keep_awake(true);
+        wake_display_nudge();
+
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit_com = hr.is_ok();
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup")?;
@@ -1195,6 +1256,7 @@ pub fn run_win_video_pipeline(
             let mut frame_id = 0u32;
             let started = Instant::now();
             let mut last_encode_at = Instant::now() - Duration::from_secs(1);
+            let mut last_wake_nudge = Instant::now();
 
             let mut capture_opt: Option<DxgiCapture> = None;
             let mut encoder_opt: Option<MfEncoder> = None;
@@ -1227,6 +1289,7 @@ pub fn run_win_video_pipeline(
                                     capture_opt = Some(cap);
                                     encoder_opt = Some(enc);
                                     force_keyframe.store(true, Ordering::Relaxed);
+                                    last_wake_nudge = Instant::now() - Duration::from_millis(120);
                                 }
                                 Err(e) => {
                                     log::warn!("MfEncoder init failed ({e:#}), retrying in 250ms...");
@@ -1237,6 +1300,10 @@ pub fn run_win_video_pipeline(
                         }
                         Err(e) => {
                             log::warn!("DxgiCapture init failed ({e:#}), retrying in 250ms...");
+                            if last_wake_nudge.elapsed() >= Duration::from_millis(900) {
+                                wake_display_nudge();
+                                last_wake_nudge = Instant::now();
+                            }
                             std::thread::sleep(Duration::from_millis(250));
                             continue;
                         }
@@ -1262,6 +1329,11 @@ pub fn run_win_video_pipeline(
                         continue;
                     }
                 };
+
+                if !capture.has_frame && last_wake_nudge.elapsed() >= Duration::from_millis(120) {
+                    wake_display_nudge();
+                    last_wake_nudge = Instant::now();
+                }
 
                 let kf_requested = force_keyframe.swap(false, Ordering::Relaxed);
                 let elapsed = last_encode_at.elapsed();
@@ -1310,6 +1382,7 @@ pub fn run_win_video_pipeline(
             Ok(())
         })();
 
+        set_display_keep_awake(false);
         let _ = MFShutdown();
         if should_uninit_com {
             CoUninitialize();

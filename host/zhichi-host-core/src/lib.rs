@@ -389,10 +389,15 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
         "Zhichi host listening on TCP {tcp_addr}, UDP {udp_addr} (display {w}x{h})"
     );
 
-    // Track current active session's UDP target address learned via 0xF0 bind packets.
+    // Track current active session's UDP target address learned via 0xF0 bind packets
+    // and enforce exclusive single-session ownership so a reconnecting client immediately
+    // preempts any zombie half-open session holding the sole DXGI duplication handle.
     let active_token = Arc::new(AtomicU64::new(0));
     let active_udp_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let active_force_keyframe: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let active_session_cancel: Arc<Mutex<Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>> =
+        Arc::new(Mutex::new(None));
+    let active_session_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     // Background UDP bind listener
     let udp_bind_task = {
@@ -446,6 +451,8 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
         let tok = active_token.clone();
         let udp_peer = active_udp_peer.clone();
         let active_kf = active_force_keyframe.clone();
+        let session_cancel = active_session_cancel.clone();
+        let session_lock = active_session_lock.clone();
 
         tokio::spawn(async move {
             if let Err(e) = handle_session(
@@ -457,6 +464,8 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
                 tok,
                 udp_peer,
                 active_kf,
+                session_cancel,
+                session_lock,
             )
             .await
             {
@@ -467,6 +476,10 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
         });
     }
 
+    if let Some((s, n)) = active_session_cancel.lock().unwrap().take() {
+        s.store(true, Ordering::Relaxed);
+        n.notify_waiters();
+    }
     udp_bind_task.abort();
     state.listening.store(false, Ordering::Relaxed);
     log::info!("Zhichi host server stopped cleanly");
@@ -483,6 +496,8 @@ async fn handle_session<P: HostPlatform>(
     active_token: Arc<AtomicU64>,
     active_udp_peer: Arc<Mutex<Option<SocketAddr>>>,
     active_force_keyframe: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_session_cancel: Arc<Mutex<Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>>,
+    active_session_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<()> {
     let config = state.config_snapshot();
     let (mut reader, mut writer) = stream.into_split();
@@ -535,6 +550,15 @@ async fn handle_session<P: HostPlatform>(
         return Ok(());
     }
 
+    // Preempt any previous active or zombie session and wait for it to finish
+    // releasing DXGI Desktop Duplication before starting our own capture pipeline.
+    if let Some((prev_stop, prev_notify)) = active_session_cancel.lock().unwrap().take() {
+        log::info!("Preempting previous session for new client {peer_addr}");
+        prev_stop.store(true, Ordering::Relaxed);
+        prev_notify.notify_waiters();
+    }
+    let _session_guard = active_session_lock.lock().await;
+
     let mut token_bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut token_bytes);
     let session_token = u64::from_be_bytes(token_bytes).max(1);
@@ -585,10 +609,11 @@ async fn handle_session<P: HostPlatform>(
         });
     }
     let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(16);
-    let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(4);
+    let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(8);
     let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(tokio::sync::Notify::new());
+    *active_session_cancel.lock().unwrap() = Some((stop.clone(), stop_notify.clone()));
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     *active_force_keyframe.lock().unwrap() = Some(force_keyframe.clone());
@@ -781,13 +806,19 @@ async fn handle_session<P: HostPlatform>(
                         0
                     };
                     let prefer_tcp = tcp_video_flag.load(Ordering::Relaxed);
-                    let peer_udp = if prefer_tcp {
+                    // Hybrid transport: always send IDR keyframes over reliable TCP so
+                    // single UDP datagram loss on large keyframes over Wi-Fi/EasyTier never
+                    // stalls or freezes the display, while normal P-frames stay on low-latency UDP.
+                    let peer_udp = if prefer_tcp || pkt.is_keyframe {
                         None
                     } else {
                         *udp_peer_ref.lock().unwrap()
                     };
                     if let Some(dst) = peer_udp {
-                        waiting_for_idr = false;
+                        if waiting_for_idr {
+                            force_kf_cb.store(true, Ordering::Relaxed);
+                            return;
+                        }
                         let datagrams = zhichi_proto::packetize_udp_video_frame(
                             session_token,
                             pkt.frame_id,
@@ -849,11 +880,15 @@ async fn handle_session<P: HostPlatform>(
         }
         let msg = tokio::select! {
             _ = stop_notify.notified() => break,
-            res = read_control_message(&mut reader) => match res {
-                Ok(Some(m)) => m,
-                Ok(None) => break,
-                Err(e) => {
+            res = tokio::time::timeout(Duration::from_secs(12), read_control_message(&mut reader)) => match res {
+                Ok(Ok(Some(m))) => m,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
                     log::debug!("Control read ended: {e}");
+                    break;
+                }
+                Err(_) => {
+                    log::warn!("Session {peer_addr} control channel idle timeout (12s), closing");
                     break;
                 }
             }
@@ -976,10 +1011,16 @@ async fn handle_session<P: HostPlatform>(
     stop.store(true, Ordering::Relaxed);
     stop_notify.notify_waiters();
     platform.release_all_inputs();
-    if platform.is_privacy_mode_active() {
-        let _ = platform.set_privacy_mode(false);
+    {
+        let mut slot = active_session_cancel.lock().unwrap();
+        if matches!(slot.as_ref(), Some((s, _)) if Arc::ptr_eq(s, &stop)) {
+            *slot = None;
+        }
     }
     if active_token.load(Ordering::Relaxed) == session_token {
+        if platform.is_privacy_mode_active() {
+            let _ = platform.set_privacy_mode(false);
+        }
         active_token.store(0, Ordering::Relaxed);
         *active_udp_peer.lock().unwrap() = None;
         *active_force_keyframe.lock().unwrap() = None;

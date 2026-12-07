@@ -54,7 +54,11 @@ final class ZhichiSession: ObservableObject {
     private var tcpFallbackWatchdog: DispatchWorkItem?
     private var framesThisSecond: Int = 0
     private var totalFramesReceived: Int = 0
+    private var udpFramesReceived: Int = 0
     private var lastFrameReceivedAt: Date = .distantPast
+    private var lastDecodedFrameAt: Date = .distantPast
+    private var lastPongAt: Date = .distantPast
+    private var negotiatedCodec: ZhichiProto.VideoCodec = .h265
     private var renderedOnce: Bool = false
     private let renderFlagLock = NSLock()
     private var lastKeyframeRequestAt: Date = .distantPast
@@ -82,8 +86,21 @@ final class ZhichiSession: ObservableObject {
         clipboardObservers.append(
             nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.syncLocalClipboardIfChanged()
+                self?.handleAppDidBecomeActive()
             }
         )
+    }
+
+    private func handleAppDidBecomeActive() {
+        queue.async { [weak self] in
+            guard let self, self.tcpConn != nil, self.sessionToken != 0 else { return }
+            let wantTcp = self.hostProfile?.preferTcpVideo ?? false
+            if !wantTcp {
+                let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: self.sessionToken)
+                self.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
+            }
+            self.requestKeyFrame(force: true)
+        }
     }
 
     private func syncLocalClipboardIfChanged() {
@@ -107,9 +124,11 @@ final class ZhichiSession: ObservableObject {
     }
 
     func markFrameRendered() {
+        let now = Date()
         renderFlagLock.lock()
         let first = !renderedOnce
         if first { renderedOnce = true }
+        lastDecodedFrameAt = now
         renderFlagLock.unlock()
         if first {
             DispatchQueue.main.async {
@@ -144,10 +163,16 @@ final class ZhichiSession: ObservableObject {
             self.cleanupConnections()
 
             self.hostProfile = cleanProfile
+            self.negotiatedCodec = cleanProfile.preferCodec
             self.totalFramesReceived = 0
+            self.udpFramesReceived = 0
             self.framesThisSecond = 0
+            self.lastFrameReceivedAt = .distantPast
+            self.lastPongAt = Date()
+            self.lastKeyframeRequestAt = .distantPast
             self.renderFlagLock.lock()
             self.renderedOnce = false
+            self.lastDecodedFrameAt = .distantPast
             self.renderFlagLock.unlock()
 
             DispatchQueue.main.async {
@@ -247,13 +272,24 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
-    func requestKeyFrame() {
-        let now = Date()
-        guard now.timeIntervalSince(lastKeyframeRequestAt) > 0.25 else { return }
-        lastKeyframeRequestAt = now
-        let fpsVal = UInt8(hostProfile?.targetFps ?? 60)
-        let brVal = UInt32(hostProfile?.bitrateMbps ?? 20) * 1000
-        send(.videoControl(action: .requestKeyFrame, codec: activeCodec, fps: fpsVal, bitrateKbps: brVal))
+    func requestKeyFrame(force: Bool = false) {
+        queue.async { [weak self] in
+            guard let self, self.tcpConn != nil else { return }
+            let now = Date()
+            if !force && now.timeIntervalSince(self.lastKeyframeRequestAt) < 0.5 {
+                return
+            }
+            self.lastKeyframeRequestAt = now
+            let fpsVal = UInt8(self.hostProfile?.targetFps ?? 60)
+            let brVal = UInt32(self.hostProfile?.bitrateMbps ?? 20) * 1000
+            let data = ControlMessage.videoControl(
+                action: .requestKeyFrame,
+                codec: self.negotiatedCodec,
+                fps: fpsVal,
+                bitrateKbps: brVal
+            ).encodeFramed()
+            self.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
+        }
     }
 
     func updateVideoConfig(fps: Int, bitrateMbps: Int) {
@@ -368,6 +404,8 @@ final class ZhichiSession: ObservableObject {
             }
             sessionToken = token
             self.serverUdpPort = serverUdpPort
+            self.negotiatedCodec = codec
+            self.lastPongAt = Date()
             let wantTcp = hostProfile?.preferTcpVideo ?? false
             DispatchQueue.main.async {
                 self.activeCodec = codec
@@ -388,6 +426,7 @@ final class ZhichiSession: ObservableObject {
             scheduleFirstFrameWatchdogs(gen: gen)
 
         case let .pong(clientTsUs, _):
+            lastPongAt = Date()
             let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
             if nowUs >= clientTsUs {
                 let rtt = Int((nowUs - clientTsUs) / 1000)
@@ -440,17 +479,21 @@ final class ZhichiSession: ObservableObject {
     private func scheduleFirstFrameWatchdogs(gen: UInt64) {
         let kfWork = DispatchWorkItem { [weak self] in
             guard let self, self.connectionGen == gen, self.totalFramesReceived == 0 else { return }
-            self.requestKeyFrame()
+            self.requestKeyFrame(force: true)
         }
         firstFrameWatchdog = kfWork
         queue.asyncAfter(deadline: .now() + 1.0, execute: kfWork)
 
         let tcpWork = DispatchWorkItem { [weak self] in
-            guard let self, self.connectionGen == gen, self.totalFramesReceived == 0 else { return }
-            self.setTcpVideoMode(true)
+            guard let self, self.connectionGen == gen else { return }
+            let wantTcp = self.hostProfile?.preferTcpVideo ?? false
+            // Only fall back to full TCP if TCP keyframes succeeded while UDP P-frames are blocked.
+            if !wantTcp && self.totalFramesReceived > 0 && self.udpFramesReceived == 0 {
+                self.setTcpVideoMode(true)
+            }
         }
         tcpFallbackWatchdog = tcpWork
-        queue.asyncAfter(deadline: .now() + 2.5, execute: tcpWork)
+        queue.asyncAfter(deadline: .now() + 4.0, execute: tcpWork)
     }
 
     private func startUdpMediaChannel(serverUdpPort: UInt16, token: UInt64, gen: UInt64) {
@@ -487,6 +530,7 @@ final class ZhichiSession: ObservableObject {
                 ) {
                     self.framesThisSecond += 1
                     self.totalFramesReceived += 1
+                    self.udpFramesReceived += 1
                     self.lastFrameReceivedAt = Date()
                     self.decoder.decode(annexB: frame.data, codec: frame.codec)
                 }
@@ -509,15 +553,34 @@ final class ZhichiSession: ObservableObject {
         pt.schedule(deadline: .now() + 1, repeating: 2.0)
         pt.setEventHandler { [weak self] in
             guard let self, self.connectionGen == gen else { return }
-            let nowUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+            let now = Date()
+            if now.timeIntervalSince(self.lastPongAt) > 12.0 {
+                DispatchQueue.main.async {
+                    if self.state == .connected {
+                        self.state = .failed("连接超时")
+                    }
+                }
+                self.cleanupConnections()
+                return
+            }
+            let nowUs = UInt64(now.timeIntervalSince1970 * 1_000_000)
             self.send(.ping(clientTsUs: nowUs))
-            if self.sessionToken != 0 && !self.useTcpVideo {
+            let wantTcp = self.hostProfile?.preferTcpVideo ?? false
+            if self.sessionToken != 0 && !wantTcp {
                 let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: self.sessionToken)
                 self.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
             }
-            // Auto-heal frozen video stream if no frame arrived in > 2.5s
-            if self.totalFramesReceived > 0 && Date().timeIntervalSince(self.lastFrameReceivedAt) > 2.5 {
-                self.requestKeyFrame()
+            self.renderFlagLock.lock()
+            let lastDecoded = self.lastDecodedFrameAt
+            self.renderFlagLock.unlock()
+            // Auto-heal stalled first frame or frozen video stream (even when packets arrive
+            // without producing decoded pixel buffers).
+            if self.totalFramesReceived == 0 {
+                self.requestKeyFrame(force: true)
+            } else if now.timeIntervalSince(self.lastFrameReceivedAt) > 2.0
+                || now.timeIntervalSince(lastDecoded) > 2.0
+            {
+                self.requestKeyFrame(force: true)
             }
         }
         pt.resume()
