@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{s, w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, POINT, RECT};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -32,6 +33,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zhichi_proto::{MouseButtonKind, TouchPhase};
 
 use crate::hid::usb_hid_to_win_scancode;
+
+pub const ZHICHI_INPUT_EXTRA_INFO: usize = 0x5A48_4943;
+
+static LAST_REMOTE_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_recent_remote_touch() -> bool {
+    let last = LAST_REMOTE_TOUCH_MS.load(Ordering::Relaxed);
+    last != 0 && now_unix_ms().saturating_sub(last) <= 600
+}
 
 const MAX_TOUCH_CONTACTS: usize = 10;
 const CONTACT_HALF_SIZE_PX: i32 = 2;
@@ -592,7 +609,7 @@ impl WinInputEngine {
                     mouseData: 0,
                     dwFlags: MOUSEEVENTF_MOVE,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: ZHICHI_INPUT_EXTRA_INFO,
                 },
             },
         };
@@ -618,7 +635,7 @@ impl WinInputEngine {
                         mouseData: 0,
                         dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: ZHICHI_INPUT_EXTRA_INFO,
                     },
                 },
             };
@@ -648,7 +665,7 @@ impl WinInputEngine {
                     mouseData: data,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: ZHICHI_INPUT_EXTRA_INFO,
                 },
             },
         };
@@ -669,7 +686,7 @@ impl WinInputEngine {
                         mouseData: (dy as i32) as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: ZHICHI_INPUT_EXTRA_INFO,
                     },
                 },
             });
@@ -684,7 +701,7 @@ impl WinInputEngine {
                         mouseData: (dx as i32) as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: ZHICHI_INPUT_EXTRA_INFO,
                     },
                 },
             });
@@ -728,7 +745,7 @@ impl WinInputEngine {
                     wScan: scancode,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: ZHICHI_INPUT_EXTRA_INFO,
                 },
             },
         };
@@ -738,6 +755,7 @@ impl WinInputEngine {
     }
 
     pub fn touch_event(&self, slot_u8: u8, phase: TouchPhase, x: i32, y: i32) {
+        LAST_REMOTE_TOUCH_MS.store(now_unix_ms(), Ordering::Relaxed);
         let slot = (slot_u8 as usize).min(MAX_TOUCH_CONTACTS - 1);
         self.ensure_heartbeat();
 

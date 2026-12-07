@@ -105,6 +105,14 @@ struct RemoteControlMenuView: View {
     private var controlTab: some View {
         VStack(spacing: 12) {
             cardGroup {
+                toggleRow(
+                    "隐私屏",
+                    isOn: Binding(
+                        get: { session.privacyModeEnabled },
+                        set: { session.setPrivacyMode($0) }
+                    )
+                )
+                rowDivider
                 toggleRow("远程音频", isOn: $audioEnabled)
                 rowDivider
                 toggleRow("虚拟鼠标", isOn: $virtualMouseActive)

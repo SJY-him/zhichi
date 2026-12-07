@@ -275,6 +275,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn set_privacy_mode(&self, _enabled: bool) -> (bool, u8) {
         (false, 1)
     }
+    fn is_privacy_mode_active(&self) -> bool {
+        false
+    }
 }
 
 pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -> Result<()> {
@@ -577,16 +580,25 @@ async fn handle_session<P: HostPlatform>(
             })
     };
 
-    // Cursor 60Hz feedback task
+    // Cursor 60Hz & privacy-state feedback task
     let cursor_task = {
         let stop = stop.clone();
         let plat = platform.clone();
         let tx = tx_ctrl.clone();
         tokio::spawn(async move {
             let mut last: Option<CursorSnapshot> = None;
+            let mut last_privacy: Option<bool> = None;
             let mut ticker = tokio::time::interval(Duration::from_millis(16));
             while !stop.load(Ordering::Relaxed) {
                 ticker.tick().await;
+                let cur_priv = plat.is_privacy_mode_active();
+                if last_privacy != Some(cur_priv) {
+                    last_privacy = Some(cur_priv);
+                    let _ = tx.try_send(ControlMessage::PrivacyModeState {
+                        enabled: cur_priv,
+                        code: 0,
+                    });
+                }
                 if let Some(snap) = plat.cursor_snapshot() {
                     if last != Some(snap) {
                         last = Some(snap);
@@ -836,6 +848,9 @@ async fn handle_session<P: HostPlatform>(
     stop.store(true, Ordering::Relaxed);
     stop_notify.notify_waiters();
     platform.release_all_inputs();
+    if platform.is_privacy_mode_active() {
+        let _ = platform.set_privacy_mode(false);
+    }
     if active_token.load(Ordering::Relaxed) == session_token {
         active_token.store(0, Ordering::Relaxed);
         *active_udp_peer.lock().unwrap() = None;

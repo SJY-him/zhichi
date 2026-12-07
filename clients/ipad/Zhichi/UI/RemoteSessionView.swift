@@ -76,6 +76,11 @@ struct RemoteSessionView: View {
                         HStack {
                             Spacer()
                             HStack(spacing: 7) {
+                                if session.privacyModeEnabled {
+                                    Image(systemName: "eye.slash")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("·").foregroundColor(palette.tertiaryText)
+                                }
                                 Text("\(session.fps) FPS")
                                 Text("·").foregroundColor(palette.tertiaryText)
                                 Text("\(session.rttMs) ms")

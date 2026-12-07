@@ -65,6 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zhichi_host_core::{HostRuntimeState, HostStatusSnapshot};
 use zhichi_proto::VideoCodec;
 
+use crate::privacy::PrivacyController;
 use crate::sysinfo::{
     enumerate_ipv4_addresses, is_autostart_enabled, read_clipboard_text, set_autostart_enabled,
     write_clipboard_text, NetAddress,
@@ -110,6 +111,7 @@ enum HitId {
     Fps(u8),
     Bitrate(u32),
     AutostartToggle,
+    PrivacyToggle,
     QuitApp,
 }
 
@@ -375,6 +377,7 @@ unsafe fn decode_logo_bitmap(rt: &ID2D1DCRenderTarget) -> Result<ID2D1Bitmap> {
 struct AppState {
     hwnd: HWND,
     runtime: Arc<HostRuntimeState>,
+    privacy: Arc<PrivacyController>,
     gfx: GfxResources,
     dpi: u32,
     dark_mode: bool,
@@ -629,7 +632,20 @@ impl AppState {
                     self.invalidate();
                 }
             }
+            HitId::PrivacyToggle => {
+                let target = !self.privacy.is_enabled();
+                let (actual, code) = self.privacy.set_enabled(target);
+                if code != 0 {
+                    self.show_toast("隐私屏启动失败");
+                } else if actual {
+                    self.show_toast("隐私屏已开启 (Ctrl+P 退出)");
+                } else {
+                    self.show_toast("隐私屏已关闭");
+                }
+                self.invalidate();
+            }
             HitId::QuitApp => {
+                let _ = self.privacy.set_enabled(false);
                 self.remove_tray_icon();
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -1069,7 +1085,7 @@ impl AppState {
             );
         }
 
-        // --- 6. Bottom Controls: Autostart Toggle + Quit ---
+        // --- 6. Bottom Controls: Autostart + Privacy Screen + Quit ---
         y += 138.0;
         let footer_r = rect(pad, y, content_w, 52.0);
         rt.FillRoundedRectangle(&rrect(footer_r, 14.0), &b_card);
@@ -1079,12 +1095,12 @@ impl AppState {
             rt,
             "开机自启",
             &self.gfx.fmt_body,
-            rect(footer_r.left + 16.0, footer_r.top, 84.0, 52.0),
+            rect(footer_r.left + 14.0, footer_r.top, 70.0, 52.0),
             &b_text,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        let sw_r = rect(footer_r.left + 94.0, footer_r.top + 14.0, 42.0, 24.0);
+        let sw_r = rect(footer_r.left + 84.0, footer_r.top + 14.0, 40.0, 24.0);
         self.push_hit(HitId::AutostartToggle, sw_r, false);
         if self.autostart {
             rt.FillRoundedRectangle(&rrect(sw_r, 12.0), &b_accent);
@@ -1102,6 +1118,42 @@ impl AppState {
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: pt2(sw_r.left + 12.0, sw_r.top + 12.0),
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                &b_sec,
+            );
+        }
+
+        // Privacy Screen toggle
+        draw_text(
+            rt,
+            "隐私屏",
+            &self.gfx.fmt_body,
+            rect(footer_r.left + 144.0, footer_r.top, 56.0, 52.0),
+            &b_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        let priv_on = self.privacy.is_enabled();
+        let priv_r = rect(footer_r.left + 200.0, footer_r.top + 14.0, 40.0, 24.0);
+        self.push_hit(HitId::PrivacyToggle, priv_r, false);
+        if priv_on {
+            rt.FillRoundedRectangle(&rrect(priv_r, 12.0), &b_accent);
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt2(priv_r.right - 12.0, priv_r.top + 12.0),
+                    radiusX: 8.5,
+                    radiusY: 8.5,
+                },
+                &b_accent_fg,
+            );
+        } else {
+            rt.FillRoundedRectangle(&rrect(priv_r, 12.0), &b_card_sub);
+            rt.DrawRoundedRectangle(&rrect(priv_r, 12.0), &b_border_strong, 1.0, None);
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt2(priv_r.left + 12.0, priv_r.top + 12.0),
                     radiusX: 8.0,
                     radiusY: 8.0,
                 },
@@ -1304,12 +1356,16 @@ pub fn focus_existing_instance() -> bool {
     }
 }
 
-pub fn run_gui(runtime: Arc<HostRuntimeState>, start_minimized: bool) -> Result<()> {
+pub fn run_gui(
+    runtime: Arc<HostRuntimeState>,
+    privacy: Arc<PrivacyController>,
+    start_minimized: bool,
+) -> Result<()> {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let should_uninit = hr.is_ok();
 
-        let res = run_gui_inner(runtime, start_minimized);
+        let res = run_gui_inner(runtime, privacy, start_minimized);
 
         if should_uninit {
             CoUninitialize();
@@ -1318,7 +1374,11 @@ pub fn run_gui(runtime: Arc<HostRuntimeState>, start_minimized: bool) -> Result<
     }
 }
 
-unsafe fn run_gui_inner(runtime: Arc<HostRuntimeState>, start_minimized: bool) -> Result<()> {
+unsafe fn run_gui_inner(
+    runtime: Arc<HostRuntimeState>,
+    privacy: Arc<PrivacyController>,
+    start_minimized: bool,
+) -> Result<()> {
     let hinstance = GetModuleHandleW(None)?;
     let app_icon = LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16))
         .unwrap_or_default();
@@ -1380,6 +1440,7 @@ unsafe fn run_gui_inner(runtime: Arc<HostRuntimeState>, start_minimized: bool) -
     let state = Box::new(AppState {
         hwnd,
         runtime,
+        privacy,
         gfx,
         dpi,
         dark_mode,

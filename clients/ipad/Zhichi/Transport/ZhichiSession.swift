@@ -26,6 +26,7 @@ final class ZhichiSession: ObservableObject {
     @Published private(set) var cursorVisible: Bool = true
     @Published private(set) var cursorPosition: CGPoint = .zero
     @Published private(set) var hostOs: ZhichiProto.HostOs = .windows
+    @Published private(set) var privacyModeEnabled: Bool = false
 
     let decoder = VideoDecoder()
     let audioPlayer = ZhichiAudioPlayer()
@@ -161,6 +162,7 @@ final class ZhichiSession: ObservableObject {
                 self.hasReceivedFrame = false
                 self.fps = 0
                 self.rttMs = 0
+                self.privacyModeEnabled = false
             }
         }
     }
@@ -360,6 +362,11 @@ final class ZhichiSession: ObservableObject {
                 : nil
             DispatchQueue.main.async {
                 self.onTextCaretRect?(rect)
+            }
+
+        case let .privacyModeState(enabled, _):
+            DispatchQueue.main.async {
+                self.privacyModeEnabled = enabled
             }
 
         default:

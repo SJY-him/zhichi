@@ -5,6 +5,7 @@ mod caret;
 mod gui;
 mod hid;
 mod input;
+mod privacy;
 mod sysinfo;
 mod video;
 
@@ -27,15 +28,18 @@ use zhichi_host_core::{
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
 
 use crate::input::WinInputEngine;
+use crate::privacy::PrivacyController;
 
 struct WindowsPlatform {
     input: WinInputEngine,
+    privacy: Arc<PrivacyController>,
 }
 
 impl WindowsPlatform {
-    fn new() -> Self {
+    fn new(privacy: Arc<PrivacyController>) -> Self {
         Self {
             input: WinInputEngine::new(),
+            privacy,
         }
     }
 }
@@ -120,6 +124,14 @@ impl HostPlatform for WindowsPlatform {
     fn set_clipboard_text(&self, text: &str) {
         sysinfo::write_clipboard_text(text);
     }
+
+    fn set_privacy_mode(&self, enabled: bool) -> (bool, u8) {
+        self.privacy.set_enabled(enabled)
+    }
+
+    fn is_privacy_mode_active(&self) -> bool {
+        self.privacy.is_enabled()
+    }
 }
 
 fn run_video_self_test() -> Result<()> {
@@ -175,6 +187,7 @@ fn main() -> Result<()> {
         a == "--self-test-video"
             || a == "--self-test-encoder"
             || a == "--self-test-audio"
+            || a == "--self-test-privacy"
             || a == "--headless"
     });
     if cli_mode {
@@ -209,6 +222,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--self-test-audio") {
         return audio::run_audio_self_test();
     }
+    if args.iter().any(|a| a == "--self-test-privacy") {
+        return privacy::run_privacy_self_test();
+    }
 
     let config_path = std::env::current_exe()
         .ok()
@@ -217,7 +233,8 @@ fn main() -> Result<()> {
 
     let config = HostConfig::load_or_create(&config_path)?;
     let runtime = Arc::new(HostRuntimeState::new(config_path, config));
-    let platform = Arc::new(WindowsPlatform::new());
+    let privacy = Arc::new(PrivacyController::new());
+    let platform = Arc::new(WindowsPlatform::new(privacy.clone()));
 
     if args.iter().any(|a| a == "--headless") {
         let rt = tokio::runtime::Runtime::new()?;
@@ -254,5 +271,5 @@ fn main() -> Result<()> {
         })?;
 
     let start_minimized = args.iter().any(|a| a == "--minimized");
-    gui::run_gui(runtime, start_minimized)
+    gui::run_gui(runtime, privacy, start_minimized)
 }
