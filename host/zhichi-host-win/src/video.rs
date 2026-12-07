@@ -79,13 +79,7 @@ pub fn primary_display_size() -> (u16, u16) {
     }
 }
 
-struct DxgiCapture {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
-    width: u32,
-    height: u32,
-    // GPU BGRA -> NV12 converter
+struct GpuBgraToNv12 {
     video_context: ID3D11VideoContext,
     _video_device: ID3D11VideoDevice,
     processor: ID3D11VideoProcessor,
@@ -94,6 +88,207 @@ struct DxgiCapture {
     bgra_input_view: ID3D11VideoProcessorInputView,
     nv12_tex: ID3D11Texture2D,
     nv12_output_view: ID3D11VideoProcessorOutputView,
+}
+
+impl GpuBgraToNv12 {
+    unsafe fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let video_device: ID3D11VideoDevice = device.cast().context("ID3D11VideoDevice")?;
+        let video_context: ID3D11VideoContext = context.cast().context("ID3D11VideoContext")?;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: width,
+            InputHeight: height,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: width,
+            OutputHeight: height,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = video_device
+            .CreateVideoProcessorEnumerator(&content_desc)
+            .context("CreateVideoProcessorEnumerator")?;
+        let processor = video_device
+            .CreateVideoProcessor(&enumerator, 0)
+            .context("CreateVideoProcessor")?;
+
+        let bgra_flags = enumerator
+            .CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
+            .unwrap_or(0);
+        let nv12_flags = enumerator
+            .CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
+            .unwrap_or(0);
+        log::info!(
+            "D3D11 VideoProcessor formats: BGRA=0x{bgra_flags:X} NV12=0x{nv12_flags:X} ({width}x{height})"
+        );
+
+        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+
+        // Different GPU drivers (Intel / NVIDIA / AMD) vary on accepted BindFlags for VPIV.
+        let bgra_bind_candidates: [u32; 4] = [
+            0,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ];
+        let mut bgra_pair: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView)> = None;
+        let mut last_in_err = anyhow!("no BGRA input view candidate succeeded");
+        for bind_flags in bgra_bind_candidates {
+            let bgra_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind_flags,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            if let Err(e) = device.CreateTexture2D(&bgra_desc, None, Some(&mut tex)) {
+                last_in_err = anyhow!("CreateTexture2D BGRA (bind=0x{bind_flags:X}): {e}");
+                continue;
+            }
+            let tex = tex.unwrap();
+            let mut view = None;
+            match video_device.CreateVideoProcessorInputView(
+                &tex,
+                &enumerator,
+                &in_view_desc,
+                Some(&mut view),
+            ) {
+                Ok(()) => {
+                    log::info!("CreateVideoProcessorInputView succeeded with BindFlags=0x{bind_flags:X}");
+                    bgra_pair = Some((tex, view.unwrap()));
+                    break;
+                }
+                Err(e) => {
+                    log::debug!("CreateVideoProcessorInputView failed for BindFlags=0x{bind_flags:X}: {e}");
+                    last_in_err = anyhow!("CreateVideoProcessorInputView (bind=0x{bind_flags:X}): {e}");
+                }
+            }
+        }
+        let (bgra_copy, bgra_input_view) = bgra_pair.ok_or(last_in_err)?;
+
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
+                    MipSlice: 0,
+                },
+            },
+        };
+        let nv12_bind_candidates: [u32; 2] = [
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ];
+        let mut nv12_pair: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> = None;
+        let mut last_out_err = anyhow!("no NV12 output view candidate succeeded");
+        for bind_flags in nv12_bind_candidates {
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind_flags,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            if let Err(e) = device.CreateTexture2D(&nv12_desc, None, Some(&mut tex)) {
+                last_out_err = anyhow!("CreateTexture2D NV12 (bind=0x{bind_flags:X}): {e}");
+                continue;
+            }
+            let tex = tex.unwrap();
+            let mut view = None;
+            match video_device.CreateVideoProcessorOutputView(
+                &tex,
+                &enumerator,
+                &out_view_desc,
+                Some(&mut view),
+            ) {
+                Ok(()) => {
+                    log::info!("CreateVideoProcessorOutputView succeeded with BindFlags=0x{bind_flags:X}");
+                    nv12_pair = Some((tex, view.unwrap()));
+                    break;
+                }
+                Err(e) => {
+                    log::debug!("CreateVideoProcessorOutputView failed for BindFlags=0x{bind_flags:X}: {e}");
+                    last_out_err = anyhow!("CreateVideoProcessorOutputView (bind=0x{bind_flags:X}): {e}");
+                }
+            }
+        }
+        let (nv12_tex, nv12_output_view) = nv12_pair.ok_or(last_out_err)?;
+
+        Ok(Self {
+            video_context,
+            _video_device: video_device,
+            processor,
+            _enumerator: enumerator,
+            bgra_copy,
+            bgra_input_view,
+            nv12_tex,
+            nv12_output_view,
+        })
+    }
+
+    unsafe fn convert(&self, context: &ID3D11DeviceContext, src_bgra: &ID3D11Texture2D) -> Result<()> {
+        context.CopyResource(&self.bgra_copy, src_bgra);
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
+            ..Default::default()
+        };
+        let mut streams = [stream];
+        let res = self.video_context.VideoProcessorBlt(
+            &self.processor,
+            &self.nv12_output_view,
+            0,
+            &streams,
+        );
+        let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
+        res.context("VideoProcessorBlt")
+    }
+}
+
+struct DxgiCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    width: u32,
+    height: u32,
+    converter: GpuBgraToNv12,
     has_frame: bool,
 }
 
@@ -152,115 +347,7 @@ impl DxgiCapture {
                 .DuplicateOutput(&device)
                 .context("IDXGIOutput1::DuplicateOutput")?;
 
-            // Create GPU BGRA -> NV12 video processor
-            let video_device: ID3D11VideoDevice = device.cast().context("ID3D11VideoDevice")?;
-            let video_context: ID3D11VideoContext =
-                context.cast().context("ID3D11VideoContext")?;
-
-            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                InputWidth: width,
-                InputHeight: height,
-                OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                OutputWidth: width,
-                OutputHeight: height,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-            };
-            let enumerator = video_device
-                .CreateVideoProcessorEnumerator(&content_desc)
-                .context("CreateVideoProcessorEnumerator")?;
-            let processor = video_device
-                .CreateVideoProcessor(&enumerator, 0)
-                .context("CreateVideoProcessor")?;
-
-            let bgra_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut bgra_copy = None;
-            device
-                .CreateTexture2D(&bgra_desc, None, Some(&mut bgra_copy))
-                .context("CreateTexture2D BGRA")?;
-            let bgra_copy = bgra_copy.unwrap();
-
-            let mut bgra_input_view = None;
-            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            video_device
-                .CreateVideoProcessorInputView(
-                    &bgra_copy,
-                    &enumerator,
-                    &in_view_desc,
-                    Some(&mut bgra_input_view),
-                )
-                .context("CreateVideoProcessorInputView")?;
-            let bgra_input_view = bgra_input_view.unwrap();
-
-            let nv12_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut nv12_tex = None;
-            device
-                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
-                .context("CreateTexture2D NV12")?;
-            let nv12_tex = nv12_tex.unwrap();
-
-            let mut nv12_output_view = None;
-            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
-                        MipSlice: 0,
-                    },
-                },
-            };
-            video_device
-                .CreateVideoProcessorOutputView(
-                    &nv12_tex,
-                    &enumerator,
-                    &out_view_desc,
-                    Some(&mut nv12_output_view),
-                )
-                .context("CreateVideoProcessorOutputView")?;
-            let nv12_output_view = nv12_output_view.unwrap();
+            let converter = GpuBgraToNv12::new(&device, &context, width, height)?;
 
             log::info!("DXGI Desktop Duplication ready: {width}x{height} (GPU NV12 converter active)");
             Ok(Self {
@@ -269,20 +356,13 @@ impl DxgiCapture {
                 duplication,
                 width,
                 height,
-                video_context,
-                _video_device: video_device,
-                processor,
-                _enumerator: enumerator,
-                bgra_copy,
-                bgra_input_view,
-                nv12_tex,
-                nv12_output_view,
+                converter,
                 has_frame: false,
             })
         }
     }
 
-    /// Acquires the next desktop frame (if updated) and updates `nv12_tex` in VRAM.
+    /// Acquires the next desktop frame (if updated) and updates `converter.nv12_tex` in VRAM.
     /// Returns `Ok(true)` if a new frame was captured, `Ok(false)` on timeout.
     fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
         unsafe {
@@ -295,22 +375,11 @@ impl DxgiCapture {
                 Ok(()) => {
                     if let Some(res) = resource {
                         if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
-                            self.context.CopyResource(&self.bgra_copy, &src_tex);
-                            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                                Enable: true.into(),
-                                pInputSurface: std::mem::ManuallyDrop::new(Some(
-                                    self.bgra_input_view.clone(),
-                                )),
-                                ..Default::default()
-                            };
-                            let blt_res = self.video_context.VideoProcessorBlt(
-                                &self.processor,
-                                &self.nv12_output_view,
-                                0,
-                                &[stream],
-                            );
-                            let _ = blt_res;
-                            self.has_frame = true;
+                            if let Err(e) = self.converter.convert(&self.context, &src_tex) {
+                                log::warn!("GPU BGRA->NV12 convert error: {e:#}");
+                            } else {
+                                self.has_frame = true;
+                            }
                         }
                     }
                     let _ = self.duplication.ReleaseFrame();
@@ -880,28 +949,32 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                 let _ = mt.SetMultithreadProtected(true);
             }
 
-            let width = 1920u32;
-            let height = 1080u32;
-            let nv12_desc = D3D11_TEXTURE2D_DESC {
+            let width = 2560u32;
+            let height = 1600u32;
+            let converter = GpuBgraToNv12::new(&device, &context, width, height)?;
+
+            let src_bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut nv12_tex = None;
+            let mut src_bgra = None;
             device
-                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
-                .context("CreateTexture2D NV12")?;
-            let nv12_tex = nv12_tex.unwrap();
+                .CreateTexture2D(&src_bgra_desc, None, Some(&mut src_bgra))
+                .context("CreateTexture2D synthetic BGRA")?;
+            let src_bgra = src_bgra.unwrap();
+
+            converter.convert(&context, &src_bgra)?;
 
             let mut encoder = MfEncoder::new(
                 &device,
@@ -910,7 +983,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                 VideoStreamConfig {
                     codec: VideoCodec::H265,
                     fps: 60,
-                    bitrate_kbps: 12_000,
+                    bitrate_kbps: 20_000,
                 },
             )?;
 
@@ -918,9 +991,10 @@ pub fn run_encoder_only_self_test() -> Result<()> {
             let mut keyframes = 0u32;
             let mut total_bytes = 0usize;
             for i in 0..30i64 {
+                converter.convert(&context, &src_bgra)?;
                 let pkts = encoder.encode_surface(
                     &context,
-                    &nv12_tex,
+                    &converter.nv12_tex,
                     i * 166_666,
                     166_666,
                     i == 0,
@@ -1032,7 +1106,7 @@ pub fn run_win_video_pipeline(
 
                 let encoded_list = encoder.encode_surface(
                     &capture.context,
-                    &capture.nv12_tex,
+                    &capture.converter.nv12_tex,
                     pts_100ns,
                     dur_100ns,
                     kf_requested || frame_id == 0,
