@@ -155,6 +155,128 @@ struct KeymapControl: Identifiable, Codable, Equatable {
     var groupId: String = ""
     /// Group tag controlled by a `toggleGroup` button (empty = hide all non-toggleGroup controls)
     var targetGroupId: String = ""
+
+    init(
+        id: String = UUID().uuidString,
+        type: KeymapControlType,
+        label: String,
+        x: Double,
+        y: Double,
+        size: Double = 60,
+        widthRatio: Double = 0.45,
+        heightRatio: Double = 0.72,
+        opacity: Double = 0.72,
+        bindingId: String = "space",
+        comboBindingIds: [String] = [],
+        sprintBindingId: String? = "shift",
+        sensitivity: Double = 2.0,
+        toggleMode: Bool = false,
+        holdToAim: Bool = false,
+        groupId: String = "",
+        targetGroupId: String = ""
+    ) {
+        self.id = id
+        self.type = type
+        self.label = label
+        self.x = x
+        self.y = y
+        self.size = size
+        self.widthRatio = widthRatio
+        self.heightRatio = heightRatio
+        self.opacity = opacity
+        self.bindingId = bindingId
+        self.comboBindingIds = comboBindingIds
+        self.sprintBindingId = sprintBindingId
+        self.sensitivity = sensitivity
+        self.toggleMode = toggleMode
+        self.holdToAim = holdToAim
+        self.groupId = groupId
+        self.targetGroupId = targetGroupId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, label, x, y, size, widthRatio, heightRatio, opacity
+        case bindingId, comboBindingIds, sprintBindingId
+        case sensitivity, toggleMode, holdToAim, groupId, targetGroupId
+        // Legacy RustDesk Flutter keymap JSON keys
+        case bindings, autoSprint, targetControlIds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawType = (try? c.decode(String.self, forKey: .type)) ?? "keyButton"
+        let decodedType = KeymapControlType(rawValue: rawType) ?? .keyButton
+        self.type = decodedType
+
+        let rawId = (try? c.decode(String.self, forKey: .id)) ?? ""
+        self.id = rawId.isEmpty ? UUID().uuidString : rawId
+
+        // Support both Zhichi (`bindingId` + `comboBindingIds`) and legacy RustDesk (`bindings: [String]`)
+        let legacyBindings = (try? c.decode([String].self, forKey: .bindings)) ?? []
+        if let bid = try? c.decode(String.self, forKey: .bindingId), !bid.isEmpty {
+            self.bindingId = bid
+            self.comboBindingIds = (try? c.decode([String].self, forKey: .comboBindingIds)) ?? []
+        } else if !legacyBindings.isEmpty {
+            self.bindingId = legacyBindings[0]
+            self.comboBindingIds = Array(legacyBindings.dropFirst())
+        } else {
+            self.bindingId = "space"
+            self.comboBindingIds = []
+        }
+
+        let fallbackLabel: String = {
+            if decodedType == .toggleGroup { return "显隐" }
+            if decodedType == .cameraPad { return "视角" }
+            if decodedType == .joystick { return "WASD" }
+            return GameKeyCatalog.spec(for: self.bindingId)?.label ?? self.bindingId.uppercased()
+        }()
+        let rawLabel = try? c.decode(String.self, forKey: .label)
+        self.label = (rawLabel?.isEmpty == false) ? rawLabel! : fallbackLabel
+
+        self.x = min(0.98, max(0.02, (try? c.decode(Double.self, forKey: .x)) ?? 0.5))
+        self.y = min(0.96, max(0.04, (try? c.decode(Double.self, forKey: .y)) ?? 0.5))
+        let defaultSize: Double = decodedType == .joystick ? 144 : 56
+        self.size = min(220, max(36, (try? c.decode(Double.self, forKey: .size)) ?? defaultSize))
+        self.widthRatio = min(0.95, max(0.15, (try? c.decode(Double.self, forKey: .widthRatio)) ?? 0.48))
+        self.heightRatio = min(0.95, max(0.15, (try? c.decode(Double.self, forKey: .heightRatio)) ?? 0.82))
+        let defaultOpacity: Double = decodedType == .cameraPad ? 0.16 : 0.72
+        self.opacity = min(1.0, max(0.10, (try? c.decode(Double.self, forKey: .opacity)) ?? defaultOpacity))
+
+        if c.contains(.sprintBindingId) {
+            self.sprintBindingId = try? c.decode(String.self, forKey: .sprintBindingId)
+        } else if let autoSprint = try? c.decode(Bool.self, forKey: .autoSprint) {
+            self.sprintBindingId = autoSprint ? "shift" : nil
+        } else {
+            self.sprintBindingId = decodedType == .joystick ? "shift" : nil
+        }
+
+        self.sensitivity = min(6.0, max(0.3, (try? c.decode(Double.self, forKey: .sensitivity)) ?? 1.6))
+        self.toggleMode = (try? c.decode(Bool.self, forKey: .toggleMode)) ?? false
+        self.holdToAim = (try? c.decode(Bool.self, forKey: .holdToAim)) ?? false
+        self.groupId = (try? c.decode(String.self, forKey: .groupId)) ?? ""
+        self.targetGroupId = (try? c.decode(String.self, forKey: .targetGroupId)) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(type, forKey: .type)
+        try c.encode(label, forKey: .label)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(size, forKey: .size)
+        try c.encode(widthRatio, forKey: .widthRatio)
+        try c.encode(heightRatio, forKey: .heightRatio)
+        try c.encode(opacity, forKey: .opacity)
+        try c.encode(bindingId, forKey: .bindingId)
+        try c.encode(comboBindingIds, forKey: .comboBindingIds)
+        try c.encodeIfPresent(sprintBindingId, forKey: .sprintBindingId)
+        try c.encode(sensitivity, forKey: .sensitivity)
+        try c.encode(toggleMode, forKey: .toggleMode)
+        try c.encode(holdToAim, forKey: .holdToAim)
+        try c.encode(groupId, forKey: .groupId)
+        try c.encode(targetGroupId, forKey: .targetGroupId)
+    }
 }
 
 struct KeymapScheme: Identifiable, Codable, Equatable {
@@ -447,15 +569,93 @@ final class GameKeymapStore: ObservableObject {
     }
 
     func importSchemeJSON(_ json: String) -> Bool {
-        guard let data = json.data(using: .utf8),
-              var decoded = try? JSONDecoder().decode(KeymapScheme.self, from: data) else {
+        let trimmed = json
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+        guard let data = trimmed.data(using: .utf8),
+              let rawObj = try? JSONSerialization.jsonObject(with: data) else {
             return false
         }
-        decoded.id = UUID().uuidString
-        schemes.append(decoded)
-        activeSchemeId = decoded.id
-        save()
-        return true
+
+        // Accept either a single scheme object `{ ... }` or an array of schemes `[ { ... }, ... ]`
+        let schemeDicts: [[String: Any]]
+        if let dict = rawObj as? [String: Any] {
+            if let nested = dict["schemes"] as? [[String: Any]] {
+                schemeDicts = nested
+            } else {
+                schemeDicts = [dict]
+            }
+        } else if let arr = rawObj as? [[String: Any]] {
+            schemeDicts = arr
+        } else {
+            return false
+        }
+
+        var importedAny = false
+        for dict in schemeDicts {
+            guard let parsed = parseFlexibleSchemeDict(dict) else { continue }
+            schemes.append(parsed)
+            activeSchemeId = parsed.id
+            importedAny = true
+        }
+        if importedAny {
+            save()
+        }
+        return importedAny
+    }
+
+    /// Parses both Zhichi JSON and legacy RustDesk Flutter keymap JSON (`bindings`, `autoSprint`,
+    /// scheme-level `opacity`, and `toggleGroup.targetControlIds`).
+    private func parseFlexibleSchemeDict(_ dict: [String: Any]) -> KeymapScheme? {
+        guard let rawAnyControls = dict["controls"] as? [Any] else { return nil }
+        let rawControls = rawAnyControls.compactMap { $0 as? [String: Any] }
+        let rawName = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let schemeName = (rawName?.isEmpty == false) ? rawName! : "导入方案"
+        let schemeOpacity = (dict["opacity"] as? NSNumber)?.doubleValue
+
+        var controls: [KeymapControl] = []
+        var legacyToggleTargets: [(toggleIdx: Int, targetIds: [String])] = []
+
+        for ctrlDict in rawControls {
+            guard let ctrlData = try? JSONSerialization.data(withJSONObject: ctrlDict),
+                  var ctrl = try? JSONDecoder().decode(KeymapControl.self, from: ctrlData) else {
+                continue
+            }
+            // Inherit legacy scheme-level opacity when control-level opacity is omitted
+            if ctrlDict["opacity"] == nil, let op = schemeOpacity {
+                ctrl.opacity = ctrl.type == .cameraPad ? min(0.24, max(0.10, op * 0.30)) : min(1.0, max(0.15, op))
+            }
+            let idx = controls.count
+            controls.append(ctrl)
+            if ctrl.type == .toggleGroup,
+               let rawTargets = ctrlDict["targetControlIds"] as? [Any] {
+                let targets = rawTargets.map { "\($0)" }
+                if !targets.isEmpty {
+                    legacyToggleTargets.append((idx, targets))
+                }
+            }
+        }
+
+        // Translate legacy RustDesk `targetControlIds` into Zhichi `groupId` / `targetGroupId`
+        for (groupNum, entry) in legacyToggleTargets.enumerated() {
+            let groupTag = "grp_\(groupNum + 1)"
+            let targetSet = Set(entry.targetIds)
+            controls[entry.toggleIdx].targetGroupId = groupTag
+            for i in controls.indices where targetSet.contains(controls[i].id) {
+                controls[i].groupId = groupTag
+            }
+        }
+
+        // Regenerate fresh unique control IDs so importing duplicates never collides
+        for i in controls.indices {
+            controls[i].id = UUID().uuidString
+        }
+
+        return KeymapScheme(
+            id: UUID().uuidString,
+            name: schemeName,
+            controls: controls
+        )
     }
 
     private func load() {
