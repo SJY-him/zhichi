@@ -58,6 +58,7 @@ final class ZhichiPointerLockBridge {
 
     func refreshRootController() {
         DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = self.inRemoteSession && self.appActive
             guard let vc = self.rootController else { return }
             vc.applySystemInputState(
                 inSession: self.inRemoteSession,
