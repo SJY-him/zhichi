@@ -9,6 +9,9 @@ struct GameKeymapMenuOverlay: View {
 
     @State private var showingNewPrompt = false
     @State private var newSchemeName = ""
+    @State private var showingUrlPrompt = false
+    @State private var importUrlText = ""
+    @State private var isDownloadingUrl = false
     @State private var feedbackText: String?
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
@@ -158,23 +161,39 @@ struct GameKeymapMenuOverlay: View {
                             }
                         }
 
-                        HStack(spacing: 8) {
+                        HStack(spacing: 7) {
                             actionPill("复制") {
                                 store.duplicateActiveScheme()
                                 showFeedback("已复制")
                             }
-                            actionPill("导出 JSON") {
+                            actionPill("导出") {
                                 if let json = store.exportActiveSchemeJSON() {
                                     UIPasteboard.general.string = json
                                     showFeedback("已复制 JSON")
                                 }
                             }
-                            actionPill("导入 JSON") {
-                                if let raw = UIPasteboard.general.string, store.importSchemeJSON(raw) {
+                            actionPill("导入JSON") {
+                                guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      !raw.isEmpty else {
+                                    showFeedback("剪贴板为空")
+                                    return
+                                }
+                                if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
+                                    startUrlImport(raw)
+                                } else if store.importSchemeJSON(raw) {
                                     showFeedback("已导入")
                                 } else {
-                                    showFeedback("剪贴板无效")
+                                    showFeedback("JSON 无效")
                                 }
+                            }
+                            actionPill(isDownloadingUrl ? "导入中" : "URL导入") {
+                                if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   clip.lowercased().hasPrefix("http://") || clip.lowercased().hasPrefix("https://") {
+                                    importUrlText = clip
+                                } else {
+                                    importUrlText = ""
+                                }
+                                showingUrlPrompt = true
                             }
                         }
                     }
@@ -200,12 +219,38 @@ struct GameKeymapMenuOverlay: View {
                 store.createScheme(name: newSchemeName)
             }
         }
+        .alert("从 URL 导入方案", isPresented: $showingUrlPrompt) {
+            TextField("https://...", text: $importUrlText)
+                .keyboardType(.URL)
+                .autocorrectionDisabled()
+            Button("取消", role: .cancel) {}
+            Button("导入") {
+                startUrlImport(importUrlText)
+            }
+        }
+    }
+
+    private func startUrlImport(_ urlStr: String) {
+        guard !isDownloadingUrl else { return }
+        isDownloadingUrl = true
+        feedbackText = "下载中..."
+        store.importSchemeFromURL(urlStr) { result in
+            isDownloadingUrl = false
+            switch result {
+            case .success(let count):
+                showFeedback(count > 1 ? "已导入 \(count) 个方案" : "已导入")
+            case .failure(let err):
+                showFeedback(err.localizedDescription)
+            }
+        }
     }
 
     private func actionPill(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
                 .foregroundColor(palette.primaryText)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)

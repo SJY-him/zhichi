@@ -604,6 +604,71 @@ final class GameKeymapStore: ObservableObject {
         return importedAny
     }
 
+    /// Downloads a keymap JSON from an HTTP/HTTPS URL (auto-converting GitHub `blob` URLs to raw)
+    /// and imports it via `importSchemeJSON`.
+    func importSchemeFromURL(
+        _ rawUrl: String,
+        completion: @escaping (Result<Int, Error>) -> Void
+    ) {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = Self.normalizeImportURL(trimmed)
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            DispatchQueue.main.async {
+                completion(.failure(NSError(domain: "ZhichiKeymap", code: 1, userInfo: [NSLocalizedDescriptionKey: "链接无效"])))
+            }
+            return
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            if let error {
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
+            }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let err = NSError(
+                    domain: "ZhichiKeymap",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]
+                )
+                DispatchQueue.main.async { completion(.failure(err)) }
+                return
+            }
+            guard let data, let text = String(data: data, encoding: .utf8) else {
+                let err = NSError(domain: "ZhichiKeymap", code: 2, userInfo: [NSLocalizedDescriptionKey: "内容为空"])
+                DispatchQueue.main.async { completion(.failure(err)) }
+                return
+            }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let before = self.schemes.count
+                if self.importSchemeJSON(text) {
+                    let added = max(1, self.schemes.count - before)
+                    completion(.success(added))
+                } else {
+                    let err = NSError(domain: "ZhichiKeymap", code: 3, userInfo: [NSLocalizedDescriptionKey: "JSON 格式无效"])
+                    completion(.failure(err))
+                }
+            }
+        }.resume()
+    }
+
+    private static func normalizeImportURL(_ input: String) -> String {
+        // Convert GitHub web blob URL -> raw content URL automatically
+        if input.contains("github.com/") && input.contains("/blob/") {
+            return input
+                .replacingOccurrences(of: "https://github.com/", with: "https://raw.githubusercontent.com/")
+                .replacingOccurrences(of: "http://github.com/", with: "https://raw.githubusercontent.com/")
+                .replacingOccurrences(of: "/blob/", with: "/")
+        }
+        return input
+    }
+
     /// Parses both Zhichi JSON and legacy RustDesk Flutter keymap JSON (`bindings`, `autoSprint`,
     /// scheme-level `opacity`, and `toggleGroup.targetControlIds`).
     private func parseFlexibleSchemeDict(_ dict: [String: Any]) -> KeymapScheme? {
