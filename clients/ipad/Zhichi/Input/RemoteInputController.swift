@@ -36,15 +36,24 @@ private final class RemoteCursorView: UIView {
 }
 
 /// Native UIKit view controller hosting the Metal video surface, hardware pointer lock
-/// (`GCMouse`), raw hardware keyboard passthrough (`GCKeyboard`), 10-finger native touch,
-/// Apple Pencil pressure input, remote cursor overlay, and automatic IME/keyboard avoidance.
-final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDelegate {
+/// (`GCMouse`), raw hardware keyboard passthrough (`GCKeyboard`), full 10-finger native
+/// Windows touch pass-through (zero gesture conflict), native Windows Ink Apple Pencil
+/// pressure input, complete relative-mouse touch gestures, remote cursor overlay,
+/// and automatic IME/keyboard avoidance.
+final class RemoteCanvasViewController: UIViewController {
     let session: ZhichiSession
     let mtkView = MTKView()
     private(set) var renderer: MetalVideoRenderer?
     private let cursorView = RemoteCursorView()
 
-    var touchMode: Bool = true
+    var touchMode: Bool = true {
+        didSet {
+            if oldValue != touchMode {
+                releaseAllActiveTouches()
+                updateRemoteCursorAppearance()
+            }
+        }
+    }
     var canvasLocked: Bool = false
     var virtualMouseActive: Bool = false {
         didSet { updateRemoteCursorAppearance() }
@@ -63,9 +72,34 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
     private var lastRemoteInteractionPoint: CGPoint?
     private var lastInteractionAt: Date?
 
+    // Native 10-finger Windows touch + Apple Pencil state
     private var touchSlots: [ObjectIdentifier: UInt8] = [:]
-    private var mouseDragLastPoint: CGPoint?
-    private var mouseDragStartPoint: CGPoint?
+    private var slotLastRemote: [UInt8: CGPoint] = [:]
+    private var activePencilTouch: ObjectIdentifier?
+    private var pencilLastRemote: CGPoint = .zero
+
+    // Relative-mouse touch gesture state (when touchMode == false)
+    private var mouseTouches: [ObjectIdentifier: CGPoint] = [:]
+    private var mousePrimaryTouch: ObjectIdentifier?
+    private var mousePrimaryDownPoint: CGPoint = .zero
+    private var mousePrimaryMoved: Bool = false
+    private var mouseLongPressFired: Bool = false
+    private var mouseLongPressWork: DispatchWorkItem?
+    private var mouseTouchRemX: Double = 0
+    private var mouseTouchRemY: Double = 0
+
+    private var twoFingerActive: Bool = false
+    private var twoFingerStartTime: Date = .distantPast
+    private var twoFingerStartDist: CGFloat = 1
+    private var twoFingerPrevDist: CGFloat = 1
+    private var twoFingerStartMid: CGPoint = .zero
+    private var twoFingerPrevMid: CGPoint = .zero
+    private var twoFingerIsZoom: Bool = false
+    private var twoFingerMoved: Bool = false
+    private var twoFingerScrollRemX: Double = 0
+    private var twoFingerScrollRemY: Double = 0
+
+    // Hardware mouse/keyboard state
     private var mouseMoveRemainderX: Double = 0
     private var mouseMoveRemainderY: Double = 0
     private var scrollRemainderX: Double = 0
@@ -120,18 +154,6 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             }
             .store(in: &cancellables)
 
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-        pinch.cancelsTouchesInView = false
-        pinch.delegate = self
-        view.addGestureRecognizer(pinch)
-
-        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
-        twoFingerPan.minimumNumberOfTouches = 2
-        twoFingerPan.maximumNumberOfTouches = 2
-        twoFingerPan.cancelsTouchesInView = false
-        twoFingerPan.delegate = self
-        view.addGestureRecognizer(twoFingerPan)
-
         observeGameControllers()
         bindExistingControllers()
     }
@@ -141,6 +163,11 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
         setNeedsUpdateOfPrefersPointerLocked()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        releaseAllActiveTouches()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateRemoteCursorAppearance()
@@ -148,16 +175,11 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
 
     deinit {
         pendingCaretFallback?.cancel()
+        mouseLongPressWork?.cancel()
+        releaseAllActiveTouches()
         NotificationCenter.default.removeObserver(self)
         unbindMouse()
         unbindKeyboard()
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        true
     }
 
     func resetCanvasTransform() {
@@ -166,6 +188,34 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
         savedPanBeforeKeyboard = .zero
         mtkView.setNeedsDisplay()
         updateRemoteCursorAppearance()
+    }
+
+    func releaseAllActiveTouches() {
+        cancelMouseLongPress()
+        if activePencilTouch != nil {
+            activePencilTouch = nil
+            session.send(.penEvent(
+                phase: .up,
+                flags: 0,
+                x: Int32(pencilLastRemote.x),
+                y: Int32(pencilLastRemote.y),
+                pressure: 0
+            ))
+        }
+        if !touchSlots.isEmpty {
+            let slots = Array(touchSlots.values)
+            touchSlots.removeAll()
+            for slot in slots {
+                let pt = slotLastRemote.removeValue(forKey: slot) ?? .zero
+                session.send(.touchEvent(slot: slot, phase: .up, x: Int32(pt.x), y: Int32(pt.y)))
+            }
+        }
+        slotLastRemote.removeAll()
+        mouseTouches.removeAll()
+        mousePrimaryTouch = nil
+        twoFingerActive = false
+        twoFingerIsZoom = false
+        twoFingerMoved = false
     }
 
     // MARK: - Keyboard + IME Candidate Window Avoidance
@@ -179,7 +229,6 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             }
             activeKeyboardHeight = keyboardHeight
 
-            // Query Windows Win32/UIA caret; also schedule fast 180ms fallback using last interaction point
             pendingCaretFallback?.cancel()
             session.queryTextCaret()
             let fallback = DispatchWorkItem { [weak self] in
@@ -258,37 +307,7 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
         cursorView.frame.origin = CGPoint(x: pt.x - 1, y: pt.y - 1)
     }
 
-    // MARK: - Pinch Zoom & Two-Finger Pan
-
-    @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
-        guard !canvasLocked, let renderer else { return }
-        if gr.state == .changed {
-            let next = max(1.0, min(4.0, renderer.zoomScale * gr.scale))
-            renderer.zoomScale = next
-            if next <= 1.01 {
-                renderer.panOffset = .zero
-            }
-            gr.scale = 1.0
-            mtkView.setNeedsDisplay()
-            updateRemoteCursorAppearance()
-        }
-    }
-
-    @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
-        guard !canvasLocked, let renderer, renderer.zoomScale > 1.02 else { return }
-        if gr.state == .changed {
-            let delta = gr.translation(in: mtkView)
-            renderer.panOffset = CGPoint(
-                x: renderer.panOffset.x + delta.x,
-                y: renderer.panOffset.y + delta.y
-            )
-            gr.setTranslation(.zero, in: mtkView)
-            mtkView.setNeedsDisplay()
-            updateRemoteCursorAppearance()
-        }
-    }
-
-    // MARK: - Native Multi-Touch & Apple Pencil
+    // MARK: - Native Multi-Touch, Apple Pencil & Relative-Mouse Gestures
 
     private func allocSlot(for touch: UITouch) -> UInt8? {
         let key = ObjectIdentifier(touch)
@@ -301,48 +320,134 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
         return nil
     }
 
+    private func extractPenPressure(_ touch: UITouch) -> UInt16 {
+        if touch.maximumPossibleForce > 0.01 {
+            let norm = max(0.0, min(1.0, touch.force / touch.maximumPossibleForce))
+            return UInt16(max(1, min(1024, Int((norm * 1024.0).rounded()))))
+        }
+        return 512
+    }
+
+    private func cancelMouseLongPress() {
+        mouseLongPressWork?.cancel()
+        mouseLongPressWork = nil
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let renderer else { return }
         for touch in touches {
+            let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
-            guard let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) else { continue }
-            recordRemoteInteraction(remote)
+
+            // Apple Pencil always streams directly to native Windows Ink (PT_PEN)
             if touch.type == .pencil {
-                let p = UInt16(max(1, min(1024, Int((touch.force / max(0.01, touch.maximumPossibleForce)) * 1024))))
+                guard let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) else { continue }
+                recordRemoteInteraction(remote)
+                activePencilTouch = key
+                pencilLastRemote = remote
+                let p = extractPenPressure(touch)
                 session.send(.penEvent(phase: .down, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: p))
-            } else if touchMode {
+                continue
+            }
+
+            // Full native 10-finger Windows touch mode: zero local pinch/pan interception
+            if touchMode {
+                guard let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) else { continue }
+                recordRemoteInteraction(remote)
                 if let slot = allocSlot(for: touch) {
+                    slotLastRemote[slot] = remote
                     session.send(.touchEvent(slot: slot, phase: .down, x: Int32(remote.x), y: Int32(remote.y)))
                 }
-            } else {
-                mouseDragLastPoint = loc
-                mouseDragStartPoint = loc
+                continue
+            }
+
+            // Relative-mouse touch mode (1-finger move/tap/long-press-right-click + 2-finger scroll/zoom/right-tap)
+            mouseTouches[key] = loc
+            if mouseTouches.count == 1 && !twoFingerActive {
+                if let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) {
+                    recordRemoteInteraction(remote)
+                }
+                mousePrimaryTouch = key
+                mousePrimaryDownPoint = loc
+                mousePrimaryMoved = false
+                mouseLongPressFired = false
+                mouseTouchRemX = 0
+                mouseTouchRemY = 0
+                scheduleMouseLongPress(for: key)
+            } else if mouseTouches.count == 2 {
+                cancelMouseLongPress()
+                let pts = Array(mouseTouches.values)
+                let mid = CGPoint(x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5)
+                let dist = max(1.0, hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y))
+                twoFingerActive = true
+                twoFingerStartTime = Date()
+                twoFingerStartDist = dist
+                twoFingerPrevDist = dist
+                twoFingerStartMid = mid
+                twoFingerPrevMid = mid
+                twoFingerIsZoom = false
+                twoFingerMoved = false
+                twoFingerScrollRemX = 0
+                twoFingerScrollRemY = 0
+            } else if mouseTouches.count > 2 {
+                cancelMouseLongPress()
+                twoFingerMoved = true
             }
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let renderer else { return }
+        var mouseModeMoved = false
+
         for touch in touches {
+            let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
-            if touch.type == .pencil {
+
+            if touch.type == .pencil && activePencilTouch == key {
                 if let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) {
-                    let p = UInt16(max(1, min(1024, Int((touch.force / max(0.01, touch.maximumPossibleForce)) * 1024))))
+                    pencilLastRemote = remote
+                    let p = extractPenPressure(touch)
                     session.send(.penEvent(phase: .move, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: p))
                 }
-            } else if touchMode {
-                if let slot = touchSlots[ObjectIdentifier(touch)],
+                continue
+            }
+
+            if touchMode {
+                if let slot = touchSlots[key],
                    let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) {
+                    slotLastRemote[slot] = remote
                     session.send(.touchEvent(slot: slot, phase: .move, x: Int32(remote.x), y: Int32(remote.y)))
                 }
-            } else if let prev = mouseDragLastPoint {
-                let dx = Int16(max(-32000, min(32000, Int((loc.x - prev.x) * mouseSpeed))))
-                let dy = Int16(max(-32000, min(32000, Int((loc.y - prev.y) * mouseSpeed))))
-                mouseDragLastPoint = loc
-                if dx != 0 || dy != 0 {
-                    session.send(.mouseMoveRelative(dx: dx, dy: dy))
-                }
+                continue
             }
+
+            if mouseTouches[key] != nil {
+                if !twoFingerActive && mousePrimaryTouch == key, let prev = mouseTouches[key] {
+                    let totalDist = hypot(loc.x - mousePrimaryDownPoint.x, loc.y - mousePrimaryDownPoint.y)
+                    if totalDist > 8 {
+                        mousePrimaryMoved = true
+                        cancelMouseLongPress()
+                    }
+                    mouseTouchRemX += Double(loc.x - prev.x) * mouseSpeed
+                    mouseTouchRemY += Double(loc.y - prev.y) * mouseSpeed
+                    let ix = Int(mouseTouchRemX.rounded(.towardZero))
+                    let iy = Int(mouseTouchRemY.rounded(.towardZero))
+                    mouseTouchRemX -= Double(ix)
+                    mouseTouchRemY -= Double(iy)
+                    if ix != 0 || iy != 0 {
+                        let cdx = Int16(max(-32000, min(32000, ix)))
+                        let cdy = Int16(max(-32000, min(32000, iy)))
+                        session.send(.mouseMoveRelative(dx: cdx, dy: cdy))
+                    }
+                }
+                mouseTouches[key] = loc
+                mouseModeMoved = true
+            }
+        }
+
+        if mouseModeMoved && twoFingerActive && mouseTouches.count == 2 {
+            handleTwoFingerMouseMove(renderer: renderer)
         }
     }
 
@@ -357,24 +462,133 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
     private func finishTouches(_ touches: Set<UITouch>, phase: ZhichiProto.TouchPhase) {
         guard let renderer else { return }
         for touch in touches {
+            let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
-            let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) ?? .zero
-            if touch.type == .pencil {
+
+            if touch.type == .pencil && activePencilTouch == key {
+                activePencilTouch = nil
+                let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) ?? pencilLastRemote
                 session.send(.penEvent(phase: phase, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: 0))
-            } else if touchMode {
-                if let slot = touchSlots.removeValue(forKey: ObjectIdentifier(touch)) {
+                continue
+            }
+
+            if touchMode {
+                if let slot = touchSlots.removeValue(forKey: key) {
+                    let fallback = slotLastRemote.removeValue(forKey: slot) ?? .zero
+                    let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) ?? fallback
                     session.send(.touchEvent(slot: slot, phase: phase, x: Int32(remote.x), y: Int32(remote.y)))
                 }
-            } else {
-                if phase == .up, let start = mouseDragStartPoint, hypot(loc.x - start.x, loc.y - start.y) < 8 {
-                    recordRemoteInteraction(session.cursorPosition)
-                    session.send(.mouseButton(button: .left, down: true))
-                    session.send(.mouseButton(button: .left, down: false))
+                continue
+            }
+
+            if mouseTouches.removeValue(forKey: key) != nil {
+                if mousePrimaryTouch == key {
+                    cancelMouseLongPress()
+                    if phase == .up && !twoFingerActive && !mousePrimaryMoved && !mouseLongPressFired {
+                        recordRemoteInteraction(session.cursorPosition)
+                        session.send(.mouseButton(button: .left, down: true))
+                        session.send(.mouseButton(button: .left, down: false))
+                    }
+                    mousePrimaryTouch = nil
                 }
-                mouseDragLastPoint = nil
-                mouseDragStartPoint = nil
+
+                if mouseTouches.isEmpty {
+                    if phase == .up && twoFingerActive && !twoFingerMoved {
+                        let elapsed = Date().timeIntervalSince(twoFingerStartTime)
+                        if elapsed < 0.28 {
+                            session.send(.mouseButton(button: .right, down: true))
+                            session.send(.mouseButton(button: .right, down: false))
+                        }
+                    }
+                    twoFingerActive = false
+                    twoFingerIsZoom = false
+                    twoFingerMoved = false
+                }
             }
         }
+    }
+
+    private func scheduleMouseLongPress(for touchKey: ObjectIdentifier) {
+        cancelMouseLongPress()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.touchMode,
+                  self.mouseTouches.count == 1,
+                  self.mousePrimaryTouch == touchKey,
+                  !self.mousePrimaryMoved,
+                  !self.twoFingerActive else { return }
+            self.mouseLongPressFired = true
+            let gen = UIImpactFeedbackGenerator(style: .medium)
+            gen.impactOccurred()
+            self.session.send(.mouseButton(button: .right, down: true))
+            self.session.send(.mouseButton(button: .right, down: false))
+        }
+        mouseLongPressWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
+    }
+
+    private func handleTwoFingerMouseMove(renderer: MetalVideoRenderer) {
+        let pts = Array(mouseTouches.values)
+        guard pts.count == 2 else { return }
+        let mid = CGPoint(x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5)
+        let dist = max(1.0, hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y))
+
+        let midTravel = hypot(mid.x - twoFingerStartMid.x, mid.y - twoFingerStartMid.y)
+        let distDeltaTotal = abs(dist - twoFingerStartDist)
+        if midTravel > 10 || distDeltaTotal > 12 {
+            twoFingerMoved = true
+        }
+
+        // Decide pinch-zoom vs remote two-finger scroll
+        if !twoFingerIsZoom && !canvasLocked {
+            let ratio = dist / max(1.0, twoFingerStartDist)
+            if abs(ratio - 1.0) > 0.14 && distDeltaTotal > midTravel * 0.9 {
+                twoFingerIsZoom = true
+            }
+        }
+
+        if twoFingerIsZoom && !canvasLocked {
+            let factor = dist / max(1.0, twoFingerPrevDist)
+            let nextScale = max(1.0, min(4.0, renderer.zoomScale * factor))
+            renderer.zoomScale = nextScale
+            if nextScale <= 1.01 {
+                renderer.panOffset = .zero
+            } else {
+                renderer.panOffset = CGPoint(
+                    x: renderer.panOffset.x + (mid.x - twoFingerPrevMid.x),
+                    y: renderer.panOffset.y + (mid.y - twoFingerPrevMid.y)
+                )
+            }
+            mtkView.setNeedsDisplay()
+            updateRemoteCursorAppearance()
+        } else if renderer.zoomScale > 1.02 && !canvasLocked {
+            // Two-finger pan canvas while zoomed in
+            renderer.panOffset = CGPoint(
+                x: renderer.panOffset.x + (mid.x - twoFingerPrevMid.x),
+                y: renderer.panOffset.y + (mid.y - twoFingerPrevMid.y)
+            )
+            mtkView.setNeedsDisplay()
+            updateRemoteCursorAppearance()
+        } else {
+            // Two-finger remote mouse wheel scroll
+            let dMidX = Double(mid.x - twoFingerPrevMid.x) * scrollSpeed * 2.2
+            let dMidY = Double(mid.y - twoFingerPrevMid.y) * scrollSpeed * 2.2
+            twoFingerScrollRemX += dMidX
+            twoFingerScrollRemY += dMidY
+            let sx = Int(twoFingerScrollRemX.rounded(.towardZero))
+            let sy = Int(twoFingerScrollRemY.rounded(.towardZero))
+            twoFingerScrollRemX -= Double(sx)
+            twoFingerScrollRemY -= Double(sy)
+            if sx != 0 || sy != 0 {
+                session.send(.mouseWheel(
+                    dx: Int16(max(-32000, min(32000, sx))),
+                    dy: Int16(max(-32000, min(32000, sy)))
+                ))
+            }
+        }
+
+        twoFingerPrevDist = dist
+        twoFingerPrevMid = mid
     }
 
     // MARK: - Hardware Mouse & Keyboard (GameController)
