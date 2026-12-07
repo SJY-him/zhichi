@@ -466,9 +466,11 @@ async fn handle_session<P: HostPlatform>(
         "Authenticated {peer_addr}: codec={prefer_codec:?}, fps={fps}, bitrate={bitrate}kbps"
     );
 
-    let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(128);
+    let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
+    let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(4);
     let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(tokio::sync::Notify::new());
     let force_keyframe = Arc::new(AtomicBool::new(true));
     *active_force_keyframe.lock().unwrap() = Some(force_keyframe.clone());
     let use_tcp_video = Arc::new(AtomicBool::new(false));
@@ -499,13 +501,27 @@ async fn handle_session<P: HostPlatform>(
         })
     };
 
-    // TCP writer task
+    // TCP writer task: control messages ALWAYS take priority over TCP video frames so
+    // latency-sensitive pong/caret replies never stall behind video backpressure.
     let writer_stop = stop.clone();
+    let writer_notify = stop_notify.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx_ctrl.recv().await {
-            if let Err(e) = write_control_message(&mut writer, &msg).await {
+        loop {
+            let next_msg = tokio::select! {
+                biased;
+                ctrl = rx_ctrl.recv() => match ctrl {
+                    Some(m) => m,
+                    None => break,
+                },
+                vid = rx_tcp_video.recv() => match vid {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
+            if let Err(e) = write_control_message(&mut writer, &next_msg).await {
                 log::debug!("TCP write stopped: {e}");
                 writer_stop.store(true, Ordering::Relaxed);
+                writer_notify.notify_waiters();
                 break;
             }
         }
@@ -538,11 +554,13 @@ async fn handle_session<P: HostPlatform>(
     // Video capture + hardware encode thread (blocking OS thread, zero tokio stall)
     let video_handle = {
         let stop = stop.clone();
+        let stop_notify = stop_notify.clone();
         let force_kf = force_keyframe.clone();
+        let force_kf_cb = force_keyframe.clone();
         let plat = platform.clone();
         let udp_peer_ref = active_udp_peer.clone();
         let tcp_video_flag = use_tcp_video.clone();
-        let tx_tcp = tx_ctrl.clone();
+        let tx_tcp_v = tx_tcp_video.clone();
         let tx_udp_frame = tx_udp.clone();
         let fps_ref = atomic_fps.clone();
         let br_ref = atomic_bitrate.clone();
@@ -558,6 +576,7 @@ async fn handle_session<P: HostPlatform>(
                 };
                 let mut fps_window_start = Instant::now();
                 let mut fps_window_frames = 0u32;
+                let mut waiting_for_idr = false;
                 let st_cb = st_video.clone();
                 let cb = Box::new(move |pkt: EncodedVideoPacket| {
                     fps_window_frames += 1;
@@ -580,6 +599,7 @@ async fn handle_session<P: HostPlatform>(
                         *udp_peer_ref.lock().unwrap()
                     };
                     if let Some(dst) = peer_udp {
+                        waiting_for_idr = false;
                         let datagrams = zhichi_proto::packetize_udp_video_frame(
                             session_token,
                             pkt.frame_id,
@@ -588,15 +608,32 @@ async fn handle_session<P: HostPlatform>(
                             pkt.pts_us,
                             &pkt.data,
                         );
-                        let _ = tx_udp_frame.try_send((dst, datagrams));
+                        if tx_udp_frame.try_send((dst, datagrams)).is_err() {
+                            force_kf_cb.store(true, Ordering::Relaxed);
+                        }
                     } else {
-                        let _ = tx_tcp.try_send(ControlMessage::VideoFrameTcp {
-                            frame_id: pkt.frame_id,
-                            codec: pkt.codec,
-                            flags,
-                            pts_us: pkt.pts_us,
-                            data: pkt.data,
-                        });
+                        // On TCP backpressure, never feed broken P-frame chains to VideoToolbox:
+                        // drop until the next clean IDR keyframe arrives.
+                        if waiting_for_idr && !pkt.is_keyframe {
+                            force_kf_cb.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if pkt.is_keyframe {
+                            waiting_for_idr = false;
+                        }
+                        if tx_tcp_v
+                            .try_send(ControlMessage::VideoFrameTcp {
+                                frame_id: pkt.frame_id,
+                                codec: pkt.codec,
+                                flags,
+                                pts_us: pkt.pts_us,
+                                data: pkt.data,
+                            })
+                            .is_err()
+                        {
+                            waiting_for_idr = true;
+                            force_kf_cb.store(true, Ordering::Relaxed);
+                        }
                     }
                 });
 
@@ -611,6 +648,7 @@ async fn handle_session<P: HostPlatform>(
                     log::error!("Video pipeline exited with error: {e:#}");
                     st_video.set_error(Some(format!("{e:#}")));
                     stop.store(true, Ordering::Relaxed);
+                    stop_notify.notify_waiters();
                 }
             })
     };
@@ -621,12 +659,15 @@ async fn handle_session<P: HostPlatform>(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let msg = match read_control_message(&mut reader).await {
-            Ok(Some(m)) => m,
-            Ok(None) => break,
-            Err(e) => {
-                log::debug!("Control read ended: {e}");
-                break;
+        let msg = tokio::select! {
+            _ = stop_notify.notified() => break,
+            res = read_control_message(&mut reader) => match res {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                Err(e) => {
+                    log::debug!("Control read ended: {e}");
+                    break;
+                }
             }
         };
 
@@ -740,6 +781,7 @@ async fn handle_session<P: HostPlatform>(
     }
 
     stop.store(true, Ordering::Relaxed);
+    stop_notify.notify_waiters();
     platform.release_all_inputs();
     if active_token.load(Ordering::Relaxed) == session_token {
         active_token.store(0, Ordering::Relaxed);
@@ -754,6 +796,7 @@ async fn handle_session<P: HostPlatform>(
     }
     cursor_task.abort();
     drop(tx_ctrl);
+    drop(tx_tcp_video);
     drop(tx_udp);
     let _ = writer_task.await;
     let _ = udp_sender_task.await;

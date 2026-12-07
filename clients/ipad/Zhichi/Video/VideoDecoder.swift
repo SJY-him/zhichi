@@ -13,6 +13,7 @@ final class VideoDecoder {
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+    private var consecutiveErrors: Int = 0
 
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
     var onDecodeError: ((OSStatus) -> Void)?
@@ -153,17 +154,31 @@ final class VideoDecoder {
             flags: decodeFlags,
             infoFlagsOut: &infoFlags
         ) { [weak self] status, _, imageBuffer, _, _ in
+            guard let self else { return }
             guard status == noErr, let pixelBuffer = imageBuffer else {
                 if status != noErr {
-                    self?.onDecodeError?(status)
+                    self.handleDecodeFailure(status)
                 }
                 return
             }
-            self?.onPixelBuffer?(pixelBuffer)
+            self.consecutiveErrors = 0
+            self.onPixelBuffer?(pixelBuffer)
         }
         if decStatus != noErr {
-            onDecodeError?(decStatus)
+            handleDecodeFailure(decStatus)
         }
+    }
+
+    private func handleDecodeFailure(_ status: OSStatus) {
+        consecutiveErrors += 1
+        if consecutiveErrors >= 3 {
+            consecutiveErrors = 0
+            if let s = session {
+                VTDecompressionSessionInvalidate(s)
+                session = nil
+            }
+        }
+        onDecodeError?(status)
     }
 
     private func rebuildSession(codec: ZhichiProto.VideoCodec) {

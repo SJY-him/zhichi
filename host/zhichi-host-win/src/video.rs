@@ -52,15 +52,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zhichi_host_core::{EncodedVideoPacket, VideoStreamConfig};
 use zhichi_proto::VideoCodec;
 
-// Standard Windows CodecAPI GUIDs (ICodecAPI)
+// Exact Windows SDK codecapi.h GUIDs (ICodecAPI)
 const CODECAPI_AV_LOW_LATENCY_MODE: GUID =
     GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+const CODECAPI_AV_ENC_COMMON_LOW_LATENCY: GUID =
+    GUID::from_u128(0x9d3ecd55_89e8_490a_970a_0c9548d5a56e);
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
     GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
 const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
-    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c8025d);
+    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID =
+    GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 const CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT: GUID =
     GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 // mfobjects.h: METransformUnknown=600, METransformNeedInput=601, METransformHaveOutput=602
@@ -734,8 +738,12 @@ impl MfEncoder {
         if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
             let low_lat = VARIANT::from(true);
             let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat);
+            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_LOW_LATENCY, &low_lat);
             let no_bframes = VARIANT::from(0u32);
             let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT, &no_bframes);
+            // Periodic IDR every ~2 seconds guarantees fast self-recovery on any packet drop
+            let gop_frames = VARIANT::from((fps as u32).saturating_mul(2).max(60));
+            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &gop_frames);
             // 0 = CBR (consistent low-latency streaming)
             let rc_cbr = VARIANT::from(0u32);
             let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &rc_cbr);
@@ -826,8 +834,11 @@ impl MfEncoder {
     fn force_keyframe(&self) {
         unsafe {
             if let Ok(codec_api) = self.transform.cast::<ICodecAPI>() {
-                let v = VARIANT::from(true);
-                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &v);
+                // codecapi.h: CODECAPI_AVEncVideoForceKeyFrame takes UINT32 (VT_UI4 = 1), NOT BOOL!
+                let v = VARIANT::from(1u32);
+                if let Err(e) = codec_api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &v) {
+                    log::debug!("CODECAPI_AVEncVideoForceKeyFrame(1u32) failed: {e}");
+                }
             }
         }
     }
@@ -1124,7 +1135,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                     &converter.nv12_tex,
                     i * 166_666,
                     166_666,
-                    i == 0,
+                    i == 0 || i == 15,
                 )?;
                 for (data, is_kf) in pkts {
                     total_frames += 1;
@@ -1132,7 +1143,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                         keyframes += 1;
                     }
                     total_bytes += data.len();
-                    if total_frames <= 3 {
+                    if total_frames <= 3 || is_kf {
                         let head: Vec<String> =
                             data.iter().take(24).map(|b| format!("{b:02X}")).collect();
                         log::info!(
@@ -1146,6 +1157,9 @@ pub fn run_encoder_only_self_test() -> Result<()> {
             }
             if total_frames == 0 {
                 bail!("encoder produced 0 frames out of 30 inputs");
+            }
+            if keyframes < 2 {
+                bail!("force_keyframe did not produce second IDR (keyframes={keyframes})");
             }
             log::info!(
                 "Encoder-only self-test PASSED: codec={:?} frames={total_frames} keyframes={keyframes} bytes={total_bytes}",
@@ -1176,19 +1190,62 @@ pub fn run_win_video_pipeline(
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup")?;
 
         let result = (|| -> Result<()> {
-            let mut capture = DxgiCapture::new()?;
-            let mut encoder = MfEncoder::new(&capture.device, capture.width, capture.height, initial)?;
+            let mut active_codec = initial.codec;
             let mut last_bitrate = initial.bitrate_kbps;
             let mut frame_id = 0u32;
             let started = Instant::now();
             let mut last_encode_at = Instant::now() - Duration::from_secs(1);
 
+            let mut capture_opt: Option<DxgiCapture> = None;
+            let mut encoder_opt: Option<MfEncoder> = None;
+
             while !stop.load(Ordering::Relaxed) {
                 let fps = target_fps.load(Ordering::Relaxed).clamp(15, 120);
                 let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
+                let cur_bitrate = target_bitrate_kbps.load(Ordering::Relaxed).clamp(1_000, 80_000);
 
-                let cur_bitrate = target_bitrate_kbps.load(Ordering::Relaxed);
-                if cur_bitrate != last_bitrate && cur_bitrate >= 1_000 {
+                // Lazily initialize or self-heal DXGI capture + MF encoder without ever killing the session
+                if capture_opt.is_none() || encoder_opt.is_none() {
+                    encoder_opt = None;
+                    capture_opt = None;
+                    match DxgiCapture::new() {
+                        Ok(cap) => {
+                            match MfEncoder::new(
+                                &cap.device,
+                                cap.width,
+                                cap.height,
+                                VideoStreamConfig {
+                                    codec: active_codec,
+                                    fps,
+                                    bitrate_kbps: cur_bitrate,
+                                },
+                            ) {
+                                Ok(enc) => {
+                                    active_codec = enc.codec;
+                                    last_bitrate = cur_bitrate;
+                                    capture_opt = Some(cap);
+                                    encoder_opt = Some(enc);
+                                    force_keyframe.store(true, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    log::warn!("MfEncoder init failed ({e:#}), retrying in 250ms...");
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("DxgiCapture init failed ({e:#}), retrying in 250ms...");
+                            std::thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
+                    }
+                }
+
+                let capture = capture_opt.as_mut().unwrap();
+                let encoder = encoder_opt.as_mut().unwrap();
+
+                if cur_bitrate != last_bitrate {
                     encoder.update_bitrate(cur_bitrate);
                     last_bitrate = cur_bitrate;
                 }
@@ -1197,27 +1254,16 @@ pub fn run_win_video_pipeline(
                 let updated = match capture.capture_nv12(wait_ms) {
                     Ok(u) => u,
                     Err(e) => {
-                        log::warn!("DXGI capture lost ({e:#}), recreating pipeline...");
-                        std::thread::sleep(Duration::from_millis(120));
-                        capture = DxgiCapture::new()?;
-                        encoder = MfEncoder::new(
-                            &capture.device,
-                            capture.width,
-                            capture.height,
-                            VideoStreamConfig {
-                                codec: encoder.codec,
-                                fps,
-                                bitrate_kbps: last_bitrate,
-                            },
-                        )?;
-                        force_keyframe.store(true, Ordering::Relaxed);
+                        log::warn!("DXGI capture lost ({e:#}), rebuilding capture+encoder...");
+                        encoder_opt = None;
+                        capture_opt = None;
+                        std::thread::sleep(Duration::from_millis(180));
                         continue;
                     }
                 };
 
                 let kf_requested = force_keyframe.swap(false, Ordering::Relaxed);
                 let elapsed = last_encode_at.elapsed();
-                // Encode when screen changed, keyframe requested, pre-roll before first frame, or keepalive refresh (500ms)
                 let should_encode = capture.has_frame
                     && (frame_id == 0 || updated || kf_requested || elapsed >= Duration::from_millis(500));
                 if !should_encode {
@@ -1231,13 +1277,22 @@ pub fn run_win_video_pipeline(
                 let pts_100ns = (pts_us * 10) as i64;
                 let dur_100ns = (frame_interval.as_micros() * 10) as i64;
 
-                let encoded_list = encoder.encode_surface(
+                let encoded_list = match encoder.encode_surface(
                     &capture.context,
                     &capture.converter.nv12_tex,
                     pts_100ns,
                     dur_100ns,
                     kf_requested || frame_id == 0,
-                )?;
+                ) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        log::warn!("Hardware encode error ({e:#}), rebuilding encoder...");
+                        encoder_opt = None;
+                        capture_opt = None;
+                        std::thread::sleep(Duration::from_millis(180));
+                        continue;
+                    }
+                };
                 last_encode_at = Instant::now();
 
                 for (data, is_keyframe) in encoded_list {

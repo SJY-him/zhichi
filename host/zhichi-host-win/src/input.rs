@@ -1,10 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{s, w};
-use windows::Win32::Foundation::{POINT, RECT};
+use windows::core::{s, w, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, POINT, RECT};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -13,18 +17,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
-    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
-    POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
+    InitializeTouchInjection, InjectTouchInput, POINTER_FLAGS, POINTER_FLAG_CANCELED,
+    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP,
+    POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    TOUCH_FEEDBACK_DEFAULT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, POINTER_INPUT_TYPE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION,
-    TOUCH_MASK_PRESSURE, XBUTTON1, XBUTTON2,
+    GetAncestor, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    SendMessageTimeoutW, WindowFromPoint, GA_ROOT, POINTER_INPUT_TYPE, SMTO_ABORTIFHUNG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, WM_NCHITTEST, XBUTTON1,
+    XBUTTON2,
 };
 use zhichi_proto::{MouseButtonKind, TouchPhase};
 
 use crate::hid::usb_hid_to_win_scancode;
+
+const MAX_TOUCH_CONTACTS: usize = 10;
+const CONTACT_HALF_SIZE_PX: i32 = 2;
+const SHELL_HOLD_SLOP_PX: i32 = 10;
+const DOUBLE_TAP_SNAP_PX: i32 = 36;
+const DOUBLE_TAP_WINDOW_MS: u64 = 500;
 
 const PT_TOUCH_VALUE: i32 = 2;
 const PT_PEN_VALUE: i32 = 3;
@@ -51,29 +64,54 @@ type CreateSyntheticPointerDeviceFn = unsafe extern "system" fn(u32, u32, u32) -
 type InjectSyntheticPointerInputFn =
     unsafe extern "system" fn(*mut c_void, *const SyntheticPointerTypeInfo, u32) -> i32;
 
-#[derive(Debug, Clone, Copy)]
-struct ActiveTouch {
+#[derive(Copy, Clone)]
+struct ContactSlot {
+    active: bool,
     x: i32,
     y: i32,
+    down_x: i32,
+    down_y: i32,
+    down_at: Option<Instant>,
+    moved_past_slop: bool,
+    is_shell_icon: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+const EMPTY_SLOT: ContactSlot = ContactSlot {
+    active: false,
+    x: 0,
+    y: 0,
+    down_x: 0,
+    down_y: 0,
+    down_at: None,
+    moved_past_slop: false,
+    is_shell_icon: false,
+};
+
+#[derive(Copy, Clone, Default)]
 struct ActivePen {
     active: bool,
     x: i32,
     y: i32,
     pressure: u32,
     eraser: bool,
+    mouse_fallback: bool,
 }
 
 struct PointerState {
     touch_ready: bool,
-    touches: HashMap<u8, ActiveTouch>,
+    contacts: [ContactSlot; MAX_TOUCH_CONTACTS],
+    mouse_fallback: bool,
+    mouse_slot: usize,
+    ignore_slot: Option<usize>,
+    last_tap: Option<(i32, i32, Instant)>,
+    vscreen: (i32, i32, i32, i32),
+
     pen_probed: bool,
     create_synth_fn: Option<CreateSyntheticPointerDeviceFn>,
     inject_synth_fn: Option<InjectSyntheticPointerInputFn>,
-    pen_device: usize, // HSYNTHETICPOINTERDEVICE stored as usize for Send
+    pen_device: usize,
     pen: ActivePen,
+
     last_inject_at: Option<Instant>,
     heartbeat_started: bool,
 }
@@ -82,7 +120,12 @@ impl Default for PointerState {
     fn default() -> Self {
         Self {
             touch_ready: false,
-            touches: HashMap::new(),
+            contacts: [EMPTY_SLOT; MAX_TOUCH_CONTACTS],
+            mouse_fallback: false,
+            mouse_slot: 0,
+            ignore_slot: None,
+            last_tap: None,
+            vscreen: (0, 0, 2559, 1599),
             pen_probed: false,
             create_synth_fn: None,
             inject_synth_fn: None,
@@ -91,6 +134,16 @@ impl Default for PointerState {
             last_inject_at: None,
             heartbeat_started: false,
         }
+    }
+}
+
+impl PointerState {
+    fn active_count(&self) -> usize {
+        self.contacts.iter().filter(|c| c.active).count()
+    }
+
+    fn refresh_vscreen(&mut self) {
+        self.vscreen = virtual_screen_bounds();
     }
 }
 
@@ -104,34 +157,151 @@ fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
     }
 }
 
+fn get_window_class(hwnd: windows::Win32::Foundation::HWND) -> String {
+    if hwnd.is_invalid() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+fn get_window_process_name(hwnd: windows::Win32::Foundation::HWND) -> String {
+    if hwnd.is_invalid() {
+        return String::new();
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 260];
+        let mut sz = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            hproc,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut sz,
+        )
+        .is_ok();
+        let _ = CloseHandle(hproc);
+        if ok && sz > 0 {
+            String::from_utf16_lossy(&buf[..sz as usize]).to_lowercase()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Ported directly from verified RustDesk desktop/Coodesker touch handling:
+/// detects Desktop/Explorer/Coodesker shell icon views so single-tap slop &
+/// double-tap snapping work reliably on desktop icons without affecting normal apps.
+fn is_desktop_or_shell_icon_window(x: i32, y: i32) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let cls = get_window_class(hwnd);
+        let proc_path = get_window_process_name(hwnd);
+        cls == "SysListView32"
+            || cls == "DirectUIHWND"
+            || cls == "SHELLDLL_DefView"
+            || cls == "Progman"
+            || cls == "WorkerW"
+            || proc_path.contains("coodesker")
+    }
+}
+
+fn is_chrome_ht(ht: isize) -> bool {
+    // HTCAPTION(2), HTSYSMENU(3), HTMINBUTTON(8), HTMAXBUTTON(9),
+    // HTLEFT..HTBOTTOMRIGHT(10..=17), HTCLOSE(20)
+    matches!(ht, 2 | 3 | 8 | 9 | 10..=17 | 20)
+}
+
+fn query_ht(hwnd: windows::Win32::Foundation::HWND, x: i32, y: i32) -> isize {
+    unsafe {
+        let lparam = ((y as u16 as u32) << 16 | (x as u16 as u32)) as isize;
+        let mut res: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(lparam),
+            SMTO_ABORTIFHUNG,
+            15,
+            Some(&mut res),
+        );
+        if ok.0 != 0 {
+            res as isize
+        } else {
+            0
+        }
+    }
+}
+
+/// Detects window titlebars, resize edges, and caption buttons where mouse left-drag
+/// behaves far more reliably than touch injection on Win32 windows.
+fn is_non_client_chrome(x: i32, y: i32) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let check_hwnd = if !root.is_invalid() { root } else { hwnd };
+        let mut rc = RECT::default();
+        if GetWindowRect(check_hwnd, &mut rc).is_ok() {
+            let near_top = y <= rc.top + 64;
+            let near_edge = x <= rc.left + 14 || x >= rc.right - 14 || y >= rc.bottom - 14;
+            if !near_top && !near_edge {
+                return false;
+            }
+        }
+        if is_chrome_ht(query_ht(hwnd, x, y)) {
+            return true;
+        }
+        if !root.is_invalid() && root != hwnd && is_chrome_ht(query_ht(root, x, y)) {
+            return true;
+        }
+        false
+    }
+}
+
 fn make_touch_contact(
     vscreen: (i32, i32, i32, i32),
-    id: u8,
+    pointer_id: u32,
     x: i32,
     y: i32,
-    flags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS,
+    flags: POINTER_FLAGS,
 ) -> POINTER_TOUCH_INFO {
     let (vx, vy, max_x, max_y) = vscreen;
     let cx = x.clamp(vx, max_x);
     let cy = y.clamp(vy, max_y);
     let rc = RECT {
-        left: (cx - 2).max(vx),
-        top: (cy - 2).max(vy),
-        right: (cx + 2).min(max_x),
-        bottom: (cy + 2).min(max_y),
+        left: (cx - CONTACT_HALF_SIZE_PX).max(vx),
+        top: (cy - CONTACT_HALF_SIZE_PX).max(vy),
+        right: (cx + CONTACT_HALF_SIZE_PX).min(max_x),
+        bottom: (cy + CONTACT_HALF_SIZE_PX).min(max_y),
     };
     POINTER_TOUCH_INFO {
         pointerInfo: POINTER_INFO {
             pointerType: POINTER_INPUT_TYPE(PT_TOUCH_VALUE),
-            pointerId: id as u32,
+            pointerId: pointer_id,
             frameId: 0,
             pointerFlags: flags,
             sourceDevice: Default::default(),
             hwndTarget: Default::default(),
             ptPixelLocation: POINT { x: cx, y: cy },
             ptHimetricLocation: POINT::default(),
-            // MSDN: ptPixelLocationRaw & rcContactRaw MUST be zero for InjectTouchInput
-            // or Windows rejects every contact with ERROR_INVALID_PARAMETER (87).
             ptPixelLocationRaw: POINT::default(),
             ptHimetricLocationRaw: POINT::default(),
             dwTime: 0,
@@ -154,7 +324,7 @@ fn make_pen_type_info(
     vscreen: (i32, i32, i32, i32),
     x: i32,
     y: i32,
-    flags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS,
+    flags: POINTER_FLAGS,
     pressure: u32,
     eraser: bool,
 ) -> SyntheticPointerTypeInfo {
@@ -203,9 +373,15 @@ impl PointerState {
             return true;
         }
         unsafe {
-            if InitializeTouchInjection(10, TOUCH_FEEDBACK_DEFAULT).is_ok() {
-                self.touch_ready = true;
-                return true;
+            match InitializeTouchInjection(MAX_TOUCH_CONTACTS as u32, TOUCH_FEEDBACK_DEFAULT) {
+                Ok(()) => {
+                    self.touch_ready = true;
+                    log::info!("Windows native touch injection initialized (10 contacts)");
+                    return true;
+                }
+                Err(e) => {
+                    log::warn!("InitializeTouchInjection failed: {e}");
+                }
             }
         }
         false
@@ -235,60 +411,60 @@ impl PointerState {
                 let dev = unsafe { create_fn(PT_PEN_VALUE as u32, 1, POINTER_FEEDBACK_DEFAULT_U32) };
                 if !dev.is_null() {
                     self.pen_device = dev as usize;
+                    log::info!("Windows native Ink pen device initialized (PT_PEN)");
                 }
             }
         }
         self.pen_device != 0 && self.inject_synth_fn.is_some()
     }
 
-    fn inject_touch_frame(
+    /// Atomically injects all active touch contacts (matches RustDesk `inject_frame`).
+    fn inject_frame(
         &mut self,
-        target: Option<(u8, TouchPhase, i32, i32)>,
+        changed: Option<(usize, POINTER_FLAGS)>,
         allow_reinit: bool,
     ) -> bool {
-        if !self.ensure_touch_ready() || self.touches.is_empty() {
+        if !self.ensure_touch_ready() {
             return false;
         }
-        let vscreen = virtual_screen_bounds();
-        let mut contacts = Vec::with_capacity(self.touches.len());
-        for (&id, &pt) in self.touches.iter() {
-            let (flags, px, py) = match target {
-                Some((t_id, phase, tx, ty)) if t_id == id => {
-                    let f = match phase {
-                        TouchPhase::Down => {
-                            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-                        }
-                        TouchPhase::Move => {
-                            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-                        }
-                        TouchPhase::Up => POINTER_FLAG_UP,
-                        TouchPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
-                    };
-                    (f, tx, ty)
+        let vscreen = self.vscreen;
+        let mut batch = Vec::with_capacity(MAX_TOUCH_CONTACTS);
+        for slot in 0..MAX_TOUCH_CONTACTS {
+            if let Some((cslot, cflags)) = changed {
+                if cslot == slot {
+                    let c = self.contacts[slot];
+                    batch.push(make_touch_contact(vscreen, slot as u32, c.x, c.y, cflags));
+                    continue;
                 }
-                _ => (
+            }
+            let c = self.contacts[slot];
+            if c.active {
+                batch.push(make_touch_contact(
+                    vscreen,
+                    slot as u32,
+                    c.x,
+                    c.y,
                     POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                    pt.x,
-                    pt.y,
-                ),
-            };
-            contacts.push(make_touch_contact(vscreen, id, px, py, flags));
+                ));
+            }
+        }
+        if batch.is_empty() {
+            return true;
         }
 
-        let res = unsafe { InjectTouchInput(&contacts) };
+        let res = unsafe { InjectTouchInput(&batch) };
         if res.is_ok() {
             self.last_inject_at = Some(Instant::now());
             return true;
         }
         if let Err(e) = res {
-            log::warn!("InjectTouchInput failed ({} contacts): {e}", contacts.len());
+            log::warn!("InjectTouchInput failed ({} contacts): {e}", batch.len());
         }
 
         if allow_reinit {
-            // Re-initialize after desktop switch / UAC / lock screen recovery
             self.touch_ready = false;
             if self.ensure_touch_ready() {
-                if unsafe { InjectTouchInput(&contacts).is_ok() } {
+                if unsafe { InjectTouchInput(&batch).is_ok() } {
                     self.last_inject_at = Some(Instant::now());
                     return true;
                 }
@@ -301,7 +477,7 @@ impl PointerState {
         &mut self,
         x: i32,
         y: i32,
-        flags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS,
+        flags: POINTER_FLAGS,
         pressure: u32,
         eraser: bool,
         allow_reinit: bool,
@@ -312,8 +488,7 @@ impl PointerState {
         let Some(inject_fn) = self.inject_synth_fn else {
             return false;
         };
-        let vscreen = virtual_screen_bounds();
-        let info = make_pen_type_info(vscreen, x, y, flags, pressure, eraser);
+        let info = make_pen_type_info(self.vscreen, x, y, flags, pressure, eraser);
         let ok = unsafe { inject_fn(self.pen_device as *mut c_void, &info, 1) != 0 };
         if ok {
             self.last_inject_at = Some(Instant::now());
@@ -346,8 +521,6 @@ impl WinInputEngine {
         }
     }
 
-    /// Background 30ms heartbeat thread keeps held touch & pen contacts alive
-    /// so Windows does not time out long-press gestures (right-click, drag-select).
     fn ensure_heartbeat(&self) {
         let mut st = self.pointer.lock().unwrap();
         if st.heartbeat_started {
@@ -362,7 +535,7 @@ impl WinInputEngine {
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(30));
                 let mut st = shared.lock().unwrap();
-                let active = !st.touches.is_empty() || st.pen.active;
+                let active = st.active_count() > 0 || st.pen.active;
                 if !active {
                     continue;
                 }
@@ -373,8 +546,8 @@ impl WinInputEngine {
                 if !stale {
                     continue;
                 }
-                if !st.touches.is_empty() {
-                    let _ = st.inject_touch_frame(None, false);
+                if st.active_count() > 0 {
+                    let _ = st.inject_frame(None, false);
                 }
                 if st.pen.active {
                     let pen = st.pen;
@@ -511,7 +684,6 @@ impl WinInputEngine {
         let mut pressed = self.pressed_keys.lock().unwrap();
         if down {
             pressed.insert(usb_hid);
-            // Ctrl + Shift + Esc -> reliably launch Task Manager
             let has_ctrl = pressed.contains(&0xE0) || pressed.contains(&0xE4);
             let has_shift = pressed.contains(&0xE1) || pressed.contains(&0xE5);
             if usb_hid == 0x29 && has_ctrl && has_shift {
@@ -549,50 +721,231 @@ impl WinInputEngine {
         }
     }
 
-    pub fn touch_event(&self, slot: u8, phase: TouchPhase, x: i32, y: i32) {
+    pub fn touch_event(&self, slot_u8: u8, phase: TouchPhase, x: i32, y: i32) {
+        let slot = (slot_u8 as usize).min(MAX_TOUCH_CONTACTS - 1);
         self.ensure_heartbeat();
+
+        match phase {
+            TouchPhase::Down => self.touch_down(slot, x, y),
+            TouchPhase::Move => self.touch_move(slot, x, y),
+            TouchPhase::Up | TouchPhase::Cancel => self.touch_up(slot, x, y, phase == TouchPhase::Cancel),
+        }
+    }
+
+    fn touch_down(&self, slot: usize, x: i32, y: i32) {
         let mut st = self.pointer.lock().unwrap();
-        if !st.ensure_touch_ready() {
-            drop(st);
-            self.mouse_move_absolute(x, y);
-            match phase {
-                TouchPhase::Down => self.mouse_button(MouseButtonKind::Left, true),
-                TouchPhase::Up | TouchPhase::Cancel => {
-                    self.mouse_button(MouseButtonKind::Left, false)
+        st.refresh_vscreen();
+        if st.ignore_slot == Some(slot) {
+            st.ignore_slot = None;
+        }
+        if st.mouse_fallback {
+            if slot == st.mouse_slot {
+                st.mouse_fallback = false;
+                drop(st);
+                self.mouse_button(MouseButtonKind::Left, false);
+                st = self.pointer.lock().unwrap();
+            } else {
+                return;
+            }
+        }
+
+        if st.contacts[slot].active {
+            let _ = st.inject_frame(Some((slot, POINTER_FLAG_UP)), false);
+            st.contacts[slot] = EMPTY_SLOT;
+        }
+
+        let active_before = st.active_count();
+        let mut tx = x;
+        let mut ty = y;
+        let mut is_shell_icon = false;
+
+        if active_before == 0 {
+            if is_non_client_chrome(x, y) {
+                st.last_tap = None;
+                st.mouse_fallback = true;
+                st.mouse_slot = slot;
+                drop(st);
+                self.mouse_move_absolute(x, y);
+                self.mouse_button(MouseButtonKind::Left, true);
+                return;
+            }
+
+            is_shell_icon = is_desktop_or_shell_icon_window(x, y);
+            if is_shell_icon {
+                let mut snapped = false;
+                if let Some((px, py, prev_up_at)) = st.last_tap.take() {
+                    if prev_up_at.elapsed() <= Duration::from_millis(DOUBLE_TAP_WINDOW_MS)
+                        && (x - px).abs() <= DOUBLE_TAP_SNAP_PX
+                        && (y - py).abs() <= DOUBLE_TAP_SNAP_PX
+                    {
+                        tx = px;
+                        ty = py;
+                        snapped = true;
+                    }
                 }
-                TouchPhase::Move => {}
+                if snapped {
+                    st.ignore_slot = Some(slot);
+                    st.last_tap = None;
+                    drop(st);
+                    // Reliable desktop / Coodesker icon double-click
+                    self.mouse_move_absolute(tx, ty);
+                    self.mouse_button(MouseButtonKind::Left, true);
+                    self.mouse_button(MouseButtonKind::Left, false);
+                    std::thread::sleep(Duration::from_millis(25));
+                    self.mouse_button(MouseButtonKind::Left, true);
+                    self.mouse_button(MouseButtonKind::Left, false);
+                    return;
+                }
+            } else {
+                st.last_tap = None;
+            }
+        } else {
+            st.last_tap = None;
+            for c in st.contacts.iter_mut() {
+                if c.active {
+                    c.moved_past_slop = true;
+                }
+            }
+        }
+
+        st.contacts[slot].x = tx;
+        st.contacts[slot].y = ty;
+        let ok = st.inject_frame(
+            Some((
+                slot,
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            )),
+            active_before == 0,
+        );
+        if ok {
+            let now = Instant::now();
+            st.contacts[slot] = ContactSlot {
+                active: true,
+                x: tx,
+                y: ty,
+                down_x: tx,
+                down_y: ty,
+                down_at: if is_shell_icon && active_before == 0 {
+                    Some(now)
+                } else {
+                    None
+                },
+                moved_past_slop: !is_shell_icon || active_before > 0,
+                is_shell_icon,
+            };
+        } else if active_before == 0 {
+            // Fallback to mouse click if touch injection fails on a privileged window
+            st.mouse_fallback = true;
+            st.mouse_slot = slot;
+            drop(st);
+            self.mouse_move_absolute(tx, ty);
+            self.mouse_button(MouseButtonKind::Left, true);
+        }
+    }
+
+    fn touch_move(&self, slot: usize, x: i32, y: i32) {
+        let mut st = self.pointer.lock().unwrap();
+        if st.ignore_slot == Some(slot) {
+            return;
+        }
+        if st.mouse_fallback {
+            if slot == st.mouse_slot {
+                drop(st);
+                self.mouse_move_absolute(x, y);
+            }
+            return;
+        }
+        if !st.contacts[slot].active {
+            st.refresh_vscreen();
+            let active_before = st.active_count();
+            st.contacts[slot].x = x;
+            st.contacts[slot].y = y;
+            if st.inject_frame(
+                Some((
+                    slot,
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                )),
+                active_before == 0,
+            ) {
+                st.contacts[slot] = ContactSlot {
+                    active: true,
+                    x,
+                    y,
+                    down_x: x,
+                    down_y: y,
+                    down_at: None,
+                    moved_past_slop: true,
+                    is_shell_icon: false,
+                };
             }
             return;
         }
 
-        match phase {
-            TouchPhase::Down => {
-                st.touches.insert(slot, ActiveTouch { x, y });
+        if !st.contacts[slot].moved_past_slop {
+            if (x - st.contacts[slot].down_x).abs() <= SHELL_HOLD_SLOP_PX
+                && (y - st.contacts[slot].down_y).abs() <= SHELL_HOLD_SLOP_PX
+            {
+                return;
             }
-            TouchPhase::Move => {
-                st.touches.insert(slot, ActiveTouch { x, y });
-            }
-            TouchPhase::Up | TouchPhase::Cancel => {
-                if !st.touches.contains_key(&slot) {
-                    return;
-                }
-            }
+            st.contacts[slot].moved_past_slop = true;
         }
 
-        let ok = st.inject_touch_frame(Some((slot, phase, x, y)), true);
-        if matches!(phase, TouchPhase::Up | TouchPhase::Cancel) {
-            st.touches.remove(&slot);
+        st.contacts[slot].x = x;
+        st.contacts[slot].y = y;
+        let _ = st.inject_frame(
+            Some((
+                slot,
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            )),
+            false,
+        );
+    }
+
+    fn touch_up(&self, slot: usize, x: i32, y: i32, canceled: bool) {
+        let mut st = self.pointer.lock().unwrap();
+        if st.ignore_slot == Some(slot) {
+            st.ignore_slot = None;
+            return;
         }
-        if !ok {
-            // Safety fallback to absolute mouse if Windows refuses touch injection (e.g. elevated UAC window)
-            drop(st);
-            self.mouse_move_absolute(x, y);
-            match phase {
-                TouchPhase::Down => self.mouse_button(MouseButtonKind::Left, true),
-                TouchPhase::Up | TouchPhase::Cancel => {
-                    self.mouse_button(MouseButtonKind::Left, false)
-                }
-                TouchPhase::Move => {}
+        if st.mouse_fallback {
+            if slot == st.mouse_slot {
+                st.mouse_fallback = false;
+                drop(st);
+                self.mouse_move_absolute(x, y);
+                self.mouse_button(MouseButtonKind::Left, false);
+            }
+            return;
+        }
+        if st.contacts[slot].active {
+            let active_count = st.active_count();
+            let c = st.contacts[slot];
+            let (ux, uy) = if c.is_shell_icon && !c.moved_past_slop {
+                (c.down_x, c.down_y)
+            } else {
+                (x, y)
+            };
+            st.contacts[slot].x = ux;
+            st.contacts[slot].y = uy;
+            let flags = if canceled {
+                POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+            } else {
+                POINTER_FLAG_UP
+            };
+            let _ = st.inject_frame(Some((slot, flags)), false);
+            if !canceled
+                && c.is_shell_icon
+                && active_count == 1
+                && (x - c.down_x).abs() <= 20
+                && (y - c.down_y).abs() <= 20
+                && c.down_at
+                    .map(|d| d.elapsed() <= Duration::from_millis(450))
+                    .unwrap_or(false)
+            {
+                st.last_tap = Some((ux, uy, Instant::now()));
+            }
+            st.contacts[slot] = EMPTY_SLOT;
+            if st.active_count() == 0 && !st.pen.active {
+                st.last_inject_at = None;
             }
         }
     }
@@ -603,49 +956,95 @@ impl WinInputEngine {
         let p = (pressure as u32).min(1024);
 
         let mut st = self.pointer.lock().unwrap();
-        if st.ensure_pen_ready() {
-            let ptr_flags = match phase {
-                TouchPhase::Down => {
-                    st.pen = ActivePen {
-                        active: true,
-                        x,
-                        y,
-                        pressure: p.max(1),
-                        eraser,
-                    };
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-                }
-                TouchPhase::Move => {
-                    st.pen = ActivePen {
-                        active: true,
-                        x,
-                        y,
-                        pressure: p.max(1),
-                        eraser,
-                    };
-                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-                }
-                TouchPhase::Up => {
-                    st.pen.active = false;
-                    POINTER_FLAG_UP
-                }
-                TouchPhase::Cancel => {
-                    st.pen.active = false;
-                    POINTER_FLAG_UP | POINTER_FLAG_CANCELED
-                }
-            };
-            if st.inject_pen_frame(x, y, ptr_flags, p, eraser, true) {
-                return;
-            }
-        }
-        drop(st);
+        st.refresh_vscreen();
 
-        // Fallback to absolute mouse if synthetic pen device is unavailable
-        self.mouse_move_absolute(x, y);
         match phase {
-            TouchPhase::Down => self.mouse_button(MouseButtonKind::Left, true),
-            TouchPhase::Up | TouchPhase::Cancel => self.mouse_button(MouseButtonKind::Left, false),
-            TouchPhase::Move => {}
+            TouchPhase::Down => {
+                if st.pen.mouse_fallback {
+                    st.pen.mouse_fallback = false;
+                    drop(st);
+                    self.mouse_button(MouseButtonKind::Left, false);
+                    st = self.pointer.lock().unwrap();
+                }
+                if st.pen.active {
+                    let prev = st.pen;
+                    let _ = st.inject_pen_frame(prev.x, prev.y, POINTER_FLAG_UP, 0, prev.eraser, false);
+                    st.pen.active = false;
+                }
+                if is_non_client_chrome(x, y) {
+                    st.pen.mouse_fallback = true;
+                    drop(st);
+                    self.mouse_move_absolute(x, y);
+                    self.mouse_button(MouseButtonKind::Left, true);
+                    return;
+                }
+                if st.inject_pen_frame(
+                    x,
+                    y,
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    p.max(1),
+                    eraser,
+                    true,
+                ) {
+                    st.pen = ActivePen {
+                        active: true,
+                        x,
+                        y,
+                        pressure: p.max(1),
+                        eraser,
+                        mouse_fallback: false,
+                    };
+                    return;
+                }
+                st.pen.mouse_fallback = true;
+                drop(st);
+                self.mouse_move_absolute(x, y);
+                self.mouse_button(MouseButtonKind::Left, true);
+            }
+            TouchPhase::Move => {
+                if st.pen.mouse_fallback {
+                    drop(st);
+                    self.mouse_move_absolute(x, y);
+                    return;
+                }
+                let was_active = st.pen.active;
+                let ptr_flags = if was_active {
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                } else {
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                };
+                if st.inject_pen_frame(x, y, ptr_flags, p.max(1), eraser, !was_active) {
+                    st.pen = ActivePen {
+                        active: true,
+                        x,
+                        y,
+                        pressure: p.max(1),
+                        eraser,
+                        mouse_fallback: false,
+                    };
+                }
+            }
+            TouchPhase::Up | TouchPhase::Cancel => {
+                if st.pen.mouse_fallback {
+                    st.pen.mouse_fallback = false;
+                    drop(st);
+                    self.mouse_move_absolute(x, y);
+                    self.mouse_button(MouseButtonKind::Left, false);
+                    return;
+                }
+                if st.pen.active {
+                    let up_flags = if phase == TouchPhase::Cancel {
+                        POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+                    } else {
+                        POINTER_FLAG_UP
+                    };
+                    let _ = st.inject_pen_frame(x, y, up_flags, 0, eraser, false);
+                    st.pen = ActivePen::default();
+                    if st.active_count() == 0 {
+                        st.last_inject_at = None;
+                    }
+                }
+            }
         }
     }
 
@@ -656,21 +1055,38 @@ impl WinInputEngine {
         }
 
         let mut st = self.pointer.lock().unwrap();
-        if !st.touches.is_empty() {
-            let vscreen = virtual_screen_bounds();
-            let contacts: Vec<POINTER_TOUCH_INFO> = st
-                .touches
-                .drain()
-                .map(|(id, pt)| make_touch_contact(vscreen, id, pt.x, pt.y, POINTER_FLAG_UP))
-                .collect();
-            unsafe {
-                let _ = InjectTouchInput(&contacts);
+        let need_mouse_up = st.mouse_fallback || st.pen.mouse_fallback;
+        st.mouse_fallback = false;
+        st.pen.mouse_fallback = false;
+        st.ignore_slot = None;
+        st.last_tap = None;
+
+        if st.active_count() > 0 {
+            let vscreen = st.vscreen;
+            let mut batch = Vec::new();
+            for slot in 0..MAX_TOUCH_CONTACTS {
+                if st.contacts[slot].active {
+                    let c = st.contacts[slot];
+                    batch.push(make_touch_contact(vscreen, slot as u32, c.x, c.y, POINTER_FLAG_UP));
+                    st.contacts[slot] = EMPTY_SLOT;
+                }
+            }
+            if !batch.is_empty() {
+                unsafe {
+                    let _ = InjectTouchInput(&batch);
+                }
             }
         }
         if st.pen.active {
             let pen = st.pen;
-            st.pen.active = false;
+            st.pen = ActivePen::default();
             let _ = st.inject_pen_frame(pen.x, pen.y, POINTER_FLAG_UP, 0, pen.eraser, false);
+        }
+        st.last_inject_at = None;
+        drop(st);
+
+        if need_mouse_up {
+            self.mouse_button(MouseButtonKind::Left, false);
         }
     }
 }

@@ -173,7 +173,19 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let mut log_builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if !cli_mode {
+        if let Some(log_path) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("zhichi-host.log")))
+        {
+            if let Ok(file) = std::fs::File::create(&log_path) {
+                log_builder.target(env_logger::Target::Pipe(Box::new(file)));
+            }
+        }
+    }
+    log_builder.init();
 
     if args.iter().any(|a| a == "--self-test-video") {
         return run_video_self_test();

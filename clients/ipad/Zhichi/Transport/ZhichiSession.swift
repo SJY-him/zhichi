@@ -45,6 +45,7 @@ final class ZhichiSession: ObservableObject {
     private var tcpFallbackWatchdog: DispatchWorkItem?
     private var framesThisSecond: Int = 0
     private var totalFramesReceived: Int = 0
+    private var lastFrameReceivedAt: Date = .distantPast
     private var renderedOnce: Bool = false
     private let renderFlagLock = NSLock()
     private var lastKeyframeRequestAt: Date = .distantPast
@@ -309,6 +310,7 @@ final class ZhichiSession: ObservableObject {
         case let .videoFrameTcp(_, codec, _, _, data):
             framesThisSecond += 1
             totalFramesReceived += 1
+            lastFrameReceivedAt = Date()
             decoder.decode(annexB: data, codec: codec)
 
         case let .cursorState(visible, x, y):
@@ -380,6 +382,7 @@ final class ZhichiSession: ObservableObject {
                 ) {
                     self.framesThisSecond += 1
                     self.totalFramesReceived += 1
+                    self.lastFrameReceivedAt = Date()
                     self.decoder.decode(annexB: frame.data, codec: frame.codec)
                 }
             }
@@ -406,6 +409,10 @@ final class ZhichiSession: ObservableObject {
             if self.sessionToken != 0 && !self.useTcpVideo {
                 let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: self.sessionToken)
                 self.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
+            }
+            // Auto-heal frozen video stream if no frame arrived in > 2.5s
+            if self.totalFramesReceived > 0 && Date().timeIntervalSince(self.lastFrameReceivedAt) > 2.5 {
+                self.requestKeyFrame()
             }
         }
         pt.resume()
