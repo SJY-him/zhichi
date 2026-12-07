@@ -53,6 +53,24 @@ impl TryFrom<u8> for VideoCodec {
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCodec {
+    Pcm16Le = 1,
+    Opus = 2,
+}
+
+impl TryFrom<u8> for AudioCodec {
+    type Error = anyhow::Error;
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(Self::Pcm16Le),
+            2 => Ok(Self::Opus),
+            _ => bail!("unknown audio codec: {value}"),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButtonKind {
     Left = 1,
     Right = 2,
@@ -162,6 +180,17 @@ pub enum ControlMessage {
         flags: u8,
         pts_us: u64,
         data: Bytes,
+    },
+    AudioFrame {
+        seq: u32,
+        codec: AudioCodec,
+        sample_rate: u32,
+        channels: u8,
+        pts_us: u64,
+        data: Bytes,
+    },
+    AudioControl {
+        enabled: bool,
     },
     MouseMoveRelative {
         dx: i16,
@@ -325,6 +354,27 @@ impl ControlMessage {
                 body.put_u8(*flags);
                 body.put_u64(*pts_us);
                 body.put_slice(data);
+            }
+            Self::AudioFrame {
+                seq,
+                codec,
+                sample_rate,
+                channels,
+                pts_us,
+                data,
+            } => {
+                body.reserve(19 + data.len());
+                body.put_u8(0x12);
+                body.put_u32(*seq);
+                body.put_u8(*codec as u8);
+                body.put_u32(*sample_rate);
+                body.put_u8(*channels);
+                body.put_u64(*pts_us);
+                body.put_slice(data);
+            }
+            Self::AudioControl { enabled } => {
+                body.put_u8(0x13);
+                body.put_u8(if *enabled { 1 } else { 0 });
             }
             Self::MouseMoveRelative { dx, dy } => {
                 body.put_u8(0x20);
@@ -509,6 +559,28 @@ impl ControlMessage {
                     flags,
                     pts_us,
                     data: buf,
+                })
+            }
+            0x12 => {
+                ensure!(buf.remaining() >= 18, "invalid AudioFrame length");
+                let seq = buf.get_u32();
+                let codec = AudioCodec::try_from(buf.get_u8())?;
+                let sample_rate = buf.get_u32();
+                let channels = buf.get_u8();
+                let pts_us = buf.get_u64();
+                Ok(Self::AudioFrame {
+                    seq,
+                    codec,
+                    sample_rate,
+                    channels,
+                    pts_us,
+                    data: buf,
+                })
+            }
+            0x13 => {
+                ensure!(buf.remaining() == 1, "invalid AudioControl length");
+                Ok(Self::AudioControl {
+                    enabled: buf.get_u8() != 0,
                 })
             }
             0x20 => {

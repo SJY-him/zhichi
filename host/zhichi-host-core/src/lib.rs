@@ -11,8 +11,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use zhichi_proto::{
     parse_udp_bind_packet, read_control_message, verify_auth_hmac, write_control_message,
-    ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec, VideoControlAction,
-    PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
+    AudioCodec, ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec,
+    VideoControlAction, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +208,16 @@ pub struct EncodedVideoPacket {
     pub data: Bytes,
 }
 
+#[derive(Debug, Clone)]
+pub struct EncodedAudioPacket {
+    pub seq: u32,
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub pts_us: u64,
+    pub data: Bytes,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorSnapshot {
     pub visible: bool,
@@ -239,6 +249,16 @@ pub trait HostPlatform: Send + Sync + 'static {
         target_bitrate_kbps: Arc<AtomicU32>,
         on_packet: Box<dyn FnMut(EncodedVideoPacket) + Send>,
     ) -> Result<()>;
+
+    /// Optional system audio loopback capture loop; runs until `stop` becomes true.
+    fn run_audio_pipeline(
+        &self,
+        _stop: Arc<AtomicBool>,
+        _enabled: Arc<AtomicBool>,
+        _on_packet: Box<dyn FnMut(EncodedAudioPacket) + Send>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     fn mouse_move_relative(&self, dx: i16, dy: i16);
     fn mouse_move_absolute(&self, x: i32, y: i32);
@@ -467,10 +487,12 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
+    let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(6);
     let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(4);
     let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let audio_enabled = Arc::new(AtomicBool::new(true));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     *active_force_keyframe.lock().unwrap() = Some(force_keyframe.clone());
     let use_tcp_video = Arc::new(AtomicBool::new(false));
@@ -501,8 +523,7 @@ async fn handle_session<P: HostPlatform>(
         })
     };
 
-    // TCP writer task: control messages ALWAYS take priority over TCP video frames so
-    // latency-sensitive pong/caret replies never stall behind video backpressure.
+    // TCP writer task: control > audio > video priority so audio never stutters behind video bursts.
     let writer_stop = stop.clone();
     let writer_notify = stop_notify.clone();
     let writer_task = tokio::spawn(async move {
@@ -510,6 +531,10 @@ async fn handle_session<P: HostPlatform>(
             let next_msg = tokio::select! {
                 biased;
                 ctrl = rx_ctrl.recv() => match ctrl {
+                    Some(m) => m,
+                    None => break,
+                },
+                aud = rx_audio.recv() => match aud {
                     Some(m) => m,
                     None => break,
                 },
@@ -526,6 +551,31 @@ async fn handle_session<P: HostPlatform>(
             }
         }
     });
+
+    // Audio loopback capture thread (independent from video; non-fatal if no audio device exists)
+    let audio_handle = {
+        let stop = stop.clone();
+        let enabled = audio_enabled.clone();
+        let plat = platform.clone();
+        let tx_a = tx_audio.clone();
+        std::thread::Builder::new()
+            .name("zhichi-audio".into())
+            .spawn(move || {
+                let cb = Box::new(move |pkt: EncodedAudioPacket| {
+                    let _ = tx_a.try_send(ControlMessage::AudioFrame {
+                        seq: pkt.seq,
+                        codec: pkt.codec,
+                        sample_rate: pkt.sample_rate,
+                        channels: pkt.channels,
+                        pts_us: pkt.pts_us,
+                        data: pkt.data,
+                    });
+                });
+                if let Err(e) = plat.run_audio_pipeline(stop, enabled, cb) {
+                    log::warn!("Audio pipeline exited: {e:#}");
+                }
+            })
+    };
 
     // Cursor 60Hz feedback task
     let cursor_task = {
@@ -712,6 +762,9 @@ async fn handle_session<P: HostPlatform>(
                     force_keyframe.store(true, Ordering::Relaxed);
                 }
             },
+            ControlMessage::AudioControl { enabled } => {
+                audio_enabled.store(enabled, Ordering::Relaxed);
+            }
             ControlMessage::MouseMoveRelative { dx, dy } => {
                 platform.mouse_move_relative(dx, dy);
             }
@@ -796,10 +849,17 @@ async fn handle_session<P: HostPlatform>(
     }
     cursor_task.abort();
     drop(tx_ctrl);
+    drop(tx_audio);
     drop(tx_tcp_video);
     drop(tx_udp);
     let _ = writer_task.await;
     let _ = udp_sender_task.await;
+    if let Ok(handle) = audio_handle {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
     if let Ok(handle) = video_handle {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = handle.join();

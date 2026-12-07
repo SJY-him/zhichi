@@ -28,7 +28,9 @@ final class ZhichiSession: ObservableObject {
     @Published private(set) var hostOs: ZhichiProto.HostOs = .windows
 
     let decoder = VideoDecoder()
+    let audioPlayer = ZhichiAudioPlayer()
     var onTextCaretRect: ((CGRect?) -> Void)?
+    private var desiredAudioEnabled: Bool = true
 
     private let queue = DispatchQueue(label: "com.zhichi.session.net", qos: .userInteractive)
     private var connectionGen: UInt64 = 0
@@ -182,6 +184,7 @@ final class ZhichiSession: ObservableObject {
         readBuffer.removeAll(keepingCapacity: false)
         udpAssembler.reset()
         decoder.invalidate()
+        audioPlayer.stop()
     }
 
     func send(_ message: ControlMessage) {
@@ -233,6 +236,12 @@ final class ZhichiSession: ObservableObject {
 
     func setPrivacyMode(_ enabled: Bool) {
         send(.setPrivacyMode(enabled: enabled))
+    }
+
+    func setAudioEnabled(_ enabled: Bool) {
+        desiredAudioEnabled = enabled
+        audioPlayer.setEnabled(enabled)
+        send(.audioControl(enabled: enabled))
     }
 
     private func startTcpReceiveLoop(gen: UInt64) {
@@ -315,6 +324,9 @@ final class ZhichiSession: ObservableObject {
             } else {
                 startUdpMediaChannel(serverUdpPort: serverUdpPort, token: token, gen: gen)
             }
+            audioPlayer.setEnabled(desiredAudioEnabled)
+            audioPlayer.start()
+            send(.audioControl(enabled: desiredAudioEnabled))
             startTimers(gen: gen)
             scheduleFirstFrameWatchdogs(gen: gen)
 
@@ -330,6 +342,11 @@ final class ZhichiSession: ObservableObject {
             totalFramesReceived += 1
             lastFrameReceivedAt = Date()
             decoder.decode(annexB: data, codec: codec)
+
+        case let .audioFrame(_, codec, sampleRate, channels, _, data):
+            if codec == .pcm16Le {
+                audioPlayer.enqueuePcm16Le(data: data, sampleRate: sampleRate, channels: channels)
+            }
 
         case let .cursorState(visible, x, y):
             DispatchQueue.main.async {

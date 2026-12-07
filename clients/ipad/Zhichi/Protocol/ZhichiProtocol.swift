@@ -27,6 +27,11 @@ enum ZhichiProto {
         }
     }
 
+    enum AudioCodec: UInt8 {
+        case pcm16Le = 1
+        case opus = 2
+    }
+
     enum MouseButton: UInt8 {
         case left = 1
         case right = 2
@@ -73,6 +78,8 @@ enum ControlMessage {
     case pong(clientTsUs: UInt64, serverTsUs: UInt64)
     case videoControl(action: ZhichiProto.VideoControlAction, codec: ZhichiProto.VideoCodec, fps: UInt8, bitrateKbps: UInt32)
     case videoFrameTcp(frameId: UInt32, codec: ZhichiProto.VideoCodec, flags: UInt8, ptsUs: UInt64, data: Data)
+    case audioFrame(seq: UInt32, codec: ZhichiProto.AudioCodec, sampleRate: UInt32, channels: UInt8, ptsUs: UInt64, data: Data)
+    case audioControl(enabled: Bool)
     case mouseMoveRelative(dx: Int16, dy: Int16)
     case mouseMoveAbsolute(x: Int32, y: Int32)
     case mouseButton(button: ZhichiProto.MouseButton, down: Bool)
@@ -106,6 +113,9 @@ enum ControlMessage {
             body.append(codec.rawValue)
             body.append(fps)
             body.appendBE(bitrateKbps)
+        case let .audioControl(enabled):
+            body.append(0x13)
+            body.append(enabled ? 1 : 0)
         case let .mouseMoveRelative(dx, dy):
             body.append(0x20)
             body.appendBE(dx)
@@ -188,6 +198,14 @@ enum ControlMessage {
                   let flags = r.readU8(),
                   let pts = r.readU64() else { return nil }
             return .videoFrameTcp(frameId: fid, codec: codec, flags: flags, ptsUs: pts, data: r.readRemaining())
+        case 0x12:
+            guard let seq = r.readU32(),
+                  let codecRaw = r.readU8(),
+                  let codec = ZhichiProto.AudioCodec(rawValue: codecRaw),
+                  let sr = r.readU32(),
+                  let ch = r.readU8(),
+                  let pts = r.readU64() else { return nil }
+            return .audioFrame(seq: seq, codec: codec, sampleRate: sr, channels: ch, ptsUs: pts, data: r.readRemaining())
         case 0x30:
             guard let vis = r.readU8(),
                   let x = r.readI32(),

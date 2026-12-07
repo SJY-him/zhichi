@@ -6,6 +6,7 @@ import UIKit
 struct RemoteControlMenuView: View {
     @ObservedObject var session: ZhichiSession
     @Binding var isPresented: Bool
+    @Binding var audioEnabled: Bool
     @Binding var virtualMouseActive: Bool
     @Binding var canvasLocked: Bool
     @Binding var mouseSpeed: Double
@@ -98,6 +99,8 @@ struct RemoteControlMenuView: View {
         VStack(spacing: 12) {
             // Toggles card
             cardGroup {
+                toggleRow("远程音频", isOn: $audioEnabled)
+                divider
                 toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
                 divider
                 toggleRow("锁定画布", isOn: $canvasLocked)

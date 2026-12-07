@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod caret;
 mod gui;
 mod hid;
@@ -20,8 +21,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use zhichi_host_core::{
-    run_server_with_state, CaretRect, CursorSnapshot, EncodedVideoPacket, HostConfig, HostPlatform,
-    HostRuntimeState, VideoStreamConfig,
+    run_server_with_state, CaretRect, CursorSnapshot, EncodedAudioPacket, EncodedVideoPacket,
+    HostConfig, HostPlatform, HostRuntimeState, VideoStreamConfig,
 };
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
 
@@ -65,6 +66,15 @@ impl HostPlatform for WindowsPlatform {
             target_bitrate_kbps,
             on_packet,
         )
+    }
+
+    fn run_audio_pipeline(
+        &self,
+        stop: Arc<AtomicBool>,
+        enabled: Arc<AtomicBool>,
+        on_packet: Box<dyn FnMut(EncodedAudioPacket) + Send>,
+    ) -> Result<()> {
+        audio::run_win_audio_pipeline(stop, enabled, on_packet)
     }
 
     fn mouse_move_relative(&self, dx: i16, dy: i16) {
@@ -162,7 +172,10 @@ fn run_video_self_test() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli_mode = args.iter().any(|a| {
-        a == "--self-test-video" || a == "--self-test-encoder" || a == "--headless"
+        a == "--self-test-video"
+            || a == "--self-test-encoder"
+            || a == "--self-test-audio"
+            || a == "--headless"
     });
     if cli_mode {
         unsafe {
@@ -192,6 +205,9 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--self-test-encoder") {
         return video::run_encoder_only_self_test();
+    }
+    if args.iter().any(|a| a == "--self-test-audio") {
+        return audio::run_audio_self_test();
     }
 
     let config_path = std::env::current_exe()
