@@ -13,6 +13,7 @@ struct RemoteSessionView: View {
     // Persistent user preferences remembered across reconnects and app launches
     @AppStorage("zhichi.pref.touchMode") private var touchMode = true
     @AppStorage("zhichi.pref.audioEnabled") private var audioEnabled = true
+    @AppStorage("zhichi.pref.autoClipboard") private var autoClipboardSync = true
     @AppStorage("zhichi.pref.virtualMouse") private var virtualMouseActive = false
     @AppStorage("zhichi.pref.canvasLocked") private var canvasLocked = false
     @AppStorage("zhichi.pref.mouseSpeed") private var mouseSpeed: Double = 2.2
@@ -161,6 +162,7 @@ struct RemoteSessionView: View {
                         session: session,
                         isPresented: $showControlMenu,
                         audioEnabled: $audioEnabled,
+                        autoClipboardSync: $autoClipboardSync,
                         virtualMouseActive: $virtualMouseActive,
                         canvasLocked: $canvasLocked,
                         mouseSpeed: $mouseSpeed,
@@ -198,10 +200,14 @@ struct RemoteSessionView: View {
                 currentSession?.send(.keyEvent(usbHid: hid, down: down))
             }
             session.setAudioEnabled(audioEnabled)
+            session.setAutoClipboardSync(autoClipboardSync)
             session.connect(to: profile)
         }
         .onChange(of: audioEnabled) { enabled in
             session.setAudioEnabled(enabled)
+        }
+        .onChange(of: autoClipboardSync) { enabled in
+            session.setAutoClipboardSync(enabled)
         }
         .onDisappear {
             keyboardController.releaseAllKeys()

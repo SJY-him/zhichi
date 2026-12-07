@@ -296,6 +296,12 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn cursor_snapshot(&self) -> Option<CursorSnapshot>;
     fn focused_text_caret_rect(&self) -> Option<CaretRect>;
     fn set_clipboard_text(&self, _text: &str) {}
+    fn get_clipboard_text(&self) -> Option<String> {
+        None
+    }
+    fn clipboard_sequence_number(&self) -> u32 {
+        0
+    }
     fn set_privacy_mode(&self, _enabled: bool) -> (bool, u8) {
         (false, 1)
     }
@@ -668,14 +674,19 @@ async fn handle_session<P: HostPlatform>(
             })
     };
 
-    // Cursor 60Hz & privacy-state feedback task
+    let last_clipboard_state: Arc<Mutex<Option<(u32, String)>>> = Arc::new(Mutex::new(None));
+
+    // Cursor 60Hz, privacy-state & bidirectional clipboard feedback task
     let cursor_task = {
         let stop = stop.clone();
         let plat = platform.clone();
         let tx = tx_ctrl.clone();
+        let clip_state = last_clipboard_state.clone();
         tokio::spawn(async move {
             let mut last: Option<CursorSnapshot> = None;
             let mut last_privacy: Option<bool> = None;
+            let mut last_clip_seq: u32 = plat.clipboard_sequence_number();
+            let mut clip_tick: u32 = 0;
             let mut ticker = tokio::time::interval(Duration::from_millis(16));
             while !stop.load(Ordering::Relaxed) {
                 ticker.tick().await;
@@ -687,6 +698,33 @@ async fn handle_session<P: HostPlatform>(
                         code: 0,
                     });
                 }
+
+                clip_tick = clip_tick.wrapping_add(1);
+                if clip_tick % 12 == 0 {
+                    let cur_seq = plat.clipboard_sequence_number();
+                    if cur_seq != 0 && cur_seq != last_clip_seq {
+                        last_clip_seq = cur_seq;
+                        let skip_echo = {
+                            let g = clip_state.lock().unwrap();
+                            matches!(g.as_ref(), Some((s, _)) if *s == cur_seq)
+                        };
+                        if !skip_echo {
+                            if let Some(text) = plat.get_clipboard_text() {
+                                if !text.is_empty() && text.len() <= 256 * 1024 {
+                                    let is_dup = {
+                                        let g = clip_state.lock().unwrap();
+                                        matches!(g.as_ref(), Some((_, prev)) if *prev == text)
+                                    };
+                                    if !is_dup {
+                                        *clip_state.lock().unwrap() = Some((cur_seq, text.clone()));
+                                        let _ = tx.try_send(ControlMessage::ClipboardText(text));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Some(snap) = plat.cursor_snapshot() {
                     if last != Some(snap) {
                         last = Some(snap);
@@ -921,6 +959,8 @@ async fn handle_session<P: HostPlatform>(
             }
             ControlMessage::ClipboardText(text) => {
                 platform.set_clipboard_text(&text);
+                let seq = platform.clipboard_sequence_number();
+                *last_clipboard_state.lock().unwrap() = Some((seq, text));
             }
             ControlMessage::SetPrivacyMode { enabled } => {
                 let (actual, code) = platform.set_privacy_mode(enabled);

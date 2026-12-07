@@ -7,9 +7,12 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -138,11 +141,25 @@ pub fn enumerate_ipv4_addresses() -> Vec<NetAddress> {
     results
 }
 
+pub fn clipboard_sequence_number() -> u32 {
+    crate::service::sync_thread_to_input_desktop_throttled();
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 pub fn write_clipboard_text(text: &str) {
+    crate::service::sync_thread_to_input_desktop_throttled();
     let wide = to_wide_null(text);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
     unsafe {
-        if OpenClipboard(None).is_err() {
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
             return;
         }
         let _ = EmptyClipboard();
@@ -161,19 +178,32 @@ pub fn write_clipboard_text(text: &str) {
 }
 
 pub fn read_clipboard_text() -> Option<String> {
+    crate::service::sync_thread_to_input_desktop_throttled();
     unsafe {
-        if OpenClipboard(None).is_err() {
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if !opened {
             return None;
         }
         let result = (|| -> Option<String> {
             let handle = GetClipboardData(CF_UNICODETEXT_U32).ok()?;
             let hmem = HGLOBAL(handle.0);
+            let max_u16 = (GlobalSize(hmem) / 2).min(131_072);
+            if max_u16 == 0 {
+                return None;
+            }
             let ptr = GlobalLock(hmem) as *const u16;
             if ptr.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 256 {
+            while len < max_u16 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));

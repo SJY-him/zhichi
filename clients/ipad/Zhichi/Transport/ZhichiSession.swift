@@ -1,7 +1,8 @@
+import Combine
 import CoreVideo
 import Foundation
 import Network
-import Combine
+import UIKit
 
 /// Manages a live Zhichi remote session over EasyTier / LAN direct IP:
 /// - TCP (`noDelay = true`) control & input channel with HMAC-SHA256 auth
@@ -32,6 +33,10 @@ final class ZhichiSession: ObservableObject {
     let audioPlayer = ZhichiAudioPlayer()
     var onTextCaretRect: ((CGRect?) -> Void)?
     private var desiredAudioEnabled: Bool = true
+    private var autoClipboardSync: Bool = true
+    private var lastPasteboardChangeCount: Int = UIPasteboard.general.changeCount
+    private var lastSyncedClipboardText: String = ""
+    private var clipboardObservers: [NSObjectProtocol] = []
 
     private let queue = DispatchQueue(label: "com.zhichi.session.net", qos: .userInteractive)
     private var connectionGen: UInt64 = 0
@@ -57,6 +62,47 @@ final class ZhichiSession: ObservableObject {
     init() {
         decoder.onDecodeError = { [weak self] _ in
             self?.requestKeyFrame()
+        }
+        observeClipboardNotifications()
+    }
+
+    deinit {
+        for obs in clipboardObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func observeClipboardNotifications() {
+        let nc = NotificationCenter.default
+        clipboardObservers.append(
+            nc.addObserver(forName: UIPasteboard.changedNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.syncLocalClipboardIfChanged()
+            }
+        )
+        clipboardObservers.append(
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.syncLocalClipboardIfChanged()
+            }
+        )
+    }
+
+    private func syncLocalClipboardIfChanged() {
+        guard state == .connected, autoClipboardSync else { return }
+        let pb = UIPasteboard.general
+        let currentCount = pb.changeCount
+        guard currentCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = currentCount
+        guard pb.hasStrings else { return }
+        guard let text = pb.string, !text.isEmpty, text.utf8.count <= 256 * 1024 else { return }
+        guard text != lastSyncedClipboardText else { return }
+        lastSyncedClipboardText = text
+        send(.clipboardText(text))
+    }
+
+    func setAutoClipboardSync(_ enabled: Bool) {
+        DispatchQueue.main.async {
+            self.autoClipboardSync = enabled
+            self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
         }
     }
 
@@ -85,6 +131,11 @@ final class ZhichiSession: ObservableObject {
 
         var cleanProfile = profile
         cleanProfile.host = trimmedHost
+
+        DispatchQueue.main.async {
+            self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
+            self.lastSyncedClipboardText = ""
+        }
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -233,6 +284,10 @@ final class ZhichiSession: ObservableObject {
 
     func sendClipboardText(_ text: String) {
         guard !text.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.lastSyncedClipboardText = text
+            self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
+        }
         send(.clipboardText(text))
     }
 
@@ -367,6 +422,14 @@ final class ZhichiSession: ObservableObject {
         case let .privacyModeState(enabled, _):
             DispatchQueue.main.async {
                 self.privacyModeEnabled = enabled
+            }
+
+        case let .clipboardText(text):
+            DispatchQueue.main.async {
+                guard self.autoClipboardSync, !text.isEmpty, text != self.lastSyncedClipboardText else { return }
+                self.lastSyncedClipboardText = text
+                UIPasteboard.general.string = text
+                self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
             }
 
         default:

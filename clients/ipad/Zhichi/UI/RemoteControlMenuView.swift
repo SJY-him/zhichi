@@ -7,6 +7,7 @@ struct RemoteControlMenuView: View {
     @ObservedObject var session: ZhichiSession
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
+    @Binding var autoClipboardSync: Bool
     @Binding var virtualMouseActive: Bool
     @Binding var canvasLocked: Bool
     @Binding var mouseSpeed: Double
@@ -114,6 +115,8 @@ struct RemoteControlMenuView: View {
                 )
                 rowDivider
                 toggleRow("远程音频", isOn: $audioEnabled)
+                rowDivider
+                toggleRow("自动剪贴板", isOn: $autoClipboardSync)
                 rowDivider
                 toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
                 rowDivider

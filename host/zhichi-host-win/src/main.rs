@@ -127,6 +127,14 @@ impl HostPlatform for WindowsPlatform {
         sysinfo::write_clipboard_text(text);
     }
 
+    fn get_clipboard_text(&self) -> Option<String> {
+        sysinfo::read_clipboard_text()
+    }
+
+    fn clipboard_sequence_number(&self) -> u32 {
+        sysinfo::clipboard_sequence_number()
+    }
+
     fn set_privacy_mode(&self, enabled: bool) -> (bool, u8) {
         self.privacy.set_enabled(enabled)
     }
