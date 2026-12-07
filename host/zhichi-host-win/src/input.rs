@@ -123,14 +123,16 @@ fn make_touch_contact(
     POINTER_TOUCH_INFO {
         pointerInfo: POINTER_INFO {
             pointerType: POINTER_INPUT_TYPE(PT_TOUCH_VALUE),
-            pointerId: id as u32 + 1,
+            pointerId: id as u32,
             frameId: 0,
             pointerFlags: flags,
             sourceDevice: Default::default(),
             hwndTarget: Default::default(),
             ptPixelLocation: POINT { x: cx, y: cy },
             ptHimetricLocation: POINT::default(),
-            ptPixelLocationRaw: POINT { x: cx, y: cy },
+            // MSDN: ptPixelLocationRaw & rcContactRaw MUST be zero for InjectTouchInput
+            // or Windows rejects every contact with ERROR_INVALID_PARAMETER (87).
+            ptPixelLocationRaw: POINT::default(),
             ptHimetricLocationRaw: POINT::default(),
             dwTime: 0,
             historyCount: 0,
@@ -142,7 +144,7 @@ fn make_touch_contact(
         touchFlags: 0,
         touchMask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE,
         rcContact: rc,
-        rcContactRaw: rc,
+        rcContactRaw: RECT::default(),
         orientation: 90,
         pressure: 512,
     }
@@ -273,10 +275,13 @@ impl PointerState {
             contacts.push(make_touch_contact(vscreen, id, px, py, flags));
         }
 
-        let ok = unsafe { InjectTouchInput(&contacts).is_ok() };
-        if ok {
+        let res = unsafe { InjectTouchInput(&contacts) };
+        if res.is_ok() {
             self.last_inject_at = Some(Instant::now());
             return true;
+        }
+        if let Err(e) = res {
+            log::warn!("InjectTouchInput failed ({} contacts): {e}", contacts.len());
         }
 
         if allow_reinit {
@@ -574,9 +579,21 @@ impl WinInputEngine {
             }
         }
 
-        let _ = st.inject_touch_frame(Some((slot, phase, x, y)), true);
+        let ok = st.inject_touch_frame(Some((slot, phase, x, y)), true);
         if matches!(phase, TouchPhase::Up | TouchPhase::Cancel) {
             st.touches.remove(&slot);
+        }
+        if !ok {
+            // Safety fallback to absolute mouse if Windows refuses touch injection (e.g. elevated UAC window)
+            drop(st);
+            self.mouse_move_absolute(x, y);
+            match phase {
+                TouchPhase::Down => self.mouse_button(MouseButtonKind::Left, true),
+                TouchPhase::Up | TouchPhase::Cancel => {
+                    self.mouse_button(MouseButtonKind::Left, false)
+                }
+                TouchPhase::Move => {}
+            }
         }
     }
 

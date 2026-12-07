@@ -33,12 +33,11 @@ struct RemoteSessionView: View {
             ZStack {
                 Color(white: 0.05).ignoresSafeArea()
 
-                // 1. Metal video + native input + remote cursor + IME avoidance
+                // 1. Metal video + native input + IME avoidance (real Windows cursor is in video)
                 RemoteCanvasRepresentable(
                     session: session,
                     touchMode: touchMode,
                     canvasLocked: canvasLocked,
-                    virtualMouseActive: virtualMouseActive,
                     mouseSpeed: mouseSpeed,
                     scrollSpeed: scrollSpeed,
                     pointerLockEnabled: pointerLockAllowed,

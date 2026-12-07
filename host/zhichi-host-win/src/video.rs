@@ -12,11 +12,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -24,8 +25,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIResource, IDXGISurface1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
+use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
@@ -42,7 +45,10 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
+    DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
+};
 use zhichi_host_core::{EncodedVideoPacket, VideoStreamConfig};
 use zhichi_proto::VideoCodec;
 
@@ -84,10 +90,14 @@ struct GpuBgraToNv12 {
     _video_device: ID3D11VideoDevice,
     processor: ID3D11VideoProcessor,
     _enumerator: ID3D11VideoProcessorEnumerator,
+    raw_desktop_bgra: ID3D11Texture2D,
+    gdi_cursor_tex: Option<ID3D11Texture2D>,
     bgra_copy: ID3D11Texture2D,
     bgra_input_view: ID3D11VideoProcessorInputView,
     nv12_tex: ID3D11Texture2D,
     nv12_output_view: ID3D11VideoProcessorOutputView,
+    desktop_left: i32,
+    desktop_top: i32,
 }
 
 impl GpuBgraToNv12 {
@@ -96,6 +106,8 @@ impl GpuBgraToNv12 {
         context: &ID3D11DeviceContext,
         width: u32,
         height: u32,
+        desktop_left: i32,
+        desktop_top: i32,
     ) -> Result<Self> {
         let video_device: ID3D11VideoDevice = device.cast().context("ID3D11VideoDevice")?;
         let video_context: ID3D11VideoContext = context.cast().context("ID3D11VideoContext")?;
@@ -132,6 +144,49 @@ impl GpuBgraToNv12 {
         log::info!(
             "D3D11 VideoProcessor formats: BGRA=0x{bgra_flags:X} NV12=0x{nv12_flags:X} ({width}x{height})"
         );
+
+        let raw_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut raw_desktop_bgra = None;
+        device
+            .CreateTexture2D(&raw_desc, None, Some(&mut raw_desktop_bgra))
+            .context("CreateTexture2D raw_desktop_bgra")?;
+        let raw_desktop_bgra = raw_desktop_bgra.unwrap();
+
+        // GDI-compatible BGRA texture for compositing the real Windows cursor (custom skins,
+        // I-beam, hand, animated cursors; automatically hidden when CURSOR_SHOWING == 0 in 3D games).
+        let gdi_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
+        };
+        let mut gdi_cursor_tex = None;
+        if let Err(e) = device.CreateTexture2D(&gdi_desc, None, Some(&mut gdi_cursor_tex)) {
+            log::warn!("GDI-compatible cursor texture unavailable: {e}");
+        }
 
         let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -256,15 +311,69 @@ impl GpuBgraToNv12 {
             _video_device: video_device,
             processor,
             _enumerator: enumerator,
+            raw_desktop_bgra,
+            gdi_cursor_tex,
             bgra_copy,
             bgra_input_view,
             nv12_tex,
             nv12_output_view,
+            desktop_left,
+            desktop_top,
         })
     }
 
-    unsafe fn convert(&self, context: &ID3D11DeviceContext, src_bgra: &ID3D11Texture2D) -> Result<()> {
-        context.CopyResource(&self.bgra_copy, src_bgra);
+    unsafe fn update_raw_desktop(&self, context: &ID3D11DeviceContext, src_bgra: &ID3D11Texture2D) {
+        context.CopyResource(&self.raw_desktop_bgra, src_bgra);
+    }
+
+    unsafe fn composite_cursor_and_convert(&self, context: &ID3D11DeviceContext) -> Result<()> {
+        if let Some(gdi_tex) = &self.gdi_cursor_tex {
+            context.CopyResource(gdi_tex, &self.raw_desktop_bgra);
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_ok()
+                && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                && !ci.hCursor.is_invalid()
+            {
+                let mut hot_x = 0i32;
+                let mut hot_y = 0i32;
+                let mut ii = ICONINFO::default();
+                if GetIconInfo(ci.hCursor.into(), &mut ii).is_ok() {
+                    hot_x = ii.xHotspot as i32;
+                    hot_y = ii.yHotspot as i32;
+                    if !ii.hbmMask.is_invalid() {
+                        let _ = DeleteObject(ii.hbmMask.into());
+                    }
+                    if !ii.hbmColor.is_invalid() {
+                        let _ = DeleteObject(ii.hbmColor.into());
+                    }
+                }
+                let draw_x = ci.ptScreenPos.x - self.desktop_left - hot_x;
+                let draw_y = ci.ptScreenPos.y - self.desktop_top - hot_y;
+                if let Ok(surf) = gdi_tex.cast::<IDXGISurface1>() {
+                    if let Ok(hdc) = surf.GetDC(false) {
+                        let _ = DrawIconEx(
+                            hdc,
+                            draw_x,
+                            draw_y,
+                            ci.hCursor.into(),
+                            0,
+                            0,
+                            0,
+                            None,
+                            DI_NORMAL,
+                        );
+                        let _ = surf.ReleaseDC(None);
+                    }
+                }
+            }
+            context.CopyResource(&self.bgra_copy, gdi_tex);
+        } else {
+            context.CopyResource(&self.bgra_copy, &self.raw_desktop_bgra);
+        }
+
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
@@ -296,7 +405,7 @@ impl DxgiCapture {
     fn new() -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-            let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput1, u32, u32)> = None;
+            let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput1, u32, u32, i32, i32)> = None;
 
             let mut adapter_idx = 0u32;
             while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
@@ -309,7 +418,14 @@ impl DxgiCapture {
                             .max(0) as u32;
                         if w > 0 && h > 0 {
                             if let Ok(out1) = output.cast::<IDXGIOutput1>() {
-                                chosen = Some((adapter, out1, w, h));
+                                chosen = Some((
+                                    adapter,
+                                    out1,
+                                    w,
+                                    h,
+                                    desc.DesktopCoordinates.left,
+                                    desc.DesktopCoordinates.top,
+                                ));
                                 break;
                             }
                         }
@@ -317,7 +433,7 @@ impl DxgiCapture {
                 }
             }
 
-            let (adapter, output1, width, height) =
+            let (adapter, output1, width, height, desktop_left, desktop_top) =
                 chosen.ok_or_else(|| anyhow!("no active DXGI desktop output found"))?;
 
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
@@ -347,9 +463,10 @@ impl DxgiCapture {
                 .DuplicateOutput(&device)
                 .context("IDXGIOutput1::DuplicateOutput")?;
 
-            let converter = GpuBgraToNv12::new(&device, &context, width, height)?;
+            let converter =
+                GpuBgraToNv12::new(&device, &context, width, height, desktop_left, desktop_top)?;
 
-            log::info!("DXGI Desktop Duplication ready: {width}x{height} (GPU NV12 converter active)");
+            log::info!("DXGI Desktop Duplication ready: {width}x{height} (GPU NV12 + real cursor compositor active)");
             Ok(Self {
                 device,
                 context,
@@ -362,8 +479,8 @@ impl DxgiCapture {
         }
     }
 
-    /// Acquires the next desktop frame (if updated) and updates `converter.nv12_tex` in VRAM.
-    /// Returns `Ok(true)` if a new frame was captured, `Ok(false)` on timeout.
+    /// Acquires the next desktop/cursor frame and updates `converter.nv12_tex` in VRAM.
+    /// Returns `Ok(true)` if desktop pixels or mouse cursor changed, `Ok(false)` on timeout.
     fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -373,17 +490,26 @@ impl DxgiCapture {
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
             {
                 Ok(()) => {
-                    if let Some(res) = resource {
-                        if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
-                            if let Err(e) = self.converter.convert(&self.context, &src_tex) {
-                                log::warn!("GPU BGRA->NV12 convert error: {e:#}");
-                            } else {
+                    let desktop_updated = info.AccumulatedFrames > 0 || !self.has_frame;
+                    let mouse_updated = info.LastMouseUpdateTime != 0;
+                    if desktop_updated {
+                        if let Some(res) = resource {
+                            if let Ok(src_tex) = res.cast::<ID3D11Texture2D>() {
+                                self.converter.update_raw_desktop(&self.context, &src_tex);
                                 self.has_frame = true;
                             }
                         }
                     }
                     let _ = self.duplication.ReleaseFrame();
-                    Ok(self.has_frame)
+
+                    if self.has_frame && (desktop_updated || mouse_updated) {
+                        if let Err(e) = self.converter.composite_cursor_and_convert(&self.context) {
+                            log::warn!("GPU cursor composite / NV12 convert error: {e:#}");
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                    Ok(false)
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -951,7 +1077,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
 
             let width = 2560u32;
             let height = 1600u32;
-            let converter = GpuBgraToNv12::new(&device, &context, width, height)?;
+            let converter = GpuBgraToNv12::new(&device, &context, width, height, 0, 0)?;
 
             let src_bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -974,7 +1100,8 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                 .context("CreateTexture2D synthetic BGRA")?;
             let src_bgra = src_bgra.unwrap();
 
-            converter.convert(&context, &src_bgra)?;
+            converter.update_raw_desktop(&context, &src_bgra);
+            converter.composite_cursor_and_convert(&context)?;
 
             let mut encoder = MfEncoder::new(
                 &device,
@@ -991,7 +1118,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
             let mut keyframes = 0u32;
             let mut total_bytes = 0usize;
             for i in 0..30i64 {
-                converter.convert(&context, &src_bgra)?;
+                converter.composite_cursor_and_convert(&context)?;
                 let pkts = encoder.encode_surface(
                     &context,
                     &converter.nv12_tex,

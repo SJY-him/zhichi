@@ -4,64 +4,32 @@ import MetalKit
 import SwiftUI
 import UIKit
 
-/// Minimalist monochrome pointer view tracking Windows remote cursor coordinates
-/// when using hardware mouse or virtual trackpad; auto-hides in 3D game lock mode.
-private final class RemoteCursorView: UIView {
-    override init(frame: CGRect) {
-        super.init(frame: CGRect(x: 0, y: 0, width: 18, height: 22))
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let path = UIBezierPath()
-        path.move(to: CGPoint(x: 1, y: 1))
-        path.addLine(to: CGPoint(x: 1, y: 18))
-        path.addLine(to: CGPoint(x: 5.5, y: 13.8))
-        path.addLine(to: CGPoint(x: 9.2, y: 20))
-        path.addLine(to: CGPoint(x: 11.4, y: 18.8))
-        path.addLine(to: CGPoint(x: 7.8, y: 12.6))
-        path.addLine(to: CGPoint(x: 14, y: 12.6))
-        path.close()
-
-        ctx.setFillColor(UIColor.white.cgColor)
-        ctx.setStrokeColor(UIColor.black.cgColor)
-        ctx.setLineWidth(1.4)
-        ctx.addPath(path.cgPath)
-        ctx.drawPath(using: .fillStroke)
-    }
-}
-
 /// Native UIKit view controller hosting the Metal video surface, hardware pointer lock
-/// (`GCMouse`), raw hardware keyboard passthrough (`GCKeyboard`), full 10-finger native
-/// Windows touch pass-through (zero gesture conflict), native Windows Ink Apple Pencil
-/// pressure input, complete relative-mouse touch gestures, remote cursor overlay,
-/// and automatic IME/keyboard avoidance.
+/// (`GCMouse`, coordinated with root `ZhichiRootHostingController`), raw hardware keyboard
+/// passthrough (`GCKeyboard`), full 10-finger native Windows touch pass-through (zero gesture
+/// conflict), native Windows Ink Apple Pencil pressure input, complete relative-mouse touch
+/// gestures, and automatic IME/keyboard avoidance.
+///
+/// NOTE: The real Windows cursor (including custom cursor themes, I-beam, hand, animated
+/// cursors, and automatic hide in 3D games) is composited directly by the Windows host
+/// into the video stream, so no fake local cursor arrow is ever drawn on iPad.
 final class RemoteCanvasViewController: UIViewController {
     let session: ZhichiSession
     let mtkView = MTKView()
     private(set) var renderer: MetalVideoRenderer?
-    private let cursorView = RemoteCursorView()
 
     var touchMode: Bool = true {
         didSet {
             if oldValue != touchMode {
                 releaseAllActiveTouches()
-                updateRemoteCursorAppearance()
             }
         }
     }
     var canvasLocked: Bool = false
-    var virtualMouseActive: Bool = false {
-        didSet { updateRemoteCursorAppearance() }
-    }
     var mouseSpeed: Double = 2.2
     var scrollSpeed: Double = 2.5
     var pointerLockEnabled: Bool = true {
-        didSet { setNeedsUpdateOfPrefersPointerLocked() }
+        didSet { syncRootPointerLock() }
     }
 
     private var keyboardAvoidanceActive = false
@@ -106,7 +74,6 @@ final class RemoteCanvasViewController: UIViewController {
     private var scrollRemainderY: Double = 0
     private var boundMouse: GCMouse?
     private var boundKeyboard: GCKeyboard?
-    private var cancellables: Set<AnyCancellable> = []
 
     init(session: ZhichiSession) {
         self.session = session
@@ -115,13 +82,6 @@ final class RemoteCanvasViewController: UIViewController {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    override var prefersPointerLocked: Bool {
-        pointerLockEnabled && GCMouse.current != nil
-    }
-
-    override var prefersStatusBarHidden: Bool { true }
-    override var prefersHomeIndicatorAutoHidden: Bool { true }
-
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(white: 0.05, alpha: 1.0)
@@ -129,11 +89,8 @@ final class RemoteCanvasViewController: UIViewController {
 
         mtkView.frame = view.bounds
         mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        mtkView.isMultipleTouchEnabled = true
+        mtkView.isUserInteractionEnabled = false
         view.addSubview(mtkView)
-
-        cursorView.isHidden = true
-        view.addSubview(cursorView)
 
         renderer = MetalVideoRenderer(mtkView: mtkView)
         session.decoder.onPixelBuffer = { [weak self] pb in
@@ -145,41 +102,37 @@ final class RemoteCanvasViewController: UIViewController {
             self?.handleTextCaretResponse(rect)
         }
 
-        // Observe remote cursor updates for hardware/virtual mouse cursor overlay
-        session.$cursorPosition
-            .combineLatest(session.$cursorVisible)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, _ in
-                self?.updateRemoteCursorAppearance()
-            }
-            .store(in: &cancellables)
-
         observeGameControllers()
         bindExistingControllers()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        setNeedsUpdateOfPrefersPointerLocked()
+        syncRootPointerLock()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         releaseAllActiveTouches()
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        updateRemoteCursorAppearance()
+        ZhichiPointerLockBridge.shared.update(inSession: false, allowPointerLock: false, captureKeyboard: false)
     }
 
     deinit {
         pendingCaretFallback?.cancel()
         mouseLongPressWork?.cancel()
         releaseAllActiveTouches()
+        ZhichiPointerLockBridge.shared.update(inSession: false, allowPointerLock: false, captureKeyboard: false)
         NotificationCenter.default.removeObserver(self)
         unbindMouse()
         unbindKeyboard()
+    }
+
+    private func syncRootPointerLock() {
+        ZhichiPointerLockBridge.shared.update(
+            inSession: true,
+            allowPointerLock: pointerLockEnabled,
+            captureKeyboard: pointerLockEnabled
+        )
     }
 
     func resetCanvasTransform() {
@@ -187,7 +140,6 @@ final class RemoteCanvasViewController: UIViewController {
         renderer?.panOffset = .zero
         savedPanBeforeKeyboard = .zero
         mtkView.setNeedsDisplay()
-        updateRemoteCursorAppearance()
     }
 
     func releaseAllActiveTouches() {
@@ -244,7 +196,6 @@ final class RemoteCanvasViewController: UIViewController {
                 activeKeyboardHeight = 0
                 renderer?.panOffset = savedPanBeforeKeyboard
                 mtkView.setNeedsDisplay()
-                updateRemoteCursorAppearance()
             }
         }
     }
@@ -286,25 +237,11 @@ final class RemoteCanvasViewController: UIViewController {
         )
         renderer.panOffset = nextPan
         mtkView.setNeedsDisplay()
-        updateRemoteCursorAppearance()
     }
 
     private func recordRemoteInteraction(_ pt: CGPoint) {
         lastRemoteInteractionPoint = pt
         lastInteractionAt = Date()
-    }
-
-    // MARK: - Remote Cursor Overlay
-
-    private func updateRemoteCursorAppearance() {
-        guard let renderer else { return }
-        let shouldShow = session.state == .connected
-            && session.cursorVisible
-            && (!touchMode || virtualMouseActive || boundMouse != nil)
-        cursorView.isHidden = !shouldShow
-        guard shouldShow else { return }
-        let pt = renderer.remotePointToView(session.cursorPosition, viewSize: mtkView.bounds.size)
-        cursorView.frame.origin = CGPoint(x: pt.x - 1, y: pt.y - 1)
     }
 
     // MARK: - Native Multi-Touch, Apple Pencil & Relative-Mouse Gestures
@@ -560,7 +497,6 @@ final class RemoteCanvasViewController: UIViewController {
                 )
             }
             mtkView.setNeedsDisplay()
-            updateRemoteCursorAppearance()
         } else if renderer.zoomScale > 1.02 && !canvasLocked {
             // Two-finger pan canvas while zoomed in
             renderer.panOffset = CGPoint(
@@ -568,7 +504,6 @@ final class RemoteCanvasViewController: UIViewController {
                 y: renderer.panOffset.y + (mid.y - twoFingerPrevMid.y)
             )
             mtkView.setNeedsDisplay()
-            updateRemoteCursorAppearance()
         } else {
             // Two-finger remote mouse wheel scroll
             let dMidX = Double(mid.x - twoFingerPrevMid.x) * scrollSpeed * 2.2
@@ -612,23 +547,23 @@ final class RemoteCanvasViewController: UIViewController {
 
     @objc private func onMouseDisconnected(_ n: Notification) {
         unbindMouse()
-        setNeedsUpdateOfPrefersPointerLocked()
-        updateRemoteCursorAppearance()
+        syncRootPointerLock()
     }
 
     @objc private func onKeyboardConnected(_ n: Notification) {
         if let kb = n.object as? GCKeyboard { bindKeyboard(kb) }
+        syncRootPointerLock()
     }
 
     @objc private func onKeyboardDisconnected(_ n: Notification) {
         unbindKeyboard()
+        syncRootPointerLock()
     }
 
     private func bindMouse(_ mouse: GCMouse) {
         unbindMouse()
         boundMouse = mouse
-        setNeedsUpdateOfPrefersPointerLocked()
-        updateRemoteCursorAppearance()
+        syncRootPointerLock()
 
         guard let input = mouse.mouseInput else { return }
         input.mouseMovedHandler = { [weak self] _, dx, dy in
@@ -715,7 +650,6 @@ struct RemoteCanvasRepresentable: UIViewControllerRepresentable {
     let session: ZhichiSession
     let touchMode: Bool
     let canvasLocked: Bool
-    let virtualMouseActive: Bool
     let mouseSpeed: Double
     let scrollSpeed: Double
     let pointerLockEnabled: Bool
@@ -730,7 +664,6 @@ struct RemoteCanvasRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: RemoteCanvasViewController, context: Context) {
         uiViewController.touchMode = touchMode
         uiViewController.canvasLocked = canvasLocked
-        uiViewController.virtualMouseActive = virtualMouseActive
         uiViewController.mouseSpeed = mouseSpeed
         uiViewController.scrollSpeed = scrollSpeed
         uiViewController.pointerLockEnabled = pointerLockEnabled
