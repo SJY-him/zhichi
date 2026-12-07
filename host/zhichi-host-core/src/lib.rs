@@ -3,7 +3,7 @@ use bytes::Bytes;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,8 @@ pub struct HostConfig {
     pub default_fps: u8,
     #[serde(default = "default_bitrate_kbps")]
     pub default_bitrate_kbps: u32,
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 fn default_bind_addr() -> String {
@@ -49,6 +51,9 @@ fn default_fps() -> u8 {
 fn default_bitrate_kbps() -> u32 {
     20_000
 }
+fn default_theme() -> String {
+    "light".to_string()
+}
 
 impl Default for HostConfig {
     fn default() -> Self {
@@ -59,6 +64,7 @@ impl Default for HostConfig {
             secret: default_secret(),
             default_fps: default_fps(),
             default_bitrate_kbps: default_bitrate_kbps(),
+            theme: default_theme(),
         }
     }
 }
@@ -73,13 +79,116 @@ impl HostConfig {
             Ok(cfg)
         } else {
             let cfg = Self::default();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let raw = toml::to_string_pretty(&cfg)?;
-            std::fs::write(path, raw)?;
+            cfg.save(path)?;
             Ok(cfg)
         }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let raw = toml::to_string_pretty(self)?;
+        std::fs::write(path, raw)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HostStatusSnapshot {
+    pub listening: bool,
+    pub last_error: Option<String>,
+    pub connected_peer: Option<String>,
+    pub active_codec: Option<VideoCodec>,
+    pub transport_tcp: bool,
+    pub current_fps: u32,
+    pub display_width: u16,
+    pub display_height: u16,
+    pub config: HostConfig,
+}
+
+/// Thread-safe shared runtime state bridging the async host server and native desktop GUI.
+pub struct HostRuntimeState {
+    config_path: PathBuf,
+    config: Mutex<HostConfig>,
+    listening: AtomicBool,
+    last_error: Mutex<Option<String>>,
+    connected_peer: Mutex<Option<String>>,
+    active_codec: Mutex<Option<VideoCodec>>,
+    transport_tcp: AtomicBool,
+    current_fps: AtomicU32,
+    display_width: AtomicU32,
+    display_height: AtomicU32,
+    active_fps_override: Mutex<Option<Arc<AtomicU8>>>,
+    active_bitrate_override: Mutex<Option<Arc<AtomicU32>>>,
+    active_force_kf: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl HostRuntimeState {
+    pub fn new(config_path: PathBuf, config: HostConfig) -> Self {
+        Self {
+            config_path,
+            config: Mutex::new(config),
+            listening: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            connected_peer: Mutex::new(None),
+            active_codec: Mutex::new(None),
+            transport_tcp: AtomicBool::new(false),
+            current_fps: AtomicU32::new(0),
+            display_width: AtomicU32::new(0),
+            display_height: AtomicU32::new(0),
+            active_fps_override: Mutex::new(None),
+            active_bitrate_override: Mutex::new(None),
+            active_force_kf: Mutex::new(None),
+        }
+    }
+
+    pub fn config_snapshot(&self) -> HostConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn status_snapshot(&self) -> HostStatusSnapshot {
+        HostStatusSnapshot {
+            listening: self.listening.load(Ordering::Relaxed),
+            last_error: self.last_error.lock().unwrap().clone(),
+            connected_peer: self.connected_peer.lock().unwrap().clone(),
+            active_codec: *self.active_codec.lock().unwrap(),
+            transport_tcp: self.transport_tcp.load(Ordering::Relaxed),
+            current_fps: self.current_fps.load(Ordering::Relaxed),
+            display_width: self.display_width.load(Ordering::Relaxed) as u16,
+            display_height: self.display_height.load(Ordering::Relaxed) as u16,
+            config: self.config_snapshot(),
+        }
+    }
+
+    pub fn update_config<F: FnOnce(&mut HostConfig)>(&self, f: F) -> Result<HostConfig> {
+        let updated = {
+            let mut guard = self.config.lock().unwrap();
+            f(&mut guard);
+            guard.clone()
+        };
+        updated.save(&self.config_path)?;
+        if let Some(fps_atom) = self.active_fps_override.lock().unwrap().as_ref() {
+            fps_atom.store(updated.default_fps.clamp(15, 120), Ordering::Relaxed);
+        }
+        if let Some(br_atom) = self.active_bitrate_override.lock().unwrap().as_ref() {
+            br_atom.store(
+                updated.default_bitrate_kbps.clamp(1_000, 80_000),
+                Ordering::Relaxed,
+            );
+        }
+        if let Some(kf_atom) = self.active_force_kf.lock().unwrap().as_ref() {
+            kf_atom.store(true, Ordering::Relaxed);
+        }
+        Ok(updated)
+    }
+
+    pub fn set_error(&self, err: Option<String>) {
+        *self.last_error.lock().unwrap() = err;
     }
 }
 
@@ -149,8 +258,20 @@ pub trait HostPlatform: Send + Sync + 'static {
 }
 
 pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -> Result<()> {
-    let tcp_addr = format!("{}:{}", config.bind_addr, config.tcp_port);
-    let udp_addr = format!("{}:{}", config.bind_addr, config.udp_port);
+    let state = Arc::new(HostRuntimeState::new(
+        PathBuf::from("zhichi-host.toml"),
+        config,
+    ));
+    run_server_with_state(state, platform).await
+}
+
+pub async fn run_server_with_state<P: HostPlatform>(
+    state: Arc<HostRuntimeState>,
+    platform: Arc<P>,
+) -> Result<()> {
+    let initial_cfg = state.config_snapshot();
+    let tcp_addr = format!("{}:{}", initial_cfg.bind_addr, initial_cfg.tcp_port);
+    let udp_addr = format!("{}:{}", initial_cfg.bind_addr, initial_cfg.udp_port);
 
     let tcp_listener = TcpListener::bind(&tcp_addr)
         .await
@@ -162,6 +283,10 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
     );
 
     let (w, h) = platform.display_size();
+    state.display_width.store(w as u32, Ordering::Relaxed);
+    state.display_height.store(h as u32, Ordering::Relaxed);
+    state.listening.store(true, Ordering::Relaxed);
+    state.set_error(None);
     log::info!(
         "Zhichi host listening on TCP {tcp_addr}, UDP {udp_addr} (display {w}x{h})"
     );
@@ -210,7 +335,7 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
         let _ = stream.set_nodelay(true);
         log::info!("Incoming connection from {peer_addr}");
 
-        let cfg = config.clone();
+        let st = state.clone();
         let plat = platform.clone();
         let udp = udp_socket.clone();
         let tok = active_token.clone();
@@ -221,7 +346,7 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
             if let Err(e) = handle_session(
                 stream,
                 peer_addr,
-                cfg,
+                st,
                 plat,
                 udp,
                 tok,
@@ -242,16 +367,19 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
 async fn handle_session<P: HostPlatform>(
     stream: TcpStream,
     peer_addr: SocketAddr,
-    config: HostConfig,
+    state: Arc<HostRuntimeState>,
     platform: Arc<P>,
     udp_socket: Arc<UdpSocket>,
     active_token: Arc<AtomicU64>,
     active_udp_peer: Arc<Mutex<Option<SocketAddr>>>,
     active_force_keyframe: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 ) -> Result<()> {
+    let config = state.config_snapshot();
     let (mut reader, mut writer) = stream.into_split();
 
     let (disp_w, disp_h) = platform.display_size();
+    state.display_width.store(disp_w as u32, Ordering::Relaxed);
+    state.display_height.store(disp_h as u32, Ordering::Relaxed);
     let mut nonce = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut nonce);
 
@@ -339,12 +467,37 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(128);
+    let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
     let stop = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     *active_force_keyframe.lock().unwrap() = Some(force_keyframe.clone());
     let use_tcp_video = Arc::new(AtomicBool::new(false));
     let atomic_fps = Arc::new(AtomicU8::new(fps));
     let atomic_bitrate = Arc::new(AtomicU32::new(bitrate));
+
+    *state.connected_peer.lock().unwrap() = Some(peer_addr.ip().to_string());
+    *state.active_codec.lock().unwrap() = Some(prefer_codec);
+    state.transport_tcp.store(false, Ordering::Relaxed);
+    state.current_fps.store(0, Ordering::Relaxed);
+    *state.active_fps_override.lock().unwrap() = Some(atomic_fps.clone());
+    *state.active_bitrate_override.lock().unwrap() = Some(atomic_bitrate.clone());
+    *state.active_force_kf.lock().unwrap() = Some(force_keyframe.clone());
+
+    // Serialized UDP video sender task: prevents cross-frame datagram interleaving
+    // and applies gentle pacing on large keyframes over virtual TUN links (EasyTier).
+    let udp_sender_task = {
+        let sock = udp_socket.clone();
+        tokio::spawn(async move {
+            while let Some((dst, datagrams)) = rx_udp.recv().await {
+                for (idx, d) in datagrams.iter().enumerate() {
+                    let _ = sock.send_to(d, dst).await;
+                    if idx > 0 && idx % 10 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+    };
 
     // TCP writer task
     let writer_stop = stop.clone();
@@ -387,13 +540,13 @@ async fn handle_session<P: HostPlatform>(
         let stop = stop.clone();
         let force_kf = force_keyframe.clone();
         let plat = platform.clone();
-        let udp = udp_socket.clone();
         let udp_peer_ref = active_udp_peer.clone();
         let tcp_video_flag = use_tcp_video.clone();
         let tx_tcp = tx_ctrl.clone();
+        let tx_udp_frame = tx_udp.clone();
         let fps_ref = atomic_fps.clone();
         let br_ref = atomic_bitrate.clone();
-        let rt_handle = tokio::runtime::Handle::current();
+        let st_video = state.clone();
 
         std::thread::Builder::new()
             .name("zhichi-video".into())
@@ -403,7 +556,18 @@ async fn handle_session<P: HostPlatform>(
                     fps,
                     bitrate_kbps: bitrate,
                 };
+                let mut fps_window_start = Instant::now();
+                let mut fps_window_frames = 0u32;
+                let st_cb = st_video.clone();
                 let cb = Box::new(move |pkt: EncodedVideoPacket| {
+                    fps_window_frames += 1;
+                    if fps_window_start.elapsed() >= Duration::from_secs(1) {
+                        st_cb
+                            .current_fps
+                            .store(fps_window_frames, Ordering::Relaxed);
+                        fps_window_frames = 0;
+                        fps_window_start = Instant::now();
+                    }
                     let flags = if pkt.is_keyframe {
                         VIDEO_FLAG_KEYFRAME
                     } else {
@@ -424,12 +588,7 @@ async fn handle_session<P: HostPlatform>(
                             pkt.pts_us,
                             &pkt.data,
                         );
-                        let sock = udp.clone();
-                        rt_handle.spawn(async move {
-                            for d in datagrams {
-                                let _ = sock.send_to(&d, dst).await;
-                            }
-                        });
+                        let _ = tx_udp_frame.try_send((dst, datagrams));
                     } else {
                         let _ = tx_tcp.try_send(ControlMessage::VideoFrameTcp {
                             frame_id: pkt.frame_id,
@@ -450,6 +609,7 @@ async fn handle_session<P: HostPlatform>(
                     cb,
                 ) {
                     log::error!("Video pipeline exited with error: {e:#}");
+                    st_video.set_error(Some(format!("{e:#}")));
                     stop.store(true, Ordering::Relaxed);
                 }
             })
@@ -502,10 +662,12 @@ async fn handle_session<P: HostPlatform>(
                 }
                 VideoControlAction::SetTransportTcp => {
                     use_tcp_video.store(true, Ordering::Relaxed);
+                    state.transport_tcp.store(true, Ordering::Relaxed);
                     force_keyframe.store(true, Ordering::Relaxed);
                 }
                 VideoControlAction::SetTransportUdp => {
                     use_tcp_video.store(false, Ordering::Relaxed);
+                    state.transport_tcp.store(false, Ordering::Relaxed);
                     force_keyframe.store(true, Ordering::Relaxed);
                 }
             },
@@ -583,10 +745,18 @@ async fn handle_session<P: HostPlatform>(
         active_token.store(0, Ordering::Relaxed);
         *active_udp_peer.lock().unwrap() = None;
         *active_force_keyframe.lock().unwrap() = None;
+        *state.connected_peer.lock().unwrap() = None;
+        *state.active_codec.lock().unwrap() = None;
+        state.current_fps.store(0, Ordering::Relaxed);
+        *state.active_fps_override.lock().unwrap() = None;
+        *state.active_bitrate_override.lock().unwrap() = None;
+        *state.active_force_kf.lock().unwrap() = None;
     }
     cursor_task.abort();
     drop(tx_ctrl);
+    drop(tx_udp);
     let _ = writer_task.await;
+    let _ = udp_sender_task.await;
     if let Ok(handle) = video_handle {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = handle.join();

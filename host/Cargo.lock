@@ -863,6 +863,7 @@ dependencies = [
  "log",
  "tokio",
  "windows",
+ "windows-numerics",
  "zhichi-host-core",
  "zhichi-proto",
 ]

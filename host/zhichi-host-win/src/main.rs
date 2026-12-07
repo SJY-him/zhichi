@@ -1,6 +1,10 @@
+#![windows_subsystem = "windows"]
+
 mod caret;
+mod gui;
 mod hid;
 mod input;
+mod sysinfo;
 mod video;
 
 use anyhow::Result;
@@ -8,23 +12,20 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use zhichi_host_core::{
-    run_server, CaretRect, CursorSnapshot, EncodedVideoPacket, HostConfig, HostPlatform,
-    VideoStreamConfig,
+    run_server_with_state, CaretRect, CursorSnapshot, EncodedVideoPacket, HostConfig, HostPlatform,
+    HostRuntimeState, VideoStreamConfig,
 };
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
 
 use crate::input::WinInputEngine;
-
-const CF_UNICODETEXT_U32: u32 = 13;
 
 struct WindowsPlatform {
     input: WinInputEngine,
@@ -107,25 +108,7 @@ impl HostPlatform for WindowsPlatform {
     }
 
     fn set_clipboard_text(&self, text: &str) {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let byte_len = wide.len() * std::mem::size_of::<u16>();
-        unsafe {
-            if OpenClipboard(None).is_err() {
-                return;
-            }
-            let _ = EmptyClipboard();
-            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
-                let ptr = GlobalLock(hmem);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hmem.0)));
-                } else {
-                    let _ = HGLOBAL(hmem.0);
-                }
-            }
-            let _ = CloseClipboard();
-        }
+        sysinfo::write_clipboard_text(text);
     }
 }
 
@@ -176,14 +159,22 @@ fn run_video_self_test() -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli_mode = args.iter().any(|a| {
+        a == "--self-test-video" || a == "--self-test-encoder" || a == "--headless"
+    });
+    if cli_mode {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test-video") {
         return run_video_self_test();
     }
@@ -197,11 +188,43 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("zhichi-host.toml"));
 
     let config = HostConfig::load_or_create(&config_path)?;
-    log::info!("Loaded config from {}", config_path.display());
-    if config.secret == "zhichi-change-me" {
-        log::warn!("Using default secret 'zhichi-change-me' — please edit zhichi-host.toml!");
+    let runtime = Arc::new(HostRuntimeState::new(config_path, config));
+    let platform = Arc::new(WindowsPlatform::new());
+
+    if args.iter().any(|a| a == "--headless") {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(run_server_with_state(runtime, platform));
     }
 
-    let platform = Arc::new(WindowsPlatform::new());
-    run_server(config, platform).await
+    // Single-instance guard: focus existing window instead of double-binding port 21980
+    let _instance_mutex = unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\ZhichiHostWinSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            gui::focus_existing_instance();
+            return Ok(());
+        }
+        handle
+    };
+
+    // Spawn async server on a dedicated background runtime thread
+    let server_state = runtime.clone();
+    let server_platform = platform.clone();
+    std::thread::Builder::new()
+        .name("zhichi-server".into())
+        .spawn(move || {
+            match tokio::runtime::Runtime::new() {
+                Ok(rt) => {
+                    if let Err(e) = rt.block_on(run_server_with_state(server_state.clone(), server_platform)) {
+                        log::error!("Zhichi server exited: {e:#}");
+                        server_state.set_error(Some(format!("{e:#}")));
+                    }
+                }
+                Err(e) => {
+                    server_state.set_error(Some(format!("tokio runtime: {e:#}")));
+                }
+            }
+        })?;
+
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    gui::run_gui(runtime, start_minimized)
 }
