@@ -119,6 +119,9 @@ struct PointerState {
     contacts: [ContactSlot; MAX_TOUCH_CONTACTS],
     mouse_fallback: bool,
     mouse_slot: usize,
+    mouse_down_pos: (i32, i32),
+    mouse_drag_slop: bool,
+    mouse_moved_past_slop: bool,
     ignore_slot: Option<usize>,
     last_tap: Option<(i32, i32, Instant)>,
     vscreen: (i32, i32, i32, i32),
@@ -140,6 +143,9 @@ impl Default for PointerState {
             contacts: [EMPTY_SLOT; MAX_TOUCH_CONTACTS],
             mouse_fallback: false,
             mouse_slot: 0,
+            mouse_down_pos: (0, 0),
+            mouse_drag_slop: false,
+            mouse_moved_past_slop: false,
             ignore_slot: None,
             last_tap: None,
             vscreen: (0, 0, 2559, 1599),
@@ -215,6 +221,40 @@ fn get_window_process_name(hwnd: windows::Win32::Foundation::HWND) -> String {
         } else {
             String::new()
         }
+    }
+}
+
+/// Detects Windows taskbar and taskbar overflow/shell tray surfaces where direct
+/// mouse left-click works reliably on the first tap even while a maximized app window
+/// holds foreground focus (avoiding Win11 XAML taskbar touch-focus swallow / edge gestures).
+fn is_taskbar_window(x: i32, y: i32) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let cls = get_window_class(hwnd);
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let root_cls = if !root.is_invalid() && root != hwnd {
+            get_window_class(root)
+        } else {
+            cls.clone()
+        };
+
+        let is_tray_cls = |c: &str| {
+            matches!(
+                c,
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "MSTaskListWClass"
+                    | "MSTaskSwWClass"
+                    | "TrayNotifyWnd"
+                    | "ReBarWindow32"
+                    | "Start"
+                    | "TopLevelWindowForOverflowXamlIsland"
+            )
+        };
+        is_tray_cls(&cls) || is_tray_cls(&root_cls)
     }
 }
 
@@ -303,11 +343,16 @@ fn make_touch_contact(
     let (vx, vy, max_x, max_y) = vscreen;
     let cx = x.clamp(vx, max_x);
     let cy = y.clamp(vy, max_y);
-    let rc = RECT {
-        left: (cx - CONTACT_HALF_SIZE_PX).max(vx),
-        top: (cy - CONTACT_HALF_SIZE_PX).max(vy),
-        right: (cx + CONTACT_HALF_SIZE_PX).min(max_x),
-        bottom: (cy + CONTACT_HALF_SIZE_PX).min(max_y),
+    let is_up = (flags.0 & POINTER_FLAG_UP.0) != 0;
+    let rc = if is_up {
+        RECT::default()
+    } else {
+        RECT {
+            left: (cx - CONTACT_HALF_SIZE_PX).max(vx),
+            top: (cy - CONTACT_HALF_SIZE_PX).max(vy),
+            right: (cx + CONTACT_HALF_SIZE_PX).min(max_x),
+            bottom: (cy + CONTACT_HALF_SIZE_PX).min(max_y),
+        }
     };
     POINTER_TOUCH_INFO {
         pointerInfo: POINTER_INFO {
@@ -329,11 +374,15 @@ fn make_touch_contact(
             ButtonChangeType: Default::default(),
         },
         touchFlags: 0,
-        touchMask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE,
+        touchMask: if is_up {
+            0
+        } else {
+            TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE
+        },
         rcContact: rc,
         rcContactRaw: RECT::default(),
-        orientation: 90,
-        pressure: 512,
+        orientation: if is_up { 0 } else { 90 },
+        pressure: if is_up { 0 } else { 512 },
     }
 }
 
@@ -567,6 +616,7 @@ impl WinInputEngine {
             .name("zhichi-touch-heartbeat".into())
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(30));
+                crate::service::sync_thread_to_input_desktop_throttled();
                 let mut st = shared.lock().unwrap();
                 let active = st.active_count() > 0 || st.pen.active;
                 if !active {
@@ -800,10 +850,14 @@ impl WinInputEngine {
         let mut is_shell_icon = false;
 
         if active_before == 0 {
-            if is_non_client_chrome(x, y) {
+            let on_taskbar = is_taskbar_window(x, y);
+            if on_taskbar || is_non_client_chrome(x, y) {
                 st.last_tap = None;
                 st.mouse_fallback = true;
                 st.mouse_slot = slot;
+                st.mouse_down_pos = (x, y);
+                st.mouse_drag_slop = on_taskbar;
+                st.mouse_moved_past_slop = !on_taskbar;
                 drop(st);
                 self.mouse_move_absolute(x, y);
                 self.mouse_button(MouseButtonKind::Left, true);
@@ -890,6 +944,14 @@ impl WinInputEngine {
         }
         if st.mouse_fallback {
             if slot == st.mouse_slot {
+                if st.mouse_drag_slop && !st.mouse_moved_past_slop {
+                    let (dx0, dy0) = st.mouse_down_pos;
+                    if (x - dx0).abs() <= SHELL_HOLD_SLOP_PX && (y - dy0).abs() <= SHELL_HOLD_SLOP_PX
+                    {
+                        return;
+                    }
+                    st.mouse_moved_past_slop = true;
+                }
                 drop(st);
                 self.mouse_move_absolute(x, y);
             }
@@ -949,9 +1011,16 @@ impl WinInputEngine {
         }
         if st.mouse_fallback {
             if slot == st.mouse_slot {
+                let (ux, uy) = if st.mouse_drag_slop && !st.mouse_moved_past_slop {
+                    st.mouse_down_pos
+                } else {
+                    (x, y)
+                };
                 st.mouse_fallback = false;
+                st.mouse_drag_slop = false;
+                st.mouse_moved_past_slop = false;
                 drop(st);
-                self.mouse_move_absolute(x, y);
+                self.mouse_move_absolute(ux, uy);
                 self.mouse_button(MouseButtonKind::Left, false);
             }
             return;
@@ -1129,4 +1198,53 @@ impl WinInputEngine {
             self.mouse_button(MouseButtonKind::Left, false);
         }
     }
+}
+
+pub fn run_touch_self_test() -> anyhow::Result<()> {
+    unsafe {
+        InitializeTouchInjection(MAX_TOUCH_CONTACTS as u32, TOUCH_FEEDBACK_DEFAULT)
+            .map_err(|e| anyhow::anyhow!("InitializeTouchInjection: {e}"))?;
+        let vs = virtual_screen_bounds();
+        let down = make_touch_contact(
+            vs,
+            0,
+            600,
+            600,
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+        );
+        let r_down = InjectTouchInput(&[down]);
+        std::thread::sleep(Duration::from_millis(20));
+        let up_mask7 = make_touch_contact(vs, 0, 600, 600, POINTER_FLAG_UP);
+        let r_up7 = InjectTouchInput(&[up_mask7]);
+
+        std::thread::sleep(Duration::from_millis(40));
+        let r_down2 = InjectTouchInput(&[down]);
+        std::thread::sleep(Duration::from_millis(20));
+        let mut up_mask0 = make_touch_contact(vs, 0, 600, 600, POINTER_FLAG_UP);
+        up_mask0.touchMask = 0;
+        up_mask0.rcContact = RECT::default();
+        up_mask0.orientation = 0;
+        up_mask0.pressure = 0;
+        let r_up0 = InjectTouchInput(&[up_mask0]);
+
+        std::thread::sleep(Duration::from_millis(40));
+        let r_down3 = InjectTouchInput(&[down]);
+        std::thread::sleep(Duration::from_millis(20));
+        let r_up_xt = std::thread::spawn(move || {
+            let mut u = make_touch_contact(vs, 0, 600, 600, POINTER_FLAG_UP);
+            u.touchMask = 0;
+            u.rcContact = RECT::default();
+            u.orientation = 0;
+            u.pressure = 0;
+            InjectTouchInput(&[u])
+        })
+        .join()
+        .unwrap();
+
+        let tray_hit = is_taskbar_window(1280, vs.3 - 10);
+        log::info!(
+            "TOUCH_TEST: vs={vs:?} tray_hit={tray_hit} | down1={r_down:?} up_mask7={r_up7:?} | down2={r_down2:?} up_mask0={r_up0:?} | down3={r_down3:?} up_xt={r_up_xt:?}"
+        );
+    }
+    Ok(())
 }

@@ -355,6 +355,7 @@ fn main() -> Result<()> {
             || a == "--self-test-audio"
             || a == "--self-test-privacy"
             || a == "--self-test-service"
+            || a == "--self-test-touch"
             || a == "--headless"
     });
     if cli_mode || is_install || is_uninstall {
@@ -404,6 +405,9 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--self-test-service") {
         return service::run_service_self_test();
+    }
+    if args.iter().any(|a| a == "--self-test-touch") {
+        return input::run_touch_self_test();
     }
 
     let config_path = config_file_path();
