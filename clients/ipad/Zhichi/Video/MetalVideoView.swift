@@ -88,7 +88,9 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         return CGPoint(x: rx, y: ry)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        view.setNeedsDisplay()
+    }
 
     func draw(in view: MTKView) {
         lock.lock()
@@ -141,5 +143,6 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        CVMetalTextureCacheFlush(cache, 0)
     }
 }

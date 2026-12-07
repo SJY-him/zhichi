@@ -191,7 +191,8 @@ private struct HostEditorSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         var copy = profile
-                        copy.port = UInt16(portText) ?? 21980
+                        copy.host = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
+                        copy.port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 21980
                         onSave(copy)
                     }
                     .disabled(profile.host.trimmingCharacters(in: .whitespaces).isEmpty)

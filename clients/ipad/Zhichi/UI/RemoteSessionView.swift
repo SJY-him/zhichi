@@ -52,8 +52,8 @@ struct RemoteSessionView: View {
                 .allowsHitTesting(false)
             }
 
-            // Connection status overlay
-            if session.state != .connected {
+            // Connection / waiting-for-first-frame status overlay
+            if session.state != .connected || !session.hasReceivedFrame {
                 statusOverlay
             }
 
@@ -107,6 +107,45 @@ struct RemoteSessionView: View {
                 Text(session.state == .connecting ? "正在连接" : "正在认证")
                     .font(.system(size: 14))
                     .foregroundColor(.white.opacity(0.85))
+                if !session.statusDetail.isEmpty {
+                    Text(session.statusDetail)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                }
+            case .connected:
+                ProgressView()
+                    .tint(.white)
+                Text("等待画面")
+                    .font(.system(size: 14))
+                    .foregroundColor(.white.opacity(0.85))
+                Button("切换 TCP 传输") {
+                    session.setTcpVideoMode(true)
+                }
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color(white: 0.22))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .disconnected:
+                Text("已断开")
+                    .font(.system(size: 14))
+                    .foregroundColor(.white.opacity(0.8))
+                HStack(spacing: 12) {
+                    Button("返回") { onExit() }
+                        .foregroundColor(.white.opacity(0.8))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color(white: 0.2))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Button("重连") { session.connect(to: profile) }
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle")
                     .font(.system(size: 24))
@@ -129,8 +168,6 @@ struct RemoteSessionView: View {
                         .background(Color.white)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
-            default:
-                EmptyView()
             }
         }
         .padding(24)

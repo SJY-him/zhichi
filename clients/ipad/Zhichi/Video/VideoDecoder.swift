@@ -15,6 +15,7 @@ final class VideoDecoder {
     private var pps: Data?
 
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
+    var onDecodeError: ((OSStatus) -> Void)?
 
     deinit {
         invalidate()
@@ -146,14 +147,22 @@ final class VideoDecoder {
 
         var infoFlags = VTDecodeInfoFlags()
         let decodeFlags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression]
-        VTDecompressionSessionDecodeFrame(
+        let decStatus = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: decodeFlags,
             infoFlagsOut: &infoFlags
         ) { [weak self] status, _, imageBuffer, _, _ in
-            guard status == noErr, let pixelBuffer = imageBuffer else { return }
+            guard status == noErr, let pixelBuffer = imageBuffer else {
+                if status != noErr {
+                    self?.onDecodeError?(status)
+                }
+                return
+            }
             self?.onPixelBuffer?(pixelBuffer)
+        }
+        if decStatus != noErr {
+            onDecodeError?(decStatus)
         }
     }
 

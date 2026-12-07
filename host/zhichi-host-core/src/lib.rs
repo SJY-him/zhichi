@@ -169,12 +169,14 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
     // Track current active session's UDP target address learned via 0xF0 bind packets.
     let active_token = Arc::new(AtomicU64::new(0));
     let active_udp_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+    let active_force_keyframe: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
     // Background UDP bind listener
     {
         let sock = udp_socket.clone();
         let token_ref = active_token.clone();
         let peer_ref = active_udp_peer.clone();
+        let kf_ref = active_force_keyframe.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 64];
             loop {
@@ -187,6 +189,9 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
                                 if *guard != Some(src) {
                                     log::info!("Bound UDP media peer -> {src}");
                                     *guard = Some(src);
+                                    if let Some(kf) = kf_ref.lock().unwrap().as_ref() {
+                                        kf.store(true, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }
@@ -210,10 +215,20 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
         let udp = udp_socket.clone();
         let tok = active_token.clone();
         let udp_peer = active_udp_peer.clone();
+        let active_kf = active_force_keyframe.clone();
 
         tokio::spawn(async move {
-            if let Err(e) =
-                handle_session(stream, peer_addr, cfg, plat, udp, tok, udp_peer).await
+            if let Err(e) = handle_session(
+                stream,
+                peer_addr,
+                cfg,
+                plat,
+                udp,
+                tok,
+                udp_peer,
+                active_kf,
+            )
+            .await
             {
                 log::warn!("Session {peer_addr} ended with error: {e:#}");
             } else {
@@ -223,6 +238,7 @@ pub async fn run_server<P: HostPlatform>(config: HostConfig, platform: Arc<P>) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_session<P: HostPlatform>(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -231,6 +247,7 @@ async fn handle_session<P: HostPlatform>(
     udp_socket: Arc<UdpSocket>,
     active_token: Arc<AtomicU64>,
     active_udp_peer: Arc<Mutex<Option<SocketAddr>>>,
+    active_force_keyframe: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
 
@@ -324,6 +341,7 @@ async fn handle_session<P: HostPlatform>(
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(128);
     let stop = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    *active_force_keyframe.lock().unwrap() = Some(force_keyframe.clone());
     let use_tcp_video = Arc::new(AtomicBool::new(false));
     let atomic_fps = Arc::new(AtomicU8::new(fps));
     let atomic_bitrate = Arc::new(AtomicU32::new(bitrate));
@@ -564,6 +582,7 @@ async fn handle_session<P: HostPlatform>(
     if active_token.load(Ordering::Relaxed) == session_token {
         active_token.store(0, Ordering::Relaxed);
         *active_udp_peer.lock().unwrap() = None;
+        *active_force_keyframe.lock().unwrap() = None;
     }
     cursor_task.abort();
     drop(tx_ctrl);

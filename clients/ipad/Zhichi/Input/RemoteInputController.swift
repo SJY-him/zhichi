@@ -54,6 +54,7 @@ final class RemoteCanvasViewController: UIViewController {
         renderer = MetalVideoRenderer(mtkView: mtkView)
         session.decoder.onPixelBuffer = { [weak self] pb in
             guard let self else { return }
+            self.session.markFrameRendered()
             self.renderer?.updateFrame(pb, in: self.mtkView)
         }
 

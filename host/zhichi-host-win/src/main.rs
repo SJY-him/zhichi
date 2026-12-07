@@ -187,6 +187,9 @@ async fn main() -> Result<()> {
     if args.iter().any(|a| a == "--self-test-video") {
         return run_video_self_test();
     }
+    if args.iter().any(|a| a == "--self-test-encoder") {
+        return video::run_encoder_only_self_test();
+    }
 
     let config_path = std::env::current_exe()
         .ok()
