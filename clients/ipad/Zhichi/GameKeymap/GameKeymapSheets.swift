@@ -1,9 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Minimalist monochrome frosted-glass scheme switcher & actions modal.
-/// All buttons use explicit high-contrast dark styling (zero light-on-light bugs).
+/// Minimalist monochrome frosted-glass scheme switcher & actions modal following system Light / Dark mode.
 struct GameKeymapMenuOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: GameKeymapStore
     @Binding var isPresented: Bool
 
@@ -11,55 +11,60 @@ struct GameKeymapMenuOverlay: View {
     @State private var newSchemeName = ""
     @State private var feedbackText: String?
 
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
+
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            palette.dimBackdrop
                 .ignoresSafeArea()
                 .onTapGesture { isPresented = false }
 
             VStack(spacing: 0) {
-                // Header
                 HStack {
                     Text("按键方案")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
+                        .foregroundColor(palette.primaryText)
                     if let feedbackText {
                         Text(feedbackText)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(.black)
+                            .foregroundColor(palette.accentForeground)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Color.white)
+                            .background(palette.accentFill)
                             .clipShape(Capsule())
                     }
                     Spacer()
                     Button { isPresented = false } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.white.opacity(0.75))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(palette.secondaryText)
                             .frame(width: 30, height: 30)
+                            .background(palette.controlFill)
+                            .clipShape(Circle())
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 
-                Divider().background(Color.white.opacity(0.12))
+                Rectangle().fill(palette.divider).frame(height: 0.6)
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
-                        // Master toggle
                         Toggle(isOn: $store.enabled) {
                             Text("启用按键映射")
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(.white)
+                                .foregroundColor(palette.primaryText)
                         }
-                        .tint(.white)
+                        .tint(palette.toggleTint)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
-                        .background(Color(white: 0.15))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(palette.groupSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                        // Scheme list
                         VStack(spacing: 0) {
                             ForEach(Array(store.schemes.enumerated()), id: \.element.id) { idx, scheme in
                                 let active = scheme.id == store.activeScheme?.id
@@ -70,15 +75,15 @@ struct GameKeymapMenuOverlay: View {
                                         HStack(spacing: 10) {
                                             Image(systemName: active ? "checkmark.circle.fill" : "circle")
                                                 .font(.system(size: 15))
-                                                .foregroundColor(active ? .white : .white.opacity(0.4))
+                                                .foregroundColor(active ? palette.primaryText : palette.tertiaryText)
                                             Text(scheme.name)
                                                 .font(.system(size: 14, weight: active ? .semibold : .regular))
-                                                .foregroundColor(.white)
+                                                .foregroundColor(palette.primaryText)
                                                 .lineLimit(1)
                                             Spacer()
                                             Text("\(scheme.controls.count)")
                                                 .font(.system(size: 12, design: .monospaced))
-                                                .foregroundColor(.white.opacity(0.45))
+                                                .foregroundColor(palette.secondaryText)
                                         }
                                         .contentShape(Rectangle())
                                     }
@@ -89,7 +94,7 @@ struct GameKeymapMenuOverlay: View {
                                         } label: {
                                             Image(systemName: "trash")
                                                 .font(.system(size: 13))
-                                                .foregroundColor(.white.opacity(0.45))
+                                                .foregroundColor(palette.tertiaryText)
                                                 .frame(width: 32, height: 32)
                                         }
                                     }
@@ -98,14 +103,20 @@ struct GameKeymapMenuOverlay: View {
                                 .padding(.vertical, 10)
 
                                 if idx < store.schemes.count - 1 {
-                                    Divider().background(Color.white.opacity(0.08))
+                                    Rectangle()
+                                        .fill(palette.divider)
+                                        .frame(height: 0.6)
+                                        .padding(.leading, 14)
                                 }
                             }
                         }
-                        .background(Color(white: 0.15))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(palette.groupSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                        // Primary actions (explicit dark high-contrast buttons)
                         HStack(spacing: 10) {
                             Button {
                                 store.enabled = true
@@ -118,15 +129,15 @@ struct GameKeymapMenuOverlay: View {
                                     Text("编辑布局")
                                         .font(.system(size: 13.5, weight: .semibold))
                                 }
-                                .foregroundColor(.white)
+                                .foregroundColor(palette.primaryText)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
-                                .background(Color(red: 0.17, green: 0.17, blue: 0.19))
+                                .background(palette.controlFill)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .stroke(palette.strongBorder, lineWidth: 0.7)
                                 )
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                             }
 
                             Button {
@@ -139,27 +150,26 @@ struct GameKeymapMenuOverlay: View {
                                     Text("新建方案")
                                         .font(.system(size: 13.5, weight: .semibold))
                                 }
-                                .foregroundColor(.black)
+                                .foregroundColor(palette.accentForeground)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
-                                .background(Color.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(palette.accentFill)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                             }
                         }
 
-                        // Secondary utility row: Duplicate, Export JSON, Import JSON
                         HStack(spacing: 8) {
-                            darkActionPill("复制") {
+                            actionPill("复制") {
                                 store.duplicateActiveScheme()
                                 showFeedback("已复制")
                             }
-                            darkActionPill("导出 JSON") {
+                            actionPill("导出 JSON") {
                                 if let json = store.exportActiveSchemeJSON() {
                                     UIPasteboard.general.string = json
                                     showFeedback("已复制 JSON")
                                 }
                             }
-                            darkActionPill("导入 JSON") {
+                            actionPill("导入 JSON") {
                                 if let raw = UIPasteboard.general.string, store.importSchemeJSON(raw) {
                                     showFeedback("已导入")
                                 } else {
@@ -174,15 +184,15 @@ struct GameKeymapMenuOverlay: View {
             }
             .frame(maxWidth: 420)
             .background(.ultraThinMaterial)
-            .background(Color(white: 0.09).opacity(0.84))
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(palette.overlayTint)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.20), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .stroke(palette.strongBorder, lineWidth: 0.75)
             )
+            .shadow(color: palette.shadowColor, radius: 26, y: 10)
             .padding(20)
         }
-        .preferredColorScheme(.dark)
         .alert("新建按键方案", isPresented: $showingNewPrompt) {
             TextField("方案名称", text: $newSchemeName)
             Button("取消", role: .cancel) {}
@@ -192,17 +202,17 @@ struct GameKeymapMenuOverlay: View {
         }
     }
 
-    private func darkActionPill(_ title: String, action: @escaping () -> Void) -> some View {
+    private func actionPill(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(.white.opacity(0.9))
+                .foregroundColor(palette.primaryText)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)
-                .background(Color(white: 0.16))
+                .background(palette.controlFill)
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+                        .stroke(palette.border, lineWidth: 0.6)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
@@ -220,12 +230,14 @@ struct GameKeymapMenuOverlay: View {
 
 /// Property inspector sheet for an individual game keymap control.
 struct KeymapControlInspectorSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
     @State var control: KeymapControl
     let onSave: (KeymapControl) -> Void
     let onDelete: () -> Void
     let onCancel: () -> Void
 
     @State private var selectedGroupFilter: String = "鼠标"
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
     var body: some View {
         NavigationStack {
@@ -233,10 +245,10 @@ struct KeymapControlInspectorSheet: View {
                 Section("基本") {
                     TextField("标签", text: $control.label)
                     if control.type == .toggleGroup {
-                        TextField("控制分组 ID（留空=全部）", text: $control.targetGroupId)
+                        TextField("控制分组 ID", text: $control.targetGroupId)
                             .autocorrectionDisabled()
                     } else {
-                        TextField("所属分组 ID（可选）", text: $control.groupId)
+                        TextField("所属分组 ID", text: $control.groupId)
                             .autocorrectionDisabled()
                     }
                 }
@@ -263,10 +275,10 @@ struct KeymapControlInspectorSheet: View {
                                 } label: {
                                     Text(spec.label)
                                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(selected ? .black : .white)
+                                        .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 8)
-                                        .background(selected ? Color.white : Color(white: 0.2))
+                                        .background(selected ? palette.accentFill : palette.controlFill)
                                         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -274,8 +286,10 @@ struct KeymapControlInspectorSheet: View {
                         }
                         .padding(.vertical, 4)
 
-                        Toggle("按住拖视角 (Hold-to-Aim)", isOn: $control.holdToAim)
-                        Toggle("点击锁定开关 (Toggle)", isOn: $control.toggleMode)
+                        Toggle("按住拖视角", isOn: $control.holdToAim)
+                            .tint(palette.toggleTint)
+                        Toggle("点击锁定开关", isOn: $control.toggleMode)
+                            .tint(palette.toggleTint)
                     }
                 }
 
@@ -300,6 +314,7 @@ struct KeymapControlInspectorSheet: View {
                             Text(String(format: "%.1fx", control.sensitivity))
                                 .font(.system(size: 13, design: .monospaced))
                             Slider(value: $control.sensitivity, in: 0.4...6.0, step: 0.1)
+                                .tint(palette.accentFill)
                         }
                     }
                 }
@@ -309,20 +324,24 @@ struct KeymapControlInspectorSheet: View {
                         HStack {
                             Text("宽 \(Int(control.widthRatio * 100))%")
                             Slider(value: $control.widthRatio, in: 0.15...0.95, step: 0.02)
+                                .tint(palette.accentFill)
                         }
                         HStack {
                             Text("高 \(Int(control.heightRatio * 100))%")
                             Slider(value: $control.heightRatio, in: 0.20...0.95, step: 0.02)
+                                .tint(palette.accentFill)
                         }
                     } else {
                         HStack {
                             Text("尺寸 \(Int(control.size))")
                             Slider(value: $control.size, in: 38...180, step: 2)
+                                .tint(palette.accentFill)
                         }
                     }
                     HStack {
                         Text("透明度 \(Int(control.opacity * 100))%")
                         Slider(value: $control.opacity, in: 0.10...1.0, step: 0.05)
+                            .tint(palette.accentFill)
                     }
                 }
 
@@ -330,6 +349,7 @@ struct KeymapControlInspectorSheet: View {
                     Button("删除控件", role: .destructive, action: onDelete)
                 }
             }
+            .tint(palette.primaryText)
             .navigationTitle(control.type.displayName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -338,10 +358,10 @@ struct KeymapControlInspectorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { onSave(control) }
+                        .fontWeight(.semibold)
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .onAppear {
             if let spec = GameKeyCatalog.spec(for: control.bindingId) {
                 selectedGroupFilter = spec.group

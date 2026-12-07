@@ -1,35 +1,51 @@
 import SwiftUI
 
 struct HostListView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: HostStore
     let onConnect: (HostProfile) -> Void
 
     @State private var editingHost: HostProfile?
     @State private var showingEditor = false
 
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
+
     private let columns = [
-        GridItem(.adaptive(minimum: 260, maximum: 360), spacing: 14)
+        GridItem(.adaptive(minimum: 290, maximum: 380), spacing: 18)
     ]
 
     var body: some View {
         ZStack {
-            Color(white: 0.06).ignoresSafeArea()
+            LinearGradient(
+                colors: [palette.canvasTop, palette.canvasBottom],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 header
-                Divider().background(Color.white.opacity(0.12))
+                Rectangle()
+                    .fill(palette.divider)
+                    .frame(height: 0.6)
 
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 14) {
-                        ForEach(store.hosts) { host in
-                            hostCard(host)
+                if store.hosts.isEmpty {
+                    emptyState
+                } else {
+                    ScrollView(showsIndicators: false) {
+                        LazyVGrid(columns: columns, spacing: 18) {
+                            ForEach(store.hosts) { host in
+                                hostCard(host)
+                            }
                         }
+                        .frame(maxWidth: 1120)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(20)
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .sheet(isPresented: $showingEditor) {
             HostEditorSheet(
                 initial: editingHost ?? HostProfile(name: "", host: "", port: 21980, secret: ""),
@@ -43,20 +59,21 @@ struct HostListView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Image("Logo")
                 .resizable()
                 .aspectRatio(contentMode: .fill)
-                .frame(width: 28, height: 28)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .frame(width: 34, height: 34)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(palette.border, lineWidth: 0.7)
                 )
+                .shadow(color: palette.shadowColor, radius: 6, y: 2)
 
             Text("咫尺")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundColor(.white)
+                .font(.system(size: 23, weight: .semibold, design: .rounded))
+                .foregroundColor(palette.primaryText)
 
             Spacer()
 
@@ -68,30 +85,91 @@ struct HostListView: View {
                     Image(systemName: "plus")
                         .font(.system(size: 13, weight: .semibold))
                     Text("添加主机")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13.5, weight: .semibold))
                 }
-                .foregroundColor(.black)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .foregroundColor(palette.accentForeground)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(palette.accentFill)
+                .clipShape(Capsule())
+                .shadow(color: palette.shadowColor, radius: 8, y: 3)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .frame(maxWidth: 1120)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+        .background(.ultraThinMaterial)
+        .background(palette.overlayTint.opacity(0.6))
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            ZStack {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(palette.cardSurface)
+                    .frame(width: 72, height: 72)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .stroke(palette.border, lineWidth: 0.7)
+                    )
+                    .shadow(color: palette.shadowColor, radius: 14, y: 5)
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundColor(palette.secondaryText)
+            }
+
+            Button {
+                editingHost = nil
+                showingEditor = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("添加主机")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundColor(palette.accentForeground)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 11)
+                .background(palette.accentFill)
+                .clipShape(Capsule())
+            }
+            Spacer()
+        }
     }
 
     private func hostCard(_ host: HostProfile) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(.white)
-                Text(host.name.isEmpty ? host.host : host.name)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Spacer()
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(palette.controlFill)
+                        .frame(width: 40, height: 40)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(palette.border, lineWidth: 0.6)
+                        )
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundColor(palette.primaryText)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(host.name.isEmpty ? host.host : host.name)
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundColor(palette.primaryText)
+                        .lineLimit(1)
+
+                    Text("\(host.host):\(host.port)")
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundColor(palette.secondaryText)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
                 Menu {
                     Button {
                         editingHost = host
@@ -106,51 +184,70 @@ struct HostListView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .foregroundColor(.white.opacity(0.65))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(palette.secondaryText)
+                        .frame(width: 32, height: 32)
+                        .background(palette.controlFill.opacity(0.65))
+                        .clipShape(Circle())
                 }
             }
 
-            HStack(spacing: 8) {
-                Text("\(host.host):\(host.port)")
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.65))
+            // Compact spec badges
+            HStack(spacing: 6) {
+                specPill(host.preferCodec.label)
+                specPill("\(host.targetFps) FPS")
+                specPill("\(host.bitrateMbps)M")
+                specPill(host.preferTcpVideo ? "TCP" : "UDP")
                 Spacer()
-                Text("\(host.preferCodec.label) · \(host.targetFps)fps")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.5))
             }
 
             Button {
                 onConnect(host)
             } label: {
-                HStack {
+                HStack(spacing: 6) {
                     Spacer()
                     Text("连接")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 12.5, weight: .semibold))
                     Spacer()
                 }
-                .foregroundColor(.black)
-                .padding(.vertical, 9)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .foregroundColor(palette.accentForeground)
+                .frame(height: 40)
+                .background(palette.accentFill)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
         }
-        .padding(16)
-        .background(Color(white: 0.12))
+        .padding(18)
+        .background(.ultraThinMaterial)
+        .background(palette.cardSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.75)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: palette.shadowColor, radius: 14, y: 5)
+    }
+
+    private func specPill(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundColor(palette.secondaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(palette.controlFill)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }
 
 private struct HostEditorSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
     @State var profile: HostProfile
     @State private var portText: String
     let onSave: (HostProfile) -> Void
     let onCancel: () -> Void
+
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
     init(initial: HostProfile, onSave: @escaping (HostProfile) -> Void, onCancel: @escaping () -> Void) {
         _profile = State(initialValue: initial)
@@ -164,7 +261,7 @@ private struct HostEditorSheet: View {
             Form {
                 Section {
                     TextField("名称", text: $profile.name)
-                    TextField("EasyTier / 局域网 IP", text: $profile.host)
+                    TextField("地址", text: $profile.host)
                         .keyboardType(.asciiCapable)
                         .autocorrectionDisabled()
                     TextField("端口", text: $portText)
@@ -178,10 +275,11 @@ private struct HostEditorSheet: View {
                             Text(codec.label).tag(codec)
                         }
                     }
-                    Stepper("帧率 \(profile.targetFps) fps", value: $profile.targetFps, in: 30...120, step: 15)
+                    Stepper("帧率 \(profile.targetFps) FPS", value: $profile.targetFps, in: 30...120, step: 15)
                     Stepper("码率 \(profile.bitrateMbps) Mbps", value: $profile.bitrateMbps, in: 4...60, step: 2)
                 }
             }
+            .tint(palette.primaryText)
             .navigationTitle("主机")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -195,10 +293,10 @@ private struct HostEditorSheet: View {
                         copy.port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 21980
                         onSave(copy)
                     }
+                    .fontWeight(.semibold)
                     .disabled(profile.host.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }
-        .preferredColorScheme(.dark)
     }
 }

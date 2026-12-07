@@ -1,9 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Unified minimalist monochrome frosted-glass control center merging
-/// controls, virtual mouse, pointer speeds, display/stream parameters, and quick actions.
+/// Unified minimalist monochrome frosted-glass control center following system Light / Dark mode.
 struct RemoteControlMenuView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var session: ZhichiSession
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
@@ -19,18 +19,21 @@ struct RemoteControlMenuView: View {
     @State private var selectedTab: Int = 0
     @State private var clipboardSentHint = false
 
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
     private let fpsChoices = [30, 60, 90, 120]
     private let bitrateChoices = [10, 20, 35, 50]
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            palette.dimBackdrop
                 .ignoresSafeArea()
                 .onTapGesture { isPresented = false }
 
             VStack(spacing: 0) {
                 header
-                Divider().background(Color.white.opacity(0.12))
+                Rectangle()
+                    .fill(palette.divider)
+                    .frame(height: 0.6)
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
@@ -42,38 +45,40 @@ struct RemoteControlMenuView: View {
                     }
                     .padding(16)
                 }
-                .frame(maxHeight: 460)
+                .frame(maxHeight: 470)
             }
             .frame(maxWidth: 420)
             .background(.ultraThinMaterial)
-            .background(Color(white: 0.09).opacity(0.82))
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(palette.overlayTint)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.20), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .stroke(palette.strongBorder, lineWidth: 0.75)
             )
+            .shadow(color: palette.shadowColor, radius: 26, y: 10)
             .padding(20)
         }
-        .preferredColorScheme(.dark)
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 tabButton("控制", index: 0)
                 tabButton("显示", index: 1)
             }
             .padding(3)
-            .background(Color.white.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(palette.controlFill)
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
             Spacer()
 
             Button { isPresented = false } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.white.opacity(0.75))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(palette.secondaryText)
                     .frame(width: 30, height: 30)
+                    .background(palette.controlFill)
+                    .clipShape(Circle())
             }
         }
         .padding(.horizontal, 16)
@@ -83,60 +88,63 @@ struct RemoteControlMenuView: View {
     private func tabButton(_ title: String, index: Int) -> some View {
         let active = selectedTab == index
         return Button {
-            selectedTab = index
+            withAnimation(.easeOut(duration: 0.16)) {
+                selectedTab = index
+            }
         } label: {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(active ? .black : .white.opacity(0.75))
-                .padding(.horizontal, 16)
+                .foregroundColor(active ? palette.accentForeground : palette.secondaryText)
+                .padding(.horizontal, 18)
                 .padding(.vertical, 6)
-                .background(active ? Color.white : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(active ? palette.accentFill : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
         }
     }
 
     private var controlTab: some View {
         VStack(spacing: 12) {
-            // Toggles card
             cardGroup {
                 toggleRow("远程音频", isOn: $audioEnabled)
-                divider
+                rowDivider
                 toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
-                divider
+                rowDivider
                 toggleRow("锁定画布", isOn: $canvasLocked)
             }
 
-            // Speed sliders card
             VStack(spacing: 10) {
                 HStack {
                     Text("鼠标移动")
-                        .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.82))
+                        .font(.system(size: 13.5))
+                        .foregroundColor(palette.primaryText)
                     Spacer()
                     Text(String(format: "%.1fx", mouseSpeed))
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(.white)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.secondaryText)
                 }
                 Slider(value: $mouseSpeed, in: 0.5...5.0, step: 0.1)
-                    .tint(.white)
+                    .tint(palette.accentFill)
 
                 HStack {
                     Text("滚轮速度")
-                        .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.82))
+                        .font(.system(size: 13.5))
+                        .foregroundColor(palette.primaryText)
                     Spacer()
                     Text(String(format: "%.1fx", scrollSpeed))
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(.white)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.secondaryText)
                 }
                 Slider(value: $scrollSpeed, in: 0.5...6.0, step: 0.1)
-                    .tint(.white)
+                    .tint(palette.accentFill)
             }
             .padding(14)
-            .background(Color(white: 0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(palette.groupSurface)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            // Quick remote actions
             cardGroup {
                 actionRow(clipboardSentHint ? "已发送剪贴板" : "发送剪贴板", icon: "doc.on.clipboard") {
                     if let text = UIPasteboard.general.string, !text.isEmpty {
@@ -147,17 +155,17 @@ struct RemoteControlMenuView: View {
                         }
                     }
                 }
-                divider
+                rowDivider
                 actionRow("任务管理器", icon: "cpu") {
                     sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
                     isPresented = false
                 }
-                divider
+                rowDivider
                 actionRow("锁定远程电脑", icon: "lock") {
                     sendCombo([0xE3, 0x0F]) // Win + L
                     isPresented = false
                 }
-                divider
+                rowDivider
                 actionRow("重置画布缩放", icon: "arrow.up.left.and.arrow.down.right") {
                     onResetCanvas()
                     isPresented = false
@@ -168,7 +176,6 @@ struct RemoteControlMenuView: View {
 
     private var displayTab: some View {
         VStack(spacing: 12) {
-            // Transport mode
             cardGroup {
                 toggleRow(
                     "TCP 视频直传",
@@ -182,11 +189,10 @@ struct RemoteControlMenuView: View {
                 )
             }
 
-            // FPS selector
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
                 Text("帧率")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.65))
+                    .foregroundColor(palette.secondaryText)
                 HStack(spacing: 6) {
                     ForEach(fpsChoices, id: \.self) { v in
                         let selected = targetFps == v
@@ -197,24 +203,27 @@ struct RemoteControlMenuView: View {
                         } label: {
                             Text("\(v)")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .foregroundColor(selected ? .black : .white.opacity(0.85))
+                                .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(selected ? Color.white : Color.white.opacity(0.08))
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .padding(.vertical, 8.5)
+                                .background(selected ? palette.accentFill : palette.controlFill)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
                     }
                 }
             }
             .padding(14)
-            .background(Color(white: 0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(palette.groupSurface)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            // Bitrate selector
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
                 Text("码率")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.65))
+                    .foregroundColor(palette.secondaryText)
                 HStack(spacing: 6) {
                     ForEach(bitrateChoices, id: \.self) { mbps in
                         let selected = bitrateMbps == mbps
@@ -225,20 +234,23 @@ struct RemoteControlMenuView: View {
                         } label: {
                             Text("\(mbps)M")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                .foregroundColor(selected ? .black : .white.opacity(0.85))
+                                .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(selected ? Color.white : Color.white.opacity(0.08))
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .padding(.vertical, 8.5)
+                                .background(selected ? palette.accentFill : palette.controlFill)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
                     }
                 }
             }
             .padding(14)
-            .background(Color(white: 0.15))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(palette.groupSurface)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            // Display actions
             cardGroup {
                 actionRow("刷新关键帧", icon: "arrow.clockwise") {
                     session.requestKeyFrame()
@@ -263,21 +275,28 @@ struct RemoteControlMenuView: View {
         VStack(spacing: 0) {
             content()
         }
-        .background(Color(white: 0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(palette.groupSurface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private var divider: some View {
-        Divider().background(Color.white.opacity(0.08))
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(palette.divider)
+            .frame(height: 0.6)
+            .padding(.leading, 14)
     }
 
     private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
         Toggle(isOn: isOn) {
             Text(title)
-                .font(.system(size: 13.5))
-                .foregroundColor(.white)
+                .font(.system(size: 14))
+                .foregroundColor(palette.primaryText)
         }
-        .tint(.white)
+        .tint(palette.toggleTint)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
@@ -286,15 +305,16 @@ struct RemoteControlMenuView: View {
         Button(action: action) {
             HStack {
                 Text(title)
-                    .font(.system(size: 13.5))
-                    .foregroundColor(.white)
+                    .font(.system(size: 14))
+                    .foregroundColor(palette.primaryText)
                 Spacer()
                 Image(systemName: icon)
-                    .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.65))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.vertical, 12.5)
+            .contentShape(Rectangle())
         }
     }
 }

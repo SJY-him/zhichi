@@ -512,10 +512,13 @@ final class GameKeymapRuntimeUIView: UIView {
 // MARK: - Visual Layout Editor Overlay (SwiftUI)
 
 struct GameKeymapEditorOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: GameKeymapStore
     @State private var selectedControlId: String?
     @State private var inspectingControl: KeymapControl?
     @State private var dragStartNorm: [String: CGPoint] = [:]
+
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
     var body: some View {
         GeometryReader { geo in
@@ -530,12 +533,12 @@ struct GameKeymapEditorOverlay: View {
                     }
                 }
 
-                // Top minimalist editor bar (high-contrast dark frosted)
+                // Top minimalist editor bar (adaptive frosted glass)
                 VStack {
                     HStack(spacing: 8) {
                         Text(store.activeScheme?.name ?? "布局编辑")
                             .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(.white)
+                            .foregroundColor(palette.primaryText)
                             .lineLimit(1)
 
                         Spacer()
@@ -552,10 +555,10 @@ struct GameKeymapEditorOverlay: View {
                             } label: {
                                 Text("属性")
                                     .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundColor(.white)
+                                    .foregroundColor(palette.primaryText)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(Color(white: 0.24))
+                                    .background(palette.controlFillStrong)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
                         }
@@ -566,28 +569,27 @@ struct GameKeymapEditorOverlay: View {
                         } label: {
                             Text("完成")
                                 .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(.black)
+                                .foregroundColor(palette.accentForeground)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
-                                .background(Color.white)
+                                .background(palette.accentFill)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(.ultraThinMaterial)
-                    .background(Color(white: 0.08).opacity(0.85))
+                    .background(palette.overlayTint)
                     .overlay(
                         Rectangle()
                             .frame(height: 0.6)
-                            .foregroundColor(Color.white.opacity(0.18)),
+                            .foregroundColor(palette.strongBorder),
                         alignment: .bottom
                     )
                     Spacer()
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .sheet(item: $inspectingControl) { ctrl in
             KeymapControlInspectorSheet(
                 control: ctrl,
@@ -617,13 +619,13 @@ struct GameKeymapEditorOverlay: View {
                 Text(title)
                     .font(.system(size: 12, weight: .medium))
             }
-            .foregroundColor(.white)
+            .foregroundColor(palette.primaryText)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color(white: 0.19))
+            .background(palette.controlFill)
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.18), lineWidth: 0.6)
+                    .stroke(palette.border, lineWidth: 0.6)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }

@@ -181,7 +181,6 @@ struct ZhichiRootView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
     }
 }
 

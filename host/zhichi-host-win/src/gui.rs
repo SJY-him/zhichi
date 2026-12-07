@@ -59,8 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP,
 };
 use zhichi_host_core::{HostRuntimeState, HostStatusSnapshot};
 use zhichi_proto::VideoCodec;
@@ -1340,8 +1340,9 @@ unsafe fn run_gui_inner(runtime: Arc<HostRuntimeState>, start_minimized: bool) -
 
     let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1280);
     let screen_h = GetSystemMetrics(SM_CYSCREEN).max(720);
-    // Estimate initial size at 96dpi, then adjust accurately after GetDpiForWindow
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    // Borderless popup with minimize support so Win11 DWM applies rounded corners, shadow,
+    // and Acrylic backdrop WITHOUT painting ghost native caption buttons (- [] x).
+    let style = WS_POPUP | WS_MINIMIZEBOX;
 
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,

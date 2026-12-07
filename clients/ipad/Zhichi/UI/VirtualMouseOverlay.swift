@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Floating minimalist monochrome frosted-glass virtual mouse trackpad.
+/// Floating minimalist monochrome frosted-glass virtual mouse trackpad following system Light / Dark mode.
 struct VirtualMouseOverlay: View {
+    @Environment(\.colorScheme) private var colorScheme
     let session: ZhichiSession
     let mouseSpeed: Double
     let scrollSpeed: Double
@@ -16,27 +17,29 @@ struct VirtualMouseOverlay: View {
     @State private var middleHeld = false
     @State private var rightHeld = false
 
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
+
     var body: some View {
         VStack(spacing: 0) {
             // Draggable header bar
             HStack {
                 Image(systemName: "computermouse")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.white.opacity(0.75))
+                    .foregroundColor(palette.secondaryText)
                 Text("虚拟鼠标")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.9))
+                    .foregroundColor(palette.primaryText)
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.7))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(palette.secondaryText)
                         .frame(width: 24, height: 24)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(Color.white.opacity(0.06))
+            .frame(height: 32)
+            .background(palette.controlFill.opacity(0.6))
             .gesture(
                 DragGesture()
                     .onChanged { val in
@@ -50,12 +53,12 @@ struct VirtualMouseOverlay: View {
                     }
             )
 
-            Divider().background(Color.white.opacity(0.12))
+            Rectangle().fill(palette.divider).frame(height: 0.6)
 
             // Trackpad + vertical scroll strip
             HStack(spacing: 0) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.03))
+                    .fill(Color.clear)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -86,18 +89,17 @@ struct VirtualMouseOverlay: View {
                     )
 
                 Rectangle()
-                    .fill(Color.white.opacity(0.10))
+                    .fill(palette.divider)
                     .frame(width: 0.6)
 
-                // Dedicated vertical scroll strip
                 ZStack {
-                    Color.white.opacity(0.05)
+                    palette.controlFill.opacity(0.45)
                     VStack(spacing: 4) {
                         Image(systemName: "chevron.up")
                         Image(systemName: "chevron.down")
                     }
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundColor(.white.opacity(0.45))
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(palette.tertiaryText)
                 }
                 .frame(width: 28)
                 .contentShape(Rectangle())
@@ -117,29 +119,30 @@ struct VirtualMouseOverlay: View {
                         }
                 )
             }
-            .frame(height: 112)
+            .frame(height: 114)
 
-            Divider().background(Color.white.opacity(0.12))
+            Rectangle().fill(palette.divider).frame(height: 0.6)
 
             // Left / Middle / Right physical-style mouse buttons (supports hold-drag)
             HStack(spacing: 0) {
                 mouseButtonTile("左键", held: $leftHeld, button: .left)
-                Rectangle().fill(Color.white.opacity(0.12)).frame(width: 0.6)
+                Rectangle().fill(palette.divider).frame(width: 0.6)
                 mouseButtonTile("中键", held: $middleHeld, button: .middle)
                     .frame(width: 52)
-                Rectangle().fill(Color.white.opacity(0.12)).frame(width: 0.6)
+                Rectangle().fill(palette.divider).frame(width: 0.6)
                 mouseButtonTile("右键", held: $rightHeld, button: .right)
             }
             .frame(height: 36)
         }
-        .frame(width: 220)
+        .frame(width: 224)
         .background(.ultraThinMaterial)
-        .background(Color(white: 0.09).opacity(0.75))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(palette.overlayTint)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.strongBorder, lineWidth: 0.7)
         )
+        .shadow(color: palette.shadowColor, radius: 18, y: 6)
         .offset(positionOffset)
     }
 
@@ -149,10 +152,10 @@ struct VirtualMouseOverlay: View {
         button: ZhichiProto.MouseButton
     ) -> some View {
         ZStack {
-            (held.wrappedValue ? Color.white : Color.clear)
+            (held.wrappedValue ? palette.accentFill : Color.clear)
             Text(title)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundColor(held.wrappedValue ? .black : .white.opacity(0.88))
+                .foregroundColor(held.wrappedValue ? palette.accentForeground : palette.primaryText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())

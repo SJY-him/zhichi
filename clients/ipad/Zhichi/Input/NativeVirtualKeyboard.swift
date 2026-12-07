@@ -548,9 +548,12 @@ private struct MultiTouchKeyTrigger: UIViewRepresentable {
 // MARK: - Minimalist Monochrome Frosted-Glass Native Virtual Keyboard View
 
 struct NativeVirtualKeyboardView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: NativeKeyboardController
     let hostOs: ZhichiProto.HostOs
     let onDismiss: () -> Void
+
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
     static func preferredHeight(for containerHeight: CGFloat) -> CGFloat {
         let target = containerHeight * 0.36
@@ -588,11 +591,11 @@ struct NativeVirtualKeyboardView: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .background(.ultraThinMaterial)
-        .background(Color(white: 0.08).opacity(0.76))
+        .background(palette.keyboardTint)
         .overlay(
             Rectangle()
                 .frame(height: 0.6)
-                .foregroundColor(Color.white.opacity(0.20)),
+                .foregroundColor(palette.strongBorder),
             alignment: .top
         )
     }
@@ -604,10 +607,10 @@ struct NativeVirtualKeyboardView: View {
             } label: {
                 Text(controller.showNavPage ? "F1-12" : "导航")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(controller.showNavPage ? .black : .white.opacity(0.9))
+                    .foregroundColor(controller.showNavPage ? palette.accentForeground : palette.primaryText)
                     .padding(.horizontal, 10)
                     .frame(height: 28)
-                    .background(controller.showNavPage ? Color.white : Color.white.opacity(0.12))
+                    .background(controller.showNavPage ? palette.accentFill : palette.controlFill)
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
 
@@ -619,13 +622,13 @@ struct NativeVirtualKeyboardView: View {
                         } label: {
                             Text(item.label)
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.88))
+                                .foregroundColor(palette.primaryText)
                                 .padding(.horizontal, 10)
                                 .frame(height: 28)
-                                .background(Color.white.opacity(0.10))
+                                .background(palette.controlFill)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+                                        .stroke(palette.border, lineWidth: 0.6)
                                 )
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
@@ -636,9 +639,9 @@ struct NativeVirtualKeyboardView: View {
             Button(action: onDismiss) {
                 Image(systemName: "keyboard.chevron.compact.down")
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.white.opacity(0.9))
+                    .foregroundColor(palette.primaryText)
                     .frame(width: 36, height: 28)
-                    .background(Color.white.opacity(0.12))
+                    .background(palette.controlFill)
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
         }
@@ -674,11 +677,12 @@ struct NativeVirtualKeyboardView: View {
 
         ZStack {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(isActiveFill ? Color.white : Color(white: spec.isModifier ? 0.16 : 0.21).opacity(0.88))
+                .fill(isActiveFill ? palette.accentFill : (spec.isModifier ? palette.keycapModifierFill : palette.keycapFill))
+                .shadow(color: palette.keycapShadow, radius: 1, y: 1)
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .stroke(
-                            isOneShot ? Color.white : Color.white.opacity(isActiveFill ? 0.9 : 0.14),
+                            isOneShot ? palette.accentFill : (isActiveFill ? palette.accentFill : palette.border),
                             lineWidth: isOneShot ? 1.5 : 0.6
                         )
                 )
@@ -687,12 +691,12 @@ struct NativeVirtualKeyboardView: View {
                 if let shiftLbl = spec.shiftLabel, !spec.label.allSatisfy({ $0.isLetter }) {
                     Text(controller.shiftVisuallyActive ? spec.label : shiftLbl)
                         .font(.system(size: 8.5, weight: .regular))
-                        .foregroundColor(isActiveFill ? .black.opacity(0.45) : .white.opacity(0.42))
+                        .foregroundColor(isActiveFill ? palette.accentForeground.opacity(0.55) : palette.tertiaryText)
                         .lineLimit(1)
                 }
                 Text(displayText)
                     .font(.system(size: spec.label.count > 2 ? 11.5 : 14.5, weight: .medium))
-                    .foregroundColor(isActiveFill ? .black : .white)
+                    .foregroundColor(isActiveFill ? palette.accentForeground : palette.primaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
             }

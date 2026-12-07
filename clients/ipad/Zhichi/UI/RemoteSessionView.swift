@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct RemoteSessionView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let profile: HostProfile
     @ObservedObject var hostStore: HostStore
     let onExit: () -> Void
@@ -26,6 +27,8 @@ struct RemoteSessionView: View {
     @State private var bitrateMbps: Int = 20
     @State private var resetTrigger = 0
 
+    private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
+
     private var pointerLockAllowed: Bool {
         !showControlMenu && !showKeymapMenu && !keymapStore.editing && !showNativeKeyboard
     }
@@ -35,7 +38,7 @@ struct RemoteSessionView: View {
             let kbHeight = NativeVirtualKeyboardView.preferredHeight(for: geo.size.height)
 
             ZStack {
-                Color(white: 0.05).ignoresSafeArea()
+                Color.black.ignoresSafeArea()
 
                 // 1. Metal video + native input + IME avoidance (real Windows cursor is in video)
                 RemoteCanvasRepresentable(
@@ -67,24 +70,27 @@ struct RemoteSessionView: View {
                     )
                 }
 
-                // 4. Minimal telemetry pill (top-right)
+                // 4. Minimal adaptive telemetry pill (top-right)
                 if session.state == .connected && !keymapStore.editing {
                     VStack {
                         HStack {
                             Spacer()
-                            HStack(spacing: 8) {
+                            HStack(spacing: 7) {
                                 Text("\(session.fps) FPS")
+                                Text("·").foregroundColor(palette.tertiaryText)
                                 Text("\(session.rttMs) ms")
+                                Text("·").foregroundColor(palette.tertiaryText)
                                 Text(session.useTcpVideo ? "TCP" : "UDP")
                             }
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.8))
-                            .padding(.horizontal, 10)
+                            .foregroundColor(palette.primaryText.opacity(0.88))
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 5)
                             .background(.ultraThinMaterial)
-                            .background(Color.black.opacity(0.35))
+                            .background(palette.overlayTint.opacity(0.65))
                             .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+                            .overlay(Capsule().stroke(palette.border, lineWidth: 0.6))
+                            .shadow(color: palette.shadowColor, radius: 6, y: 2)
                         }
                         .padding(.top, 10)
                         .padding(.trailing, 14)
@@ -98,7 +104,7 @@ struct RemoteSessionView: View {
                     statusOverlay
                 }
 
-                // 6. Native full-function virtual keyboard OR streamlined 5-icon bottom toolbar
+                // 6. Native full-function virtual keyboard OR sleek floating dock toolbar
                 if !keymapStore.editing {
                     VStack(spacing: 0) {
                         Spacer()
@@ -111,24 +117,29 @@ struct RemoteSessionView: View {
                             .frame(height: kbHeight)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         } else if showToolbar {
-                            bottomToolbar
+                            floatingBottomDock
+                                .padding(.bottom, 14)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                         } else {
                             HStack {
                                 Spacer()
                                 Button {
-                                    withAnimation(.easeOut(duration: 0.16)) { showToolbar = true }
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        showToolbar = true
+                                    }
                                 } label: {
                                     Image(systemName: "chevron.up")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(.white)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(palette.primaryText)
                                         .frame(width: 40, height: 40)
                                         .background(.ultraThinMaterial)
-                                        .background(Color(white: 0.1).opacity(0.45))
+                                        .background(palette.overlayTint)
                                         .clipShape(Circle())
-                                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.6))
+                                        .overlay(Circle().stroke(palette.strongBorder, lineWidth: 0.65))
+                                        .shadow(color: palette.shadowColor, radius: 10, y: 4)
                                 }
-                                .padding(.trailing, 16)
-                                .padding(.bottom, 16)
+                                .padding(.trailing, 18)
+                                .padding(.bottom, 18)
                             }
                         }
                     }
@@ -172,7 +183,6 @@ struct RemoteSessionView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .statusBarHidden(true)
         .onAppear {
             targetFps = profile.targetFps
@@ -197,7 +207,7 @@ struct RemoteSessionView: View {
 
     private func dismissNativeKeyboard() {
         keyboardController.releaseAllKeys()
-        withAnimation(.easeOut(duration: 0.16)) {
+        withAnimation(.easeOut(duration: 0.18)) {
             showNativeKeyboard = false
         }
     }
@@ -207,93 +217,95 @@ struct RemoteSessionView: View {
             switch session.state {
             case .connecting, .authenticating:
                 ProgressView()
-                    .tint(.white)
+                    .tint(palette.primaryText)
                 Text(session.state == .connecting ? "正在连接" : "正在认证")
-                    .font(.system(size: 14))
-                    .foregroundColor(.white.opacity(0.85))
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundColor(palette.primaryText)
                 if !session.statusDetail.isEmpty {
                     Text(session.statusDetail)
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.55))
+                        .foregroundColor(palette.secondaryText)
                         .multilineTextAlignment(.center)
                 }
             case .connected:
                 ProgressView()
-                    .tint(.white)
+                    .tint(palette.primaryText)
                 Text("等待画面")
-                    .font(.system(size: 14))
-                    .foregroundColor(.white.opacity(0.85))
-                Button("切换 TCP 传输") {
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundColor(palette.primaryText)
+                Button("切换 TCP") {
                     session.setTcpVideoMode(true)
                     hostStore.updateStreamSettings(id: profile.id, preferTcpVideo: true)
                 }
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(.white.opacity(0.85))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color(white: 0.22))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .foregroundColor(palette.primaryText)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(palette.controlFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(palette.border, lineWidth: 0.6)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             case .disconnected:
                 Text("已断开")
-                    .font(.system(size: 14))
-                    .foregroundColor(.white.opacity(0.8))
-                HStack(spacing: 12) {
-                    Button("返回") { onExit() }
-                        .foregroundColor(.white.opacity(0.8))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color(white: 0.2))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Button("重连") {
-                        let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
-                        session.connect(to: latest)
-                    }
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundColor(palette.primaryText)
+                statusButtons(primaryTitle: "重连")
             case .failed(let message):
                 Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 24))
-                    .foregroundColor(.white)
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundColor(palette.primaryText)
                 Text(message)
                     .font(.system(size: 13.5))
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(palette.primaryText.opacity(0.9))
                     .multilineTextAlignment(.center)
-                HStack(spacing: 12) {
-                    Button("返回") { onExit() }
-                        .foregroundColor(.white.opacity(0.8))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color(white: 0.2))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Button("重试") {
-                        let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
-                        session.connect(to: latest)
-                    }
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
+                    .frame(maxWidth: 260)
+                statusButtons(primaryTitle: "重试")
             }
         }
-        .padding(24)
+        .padding(.horizontal, 28)
+        .padding(.vertical, 22)
         .background(.ultraThinMaterial)
-        .background(Color(white: 0.1).opacity(0.65))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(palette.overlayTint)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(palette.strongBorder, lineWidth: 0.7)
         )
+        .shadow(color: palette.shadowColor, radius: 20, y: 8)
     }
 
-    // Streamlined 5-icon monochrome frosted toolbar:
-    // Close | Native Keyboard | One-Tap Touch/Mouse | Game Keymap | Unified Control Center
-    private var bottomToolbar: some View {
+    private func statusButtons(primaryTitle: String) -> some View {
+        HStack(spacing: 10) {
+            Button("返回") { onExit() }
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(palette.primaryText)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(palette.controlFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(palette.border, lineWidth: 0.6)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Button(primaryTitle) {
+                let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
+                session.connect(to: latest)
+            }
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundColor(palette.accentForeground)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
+            .background(palette.accentFill)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    // Floating iPadOS frosted-glass dock pill:
+    // Close | Native Keyboard | One-Tap Touch/Mouse | Game Keymap | Control Center | Collapse
+    private var floatingBottomDock: some View {
         HStack(spacing: 4) {
             toolbarIcon("xmark", highlighted: false) {
                 keyboardController.releaseAllKeys()
@@ -302,7 +314,7 @@ struct RemoteSessionView: View {
                 onExit()
             }
             toolbarIcon("keyboard", highlighted: showNativeKeyboard) {
-                withAnimation(.easeOut(duration: 0.16)) {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
                     showNativeKeyboard.toggle()
                 }
             }
@@ -315,32 +327,37 @@ struct RemoteSessionView: View {
             toolbarIcon("ellipsis", highlighted: showControlMenu || virtualMouseActive) {
                 showControlMenu = true
             }
-            Spacer()
+
+            Rectangle()
+                .fill(palette.divider)
+                .frame(width: 0.8, height: 20)
+                .padding(.horizontal, 4)
+
             toolbarIcon("chevron.down", highlighted: false) {
-                withAnimation(.easeOut(duration: 0.16)) { showToolbar = false }
+                withAnimation(.easeOut(duration: 0.18)) { showToolbar = false }
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 48)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .background(.ultraThinMaterial)
-        .background(Color(white: 0.1).opacity(0.45))
+        .background(palette.overlayTint)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            Rectangle()
-                .frame(height: 0.5)
-                .foregroundColor(Color.white.opacity(0.22)),
-            alignment: .top
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.strongBorder, lineWidth: 0.7)
         )
+        .shadow(color: palette.shadowColor, radius: 16, y: 6)
     }
 
     private func toolbarIcon(_ systemName: String, highlighted: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 17, weight: .medium))
-                .foregroundColor(highlighted ? .black : .white)
+                .font(.system(size: 16.5, weight: .medium))
+                .foregroundColor(highlighted ? palette.accentForeground : palette.primaryText)
                 .frame(width: 40, height: 36)
-                .background(highlighted ? Color.white : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(highlighted ? palette.accentFill : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
-        .frame(width: 44, height: 44)
+        .frame(width: 42, height: 38)
     }
 }
