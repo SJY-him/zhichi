@@ -560,14 +560,29 @@ struct NativeVirtualKeyboardView: View {
     var body: some View {
         VStack(spacing: 5) {
             utilityBar
-                .frame(height: 34)
+                .frame(height: 32)
 
-            keyRow(controller.fnRow, heightWeight: 0.78)
-            keyRow(controller.numberRow, heightWeight: 1.0)
-            keyRow(controller.qwertyRow, heightWeight: 1.0)
-            keyRow(controller.homeRow, heightWeight: 1.0)
-            keyRow(controller.shiftRow, heightWeight: 1.0)
-            keyRow(controller.bottomRow(for: hostOs), heightWeight: 1.02)
+            GeometryReader { geo in
+                let rowGap: CGFloat = 5
+                let weights: [CGFloat] = [0.78, 1.0, 1.0, 1.0, 1.0, 1.02]
+                let totalWeight = weights.reduce(CGFloat(0), +)
+                let usableH = max(60, geo.size.height - rowGap * CGFloat(weights.count - 1))
+                let rows: [[NativeKeySpec]] = [
+                    controller.fnRow,
+                    controller.numberRow,
+                    controller.qwertyRow,
+                    controller.homeRow,
+                    controller.shiftRow,
+                    controller.bottomRow(for: hostOs),
+                ]
+
+                VStack(spacing: rowGap) {
+                    ForEach(0..<rows.count, id: \.self) { idx in
+                        let rowH = max(1, usableH * (weights[idx] / totalWeight))
+                        keyRow(rows[idx], width: max(1, geo.size.width), height: rowH)
+                    }
+                }
+            }
         }
         .padding(.horizontal, 8)
         .padding(.top, 6)
@@ -629,20 +644,17 @@ struct NativeVirtualKeyboardView: View {
         }
     }
 
-    private func keyRow(_ specs: [NativeKeySpec], heightWeight: CGFloat) -> some View {
-        GeometryReader { geo in
-            let spacing: CGFloat = 4.5
-            let totalFlex = specs.reduce(CGFloat(0)) { $0 + $1.flex }
-            let usableW = max(1, geo.size.width - spacing * CGFloat(max(0, specs.count - 1)))
-            HStack(spacing: spacing) {
-                ForEach(specs) { spec in
-                    keycap(spec)
-                        .frame(width: usableW * (spec.flex / max(1, totalFlex)), height: geo.size.height)
-                }
+    private func keyRow(_ specs: [NativeKeySpec], width: CGFloat, height: CGFloat) -> some View {
+        let spacing: CGFloat = 4.5
+        let totalFlex = specs.reduce(CGFloat(0)) { $0 + $1.flex }
+        let usableW = max(1, width - spacing * CGFloat(max(0, specs.count - 1)))
+        return HStack(spacing: spacing) {
+            ForEach(specs) { spec in
+                keycap(spec)
+                    .frame(width: usableW * (spec.flex / max(1, totalFlex)), height: height)
             }
         }
-        .frame(maxHeight: .infinity)
-        .layoutPriority(Double(heightWeight))
+        .frame(width: width, height: height)
     }
 
     @ViewBuilder

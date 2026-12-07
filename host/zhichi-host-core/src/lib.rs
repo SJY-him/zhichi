@@ -487,7 +487,7 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
-    let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(6);
+    let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(16);
     let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(4);
     let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
     let stop = Arc::new(AtomicBool::new(false));

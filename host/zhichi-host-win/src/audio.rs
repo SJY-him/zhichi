@@ -88,11 +88,13 @@ impl WasapiLoopback {
             }
         };
 
-        // 20 ms shared-mode loopback buffer (200,000 * 100ns)
+        // Use a generous 120 ms shared-mode loopback ring buffer (1,200,000 * 100ns).
+        // Shared-mode WASAPI still delivers each 10 ms device period immediately, so this adds
+        // ZERO capture latency while completely preventing 15.6 ms Windows timer-tick overflows!
         let init_res = audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK,
-            200_000,
+            1_200_000,
             0,
             mix_ptr,
             None,
@@ -255,8 +257,9 @@ pub fn run_win_audio_pipeline(
 
         let mut seq = 0u32;
         let started = Instant::now();
-        let mut pcm_buf = BytesMut::with_capacity(CHUNK_BYTES * 4);
+        let mut pcm_buf = BytesMut::with_capacity(CHUNK_BYTES * 8);
         let mut loopback_opt: Option<WasapiLoopback> = None;
+        let mut consecutive_silent_chunks: u32 = 100; // start idle until real sound plays
 
         while !stop.load(Ordering::Relaxed) {
             if loopback_opt.is_none() {
@@ -308,40 +311,57 @@ pub fn run_win_audio_pipeline(
 
                 let is_silent_flag = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                 let want_send = enabled.load(Ordering::Relaxed);
-                if want_send && !is_silent_flag && !data_ptr.is_null() && num_frames > 0 {
-                    let bytes_per_sample = match lb.sample_format {
-                        SampleFormat::Float32 => 4,
-                        SampleFormat::Int16 => 2,
-                    };
-                    let byte_len = (num_frames as usize) * lb.channels * bytes_per_sample;
-                    let slice = std::slice::from_raw_parts(data_ptr, byte_len);
-                    convert_and_resample_to_48k_stereo(
-                        slice,
-                        num_frames as usize,
-                        lb.sample_rate,
-                        lb.channels,
-                        lb.sample_format,
-                        &mut pcm_buf,
-                    );
+                if want_send && num_frames > 0 {
+                    if is_silent_flag || data_ptr.is_null() {
+                        // Only keep feeding zero-PCM during brief pauses (< 600ms) so audio never chops;
+                        // once truly idle, stop filling to keep zero idle bandwidth.
+                        if consecutive_silent_chunks < 30 {
+                            let zero_frames = ((num_frames as u64 * TARGET_SAMPLE_RATE as u64)
+                                / (lb.sample_rate as u64).max(1)) as usize;
+                            pcm_buf.put_bytes(0, zero_frames * 4);
+                        }
+                    } else {
+                        let bytes_per_sample = match lb.sample_format {
+                            SampleFormat::Float32 => 4,
+                            SampleFormat::Int16 => 2,
+                        };
+                        let byte_len = (num_frames as usize) * lb.channels * bytes_per_sample;
+                        let slice = std::slice::from_raw_parts(data_ptr, byte_len);
+                        convert_and_resample_to_48k_stereo(
+                            slice,
+                            num_frames as usize,
+                            lb.sample_rate,
+                            lb.channels,
+                            lb.sample_format,
+                            &mut pcm_buf,
+                        );
+                    }
                 } else if !want_send {
                     pcm_buf.clear();
+                    consecutive_silent_chunks = 100;
                 }
 
                 let _ = lb.capture_client.ReleaseBuffer(num_frames);
 
                 while pcm_buf.len() >= CHUNK_BYTES {
                     let chunk = pcm_buf.split_to(CHUNK_BYTES).freeze();
-                    if !is_silent_pcm16(&chunk) {
-                        seq = seq.wrapping_add(1);
-                        on_packet(EncodedAudioPacket {
-                            seq,
-                            codec: AudioCodec::Pcm16Le,
-                            sample_rate: TARGET_SAMPLE_RATE,
-                            channels: TARGET_CHANNELS,
-                            pts_us: started.elapsed().as_micros() as u64,
-                            data: chunk,
-                        });
+                    if is_silent_pcm16(&chunk) {
+                        consecutive_silent_chunks = consecutive_silent_chunks.saturating_add(1);
+                        if consecutive_silent_chunks > 30 {
+                            continue;
+                        }
+                    } else {
+                        consecutive_silent_chunks = 0;
                     }
+                    seq = seq.wrapping_add(1);
+                    on_packet(EncodedAudioPacket {
+                        seq,
+                        codec: AudioCodec::Pcm16Le,
+                        sample_rate: TARGET_SAMPLE_RATE,
+                        channels: TARGET_CHANNELS,
+                        pts_us: started.elapsed().as_micros() as u64,
+                        data: chunk,
+                    });
                 }
             }
 
