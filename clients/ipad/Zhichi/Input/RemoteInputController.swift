@@ -67,12 +67,16 @@ final class RemoteCanvasViewController: UIViewController {
     private var twoFingerScrollRemX: Double = 0
     private var twoFingerScrollRemY: Double = 0
 
-    // Hardware mouse/keyboard state
+    // Hardware mouse/keyboard state (coalesced & thread-safe like verified RustDesk iOS bridge)
+    private let mouseDeltaLock = NSLock()
+    private var pendingMouseDx: Double = 0
+    private var pendingMouseDy: Double = 0
+    private var mouseDeltaScheduled: Bool = false
     private var mouseMoveRemainderX: Double = 0
     private var mouseMoveRemainderY: Double = 0
     private var scrollRemainderX: Double = 0
     private var scrollRemainderY: Double = 0
-    private var boundMouse: GCMouse?
+    private var boundMice: [GCMouse] = []
     private var boundKeyboard: GCKeyboard?
 
     init(session: ZhichiSession) {
@@ -273,6 +277,10 @@ final class RemoteCanvasViewController: UIViewController {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let renderer else { return }
         for touch in touches {
+            // CRITICAL: Ignore .indirectPointer / .indirect touches synthesized by iPadOS
+            // for external mice/trackpads (while pointer-locked their location is pinned at (0,0),
+            // which would yank the Windows cursor to top-left!). External mice go solely via GCMouse.
+            guard touch.type == .direct || touch.type == .pencil else { continue }
             let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
 
@@ -338,6 +346,7 @@ final class RemoteCanvasViewController: UIViewController {
         var mouseModeMoved = false
 
         for touch in touches {
+            guard touch.type == .direct || touch.type == .pencil else { continue }
             let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
 
@@ -399,6 +408,7 @@ final class RemoteCanvasViewController: UIViewController {
     private func finishTouches(_ touches: Set<UITouch>, phase: ZhichiProto.TouchPhase) {
         guard let renderer else { return }
         for touch in touches {
+            guard touch.type == .direct || touch.type == .pencil else { continue }
             let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
 
@@ -537,16 +547,16 @@ final class RemoteCanvasViewController: UIViewController {
     }
 
     private func bindExistingControllers() {
-        if let mouse = GCMouse.current { bindMouse(mouse) }
+        bindAllMice()
         if let kb = GCKeyboard.coalesced { bindKeyboard(kb) }
     }
 
     @objc private func onMouseConnected(_ n: Notification) {
-        if let mouse = n.object as? GCMouse { bindMouse(mouse) }
+        bindAllMice()
     }
 
     @objc private func onMouseDisconnected(_ n: Notification) {
-        unbindMouse()
+        bindAllMice()
         syncRootPointerLock()
     }
 
@@ -560,76 +570,144 @@ final class RemoteCanvasViewController: UIViewController {
         syncRootPointerLock()
     }
 
-    private func bindMouse(_ mouse: GCMouse) {
+    private func enqueueHardwareMouseDelta(dx: Double, dy: Double) {
+        var schedule = false
+        mouseDeltaLock.lock()
+        pendingMouseDx += dx
+        pendingMouseDy += dy
+        if !mouseDeltaScheduled {
+            mouseDeltaScheduled = true
+            schedule = true
+        }
+        mouseDeltaLock.unlock()
+        if schedule {
+            DispatchQueue.main.async { [weak self] in
+                self?.flushHardwareMouseDelta()
+            }
+        }
+    }
+
+    private func flushHardwareMouseDelta() {
+        mouseDeltaLock.lock()
+        let dx = pendingMouseDx
+        let dy = pendingMouseDy
+        pendingMouseDx = 0
+        pendingMouseDy = 0
+        mouseDeltaScheduled = false
+        mouseDeltaLock.unlock()
+
+        guard ZhichiPointerLockBridge.shared.shouldLockPointer, (dx != 0 || dy != 0) else { return }
+        mouseMoveRemainderX += dx * mouseSpeed
+        mouseMoveRemainderY += dy * mouseSpeed
+        let ix = Int(mouseMoveRemainderX.rounded(.towardZero))
+        let iy = Int(mouseMoveRemainderY.rounded(.towardZero))
+        mouseMoveRemainderX -= Double(ix)
+        mouseMoveRemainderY -= Double(iy)
+        if ix != 0 || iy != 0 {
+            let cdx = Int16(max(-32000, min(32000, ix)))
+            let cdy = Int16(max(-32000, min(32000, iy)))
+            session.send(.mouseMoveRelative(dx: cdx, dy: cdy))
+        }
+    }
+
+    private func bindAllMice() {
         unbindMouse()
-        boundMouse = mouse
+        var mice = GCMouse.mice()
+        if let cur = GCMouse.current, !mice.contains(where: { $0 === cur }) {
+            mice.append(cur)
+        }
+        boundMice = mice
         syncRootPointerLock()
 
-        guard let input = mouse.mouseInput else { return }
-        input.mouseMovedHandler = { [weak self] _, dx, dy in
-            guard let self else { return }
-            self.mouseMoveRemainderX += Double(dx) * self.mouseSpeed
-            self.mouseMoveRemainderY += Double(-dy) * self.mouseSpeed
-            let ix = Int(self.mouseMoveRemainderX.rounded(.towardZero))
-            let iy = Int(self.mouseMoveRemainderY.rounded(.towardZero))
-            self.mouseMoveRemainderX -= Double(ix)
-            self.mouseMoveRemainderY -= Double(iy)
-            if ix != 0 || iy != 0 {
-                let cdx = Int16(max(-32000, min(32000, ix)))
-                let cdy = Int16(max(-32000, min(32000, iy)))
-                self.session.send(.mouseMoveRelative(dx: cdx, dy: cdy))
+        for mouse in mice {
+            guard let input = mouse.mouseInput else { continue }
+            input.mouseMovedHandler = { [weak self] _, dx, dy in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                if dx == 0 && dy == 0 { return }
+                self.enqueueHardwareMouseDelta(dx: Double(dx), dy: Double(-dy))
             }
-        }
-        input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard let self else { return }
-            if pressed {
-                self.recordRemoteInteraction(self.session.cursorPosition)
-            }
-            self.session.send(.mouseButton(button: .left, down: pressed))
-        }
-        input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.session.send(.mouseButton(button: .right, down: pressed))
-        }
-        input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.session.send(.mouseButton(button: .middle, down: pressed))
-        }
-        if let aux = input.auxiliaryButtons {
-            if aux.count > 0 {
-                aux[0].pressedChangedHandler = { [weak self] _, _, pressed in
-                    self?.session.send(.mouseButton(button: .back, down: pressed))
+            input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                DispatchQueue.main.async {
+                    self.flushHardwareMouseDelta()
+                    if pressed {
+                        self.recordRemoteInteraction(self.session.cursorPosition)
+                    }
+                    self.session.send(.mouseButton(button: .left, down: pressed))
                 }
             }
-            if aux.count > 1 {
-                aux[1].pressedChangedHandler = { [weak self] _, _, pressed in
-                    self?.session.send(.mouseButton(button: .forward, down: pressed))
+            input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                DispatchQueue.main.async {
+                    self.flushHardwareMouseDelta()
+                    self.session.send(.mouseButton(button: .right, down: pressed))
                 }
             }
-        }
-        input.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
-            guard let self else { return }
-            self.scrollRemainderX += Double(xVal) * self.scrollSpeed * 40.0
-            self.scrollRemainderY += Double(yVal) * self.scrollSpeed * 40.0
-            let sx = Int(self.scrollRemainderX.rounded(.towardZero))
-            let sy = Int(self.scrollRemainderY.rounded(.towardZero))
-            self.scrollRemainderX -= Double(sx)
-            self.scrollRemainderY -= Double(sy)
-            if sx != 0 || sy != 0 {
-                self.session.send(.mouseWheel(
-                    dx: Int16(max(-32000, min(32000, sx))),
-                    dy: Int16(max(-32000, min(32000, sy)))
-                ))
+            input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                DispatchQueue.main.async {
+                    self.flushHardwareMouseDelta()
+                    self.session.send(.mouseButton(button: .middle, down: pressed))
+                }
+            }
+            if let aux = input.auxiliaryButtons {
+                if aux.count > 0 {
+                    aux[0].pressedChangedHandler = { [weak self] _, _, pressed in
+                        guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                        DispatchQueue.main.async {
+                            self.flushHardwareMouseDelta()
+                            self.session.send(.mouseButton(button: .back, down: pressed))
+                        }
+                    }
+                }
+                if aux.count > 1 {
+                    aux[1].pressedChangedHandler = { [weak self] _, _, pressed in
+                        guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                        DispatchQueue.main.async {
+                            self.flushHardwareMouseDelta()
+                            self.session.send(.mouseButton(button: .forward, down: pressed))
+                        }
+                    }
+                }
+            }
+            input.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
+                if xVal == 0 && yVal == 0 { return }
+                DispatchQueue.main.async {
+                    self.flushHardwareMouseDelta()
+                    self.scrollRemainderX += Double(xVal) * self.scrollSpeed * 40.0
+                    self.scrollRemainderY += Double(yVal) * self.scrollSpeed * 40.0
+                    let sx = Int(self.scrollRemainderX.rounded(.towardZero))
+                    let sy = Int(self.scrollRemainderY.rounded(.towardZero))
+                    self.scrollRemainderX -= Double(sx)
+                    self.scrollRemainderY -= Double(sy)
+                    if sx != 0 || sy != 0 {
+                        self.session.send(.mouseWheel(
+                            dx: Int16(max(-32000, min(32000, sx))),
+                            dy: Int16(max(-32000, min(32000, sy)))
+                        ))
+                    }
+                }
             }
         }
     }
 
     private func unbindMouse() {
-        boundMouse?.mouseInput?.mouseMovedHandler = nil
-        boundMouse?.mouseInput?.leftButton.pressedChangedHandler = nil
-        boundMouse?.mouseInput?.rightButton?.pressedChangedHandler = nil
-        boundMouse?.mouseInput?.middleButton?.pressedChangedHandler = nil
-        boundMouse?.mouseInput?.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
-        boundMouse?.mouseInput?.scroll.valueChangedHandler = nil
-        boundMouse = nil
+        mouseDeltaLock.lock()
+        pendingMouseDx = 0
+        pendingMouseDy = 0
+        mouseDeltaScheduled = false
+        mouseDeltaLock.unlock()
+        for mouse in boundMice {
+            guard let input = mouse.mouseInput else { continue }
+            input.mouseMovedHandler = nil
+            input.leftButton.pressedChangedHandler = nil
+            input.rightButton?.pressedChangedHandler = nil
+            input.middleButton?.pressedChangedHandler = nil
+            input.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
+            input.scroll.valueChangedHandler = nil
+        }
+        boundMice.removeAll()
     }
 
     private func bindKeyboard(_ kb: GCKeyboard) {

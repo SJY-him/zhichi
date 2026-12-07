@@ -458,7 +458,23 @@ impl PointerState {
             return true;
         }
         if let Err(e) = res {
-            log::warn!("InjectTouchInput failed ({} contacts): {e}", batch.len());
+            let detail: Vec<String> = batch
+                .iter()
+                .map(|c| {
+                    format!(
+                        "id={} ({},{}) flags=0x{:X}",
+                        c.pointerInfo.pointerId,
+                        c.pointerInfo.ptPixelLocation.x,
+                        c.pointerInfo.ptPixelLocation.y,
+                        c.pointerInfo.pointerFlags.0
+                    )
+                })
+                .collect();
+            log::warn!(
+                "InjectTouchInput failed ({} contacts [{}], reinit={allow_reinit}): {e}",
+                batch.len(),
+                detail.join("; ")
+            );
         }
 
         if allow_reinit {
