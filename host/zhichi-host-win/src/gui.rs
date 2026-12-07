@@ -566,7 +566,7 @@ impl AppState {
     }
 
     unsafe fn handle_click(&mut self, id: HitId) {
-        let snap = self.runtime.status_snapshot();
+        let snap = self.effective_status_snapshot();
         match id {
             HitId::ThemeToggle => self.toggle_theme(),
             HitId::Minimize => {
@@ -681,24 +681,34 @@ impl AppState {
                 }
             }
             HitId::PrivacyToggle => {
-                let cur_on = self.effective_privacy_active();
-                let target = !cur_on;
-                let (actual, code) = if self.service_running {
-                    ipc::send_set_privacy(target).unwrap_or((cur_on, 1))
-                } else {
-                    self.privacy.set_enabled(target)
-                };
-                if let Some(ref mut rw) = self.remote_worker {
-                    rw.privacy_active = actual;
+                let target = !snap.config.auto_privacy;
+                if self
+                    .runtime
+                    .update_config(|c| c.auto_privacy = target)
+                    .is_ok()
+                {
+                    if self.service_running {
+                        let _ = ipc::send_reload();
+                    }
+                    // Only toggle the live curtain right now if a remote client is already connected;
+                    // when idle on PC, simply persist the auto-on-connect policy without blinding locally.
+                    if snap.connected_peer.is_some() {
+                        let (actual, _) = if self.service_running {
+                            ipc::send_set_privacy(target).unwrap_or((target, 1))
+                        } else {
+                            self.privacy.set_enabled(target)
+                        };
+                        if let Some(ref mut rw) = self.remote_worker {
+                            rw.privacy_active = actual;
+                        }
+                    }
+                    self.show_toast(if target {
+                        "连接时自动开启隐私屏"
+                    } else {
+                        "已关闭自动隐私屏"
+                    });
+                    self.invalidate();
                 }
-                if code != 0 {
-                    self.show_toast("隐私屏启动失败");
-                } else if actual {
-                    self.show_toast("隐私屏已开启 (Ctrl+P 退出)");
-                } else {
-                    self.show_toast("隐私屏已关闭");
-                }
-                self.invalidate();
             }
             HitId::QuitApp => {
                 if !self.service_running {
@@ -707,17 +717,6 @@ impl AppState {
                 self.remove_tray_icon();
                 let _ = DestroyWindow(self.hwnd);
             }
-        }
-    }
-
-    fn effective_privacy_active(&self) -> bool {
-        if self.service_running {
-            self.remote_worker
-                .as_ref()
-                .map(|r| r.privacy_active)
-                .unwrap_or(false)
-        } else {
-            self.privacy.is_enabled()
         }
     }
 
@@ -1236,15 +1235,15 @@ impl AppState {
 
         draw_text(
             rt,
-            "隐私屏",
+            "自动隐私屏",
             &self.gfx.fmt_body,
-            rect(footer_r.right - 122.0, row1_top, 60.0, 50.0),
+            rect(footer_r.right - 134.0, row1_top, 74.0, 50.0),
             &b_text,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
         let priv_r = rect(footer_r.right - 56.0, row1_top + 13.0, 42.0, 24.0);
         self.push_hit(HitId::PrivacyToggle, priv_r, false);
-        draw_toggle(priv_r, self.effective_privacy_active());
+        draw_toggle(priv_r, snap.config.auto_privacy);
 
         // Hairline divider between Row 1 and Row 2
         rt.DrawLine(

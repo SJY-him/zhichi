@@ -31,6 +31,8 @@ pub struct HostConfig {
     pub default_bitrate_kbps: u32,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default)]
+    pub auto_privacy: bool,
 }
 
 fn default_bind_addr() -> String {
@@ -65,6 +67,7 @@ impl Default for HostConfig {
             default_fps: default_fps(),
             default_bitrate_kbps: default_bitrate_kbps(),
             theme: default_theme(),
+            auto_privacy: false,
         }
     }
 }
@@ -568,6 +571,13 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
+    if config.auto_privacy {
+        let (actual, code) = platform.set_privacy_mode(true);
+        let _ = tx_ctrl.try_send(ControlMessage::PrivacyModeState {
+            enabled: actual,
+            code,
+        });
+    }
     let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(16);
     let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(4);
     let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
