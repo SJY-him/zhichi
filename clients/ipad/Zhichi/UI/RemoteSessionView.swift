@@ -5,96 +5,184 @@ struct RemoteSessionView: View {
     let onExit: () -> Void
 
     @StateObject private var session = ZhichiSession()
+    @StateObject private var keyboardController = NativeKeyboardController()
+    @StateObject private var keymapStore = GameKeymapStore()
+
     @State private var touchMode = true
     @State private var showToolbar = true
+    @State private var showNativeKeyboard = false
     @State private var showControlMenu = false
+    @State private var showKeymapMenu = false
+    @State private var virtualMouseActive = false
+    @State private var canvasLocked = false
+
     @State private var mouseSpeed: Double = 2.2
     @State private var scrollSpeed: Double = 2.5
+    @State private var targetFps: Int = 60
+    @State private var bitrateMbps: Int = 20
     @State private var resetTrigger = 0
 
+    private var pointerLockAllowed: Bool {
+        !showControlMenu && !showKeymapMenu && !keymapStore.editing && !showNativeKeyboard
+    }
+
     var body: some View {
-        ZStack {
-            Color(white: 0.05).ignoresSafeArea()
+        GeometryReader { geo in
+            let kbHeight = NativeVirtualKeyboardView.preferredHeight(for: geo.size.height)
 
-            RemoteCanvasRepresentable(
-                session: session,
-                touchMode: touchMode,
-                mouseSpeed: mouseSpeed,
-                scrollSpeed: scrollSpeed,
-                pointerLockEnabled: !showControlMenu,
-                resetTrigger: resetTrigger
-            )
-            .ignoresSafeArea()
+            ZStack {
+                Color(white: 0.05).ignoresSafeArea()
 
-            // Minimal telemetry pill (top-right)
-            if session.state == .connected {
-                VStack {
-                    HStack {
-                        Spacer()
-                        HStack(spacing: 8) {
-                            Text("\(session.fps) FPS")
-                            Text("\(session.rttMs) ms")
-                            Text(session.useTcpVideo ? "TCP" : "UDP")
-                        }
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.8))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial)
-                        .background(Color.black.opacity(0.35))
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
-                    }
-                    .padding(.top, 10)
-                    .padding(.trailing, 14)
-                    Spacer()
+                // 1. Metal video + native input + remote cursor + IME avoidance
+                RemoteCanvasRepresentable(
+                    session: session,
+                    touchMode: touchMode,
+                    canvasLocked: canvasLocked,
+                    virtualMouseActive: virtualMouseActive,
+                    mouseSpeed: mouseSpeed,
+                    scrollSpeed: scrollSpeed,
+                    pointerLockEnabled: pointerLockAllowed,
+                    keyboardVisible: showNativeKeyboard,
+                    keyboardHeight: kbHeight,
+                    resetTrigger: resetTrigger
+                )
+                .ignoresSafeArea()
+
+                // 2. Game Keymap runtime multi-touch overlay (pass-through on empty areas)
+                if keymapStore.enabled && !keymapStore.editing {
+                    GameKeymapRuntimeRepresentable(store: keymapStore, session: session)
+                        .ignoresSafeArea()
                 }
-                .allowsHitTesting(false)
-            }
 
-            // Connection / waiting-for-first-frame status overlay
-            if session.state != .connected || !session.hasReceivedFrame {
-                statusOverlay
-            }
+                // 3. Floating virtual mouse trackpad
+                if virtualMouseActive && !keymapStore.editing {
+                    VirtualMouseOverlay(
+                        session: session,
+                        mouseSpeed: mouseSpeed,
+                        scrollSpeed: scrollSpeed,
+                        onClose: { virtualMouseActive = false }
+                    )
+                }
 
-            // Bottom minimalist frosted-glass toolbar / collapsed FAB
-            VStack {
-                Spacer()
-                if showToolbar {
-                    bottomToolbar
-                } else {
-                    HStack {
-                        Spacer()
-                        Button {
-                            withAnimation(.easeOut(duration: 0.16)) { showToolbar = true }
-                        } label: {
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 40, height: 40)
-                                .background(.ultraThinMaterial)
-                                .background(Color(white: 0.1).opacity(0.45))
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.6))
+                // 4. Minimal telemetry pill (top-right)
+                if session.state == .connected && !keymapStore.editing {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                Text("\(session.fps) FPS")
+                                Text("\(session.rttMs) ms")
+                                Text(session.useTcpVideo ? "TCP" : "UDP")
+                            }
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.8))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial)
+                            .background(Color.black.opacity(0.35))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
                         }
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 16)
+                        .padding(.top, 10)
+                        .padding(.trailing, 14)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // 5. Connection / waiting-for-first-frame status overlay
+                if session.state != .connected || !session.hasReceivedFrame {
+                    statusOverlay
+                }
+
+                // 6. Native full-function virtual keyboard OR streamlined 5-icon bottom toolbar
+                if !keymapStore.editing {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        if showNativeKeyboard {
+                            NativeVirtualKeyboardView(
+                                controller: keyboardController,
+                                hostOs: session.hostOs,
+                                onDismiss: { dismissNativeKeyboard() }
+                            )
+                            .frame(height: kbHeight)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else if showToolbar {
+                            bottomToolbar
+                        } else {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) { showToolbar = true }
+                                } label: {
+                                    Image(systemName: "chevron.up")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(width: 40, height: 40)
+                                        .background(.ultraThinMaterial)
+                                        .background(Color(white: 0.1).opacity(0.45))
+                                        .clipShape(Circle())
+                                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.6))
+                                }
+                                .padding(.trailing, 16)
+                                .padding(.bottom, 16)
+                            }
+                        }
                     }
                 }
-            }
 
-            // Unified monochrome frosted-glass control center
-            if showControlMenu {
-                controlCenterOverlay
+                // 7. Visual Game Keymap layout editor
+                if keymapStore.editing {
+                    GameKeymapEditorOverlay(store: keymapStore)
+                }
+
+                // 8. Unified monochrome frosted-glass control center
+                if showControlMenu {
+                    RemoteControlMenuView(
+                        session: session,
+                        isPresented: $showControlMenu,
+                        virtualMouseActive: $virtualMouseActive,
+                        canvasLocked: $canvasLocked,
+                        mouseSpeed: $mouseSpeed,
+                        scrollSpeed: $scrollSpeed,
+                        targetFps: $targetFps,
+                        bitrateMbps: $bitrateMbps,
+                        onResetCanvas: { resetTrigger += 1 }
+                    )
+                }
+
+                // 9. Game Keymap scheme manager overlay
+                if showKeymapMenu {
+                    GameKeymapMenuOverlay(
+                        store: keymapStore,
+                        isPresented: $showKeymapMenu
+                    )
+                }
             }
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
         .onAppear {
+            targetFps = profile.targetFps
+            bitrateMbps = profile.bitrateMbps
+            keymapStore.resetForSessionBoundary()
+            let currentSession = session
+            keyboardController.onKeyEvent = { [weak currentSession] hid, down in
+                currentSession?.send(.keyEvent(usbHid: hid, down: down))
+            }
             session.connect(to: profile)
         }
         .onDisappear {
+            keyboardController.releaseAllKeys()
+            keymapStore.resetForSessionBoundary()
             session.disconnect()
+        }
+    }
+
+    private func dismissNativeKeyboard() {
+        keyboardController.releaseAllKeys()
+        withAnimation(.easeOut(duration: 0.16)) {
+            showNativeKeyboard = false
         }
     }
 
@@ -180,23 +268,32 @@ struct RemoteSessionView: View {
         )
     }
 
+    // Streamlined 5-icon monochrome frosted toolbar:
+    // Close | Native Keyboard | One-Tap Touch/Mouse | Game Keymap | Unified Control Center
     private var bottomToolbar: some View {
         HStack(spacing: 4) {
-            toolbarIcon("xmark") {
+            toolbarIcon("xmark", highlighted: false) {
+                keyboardController.releaseAllKeys()
+                keymapStore.resetForSessionBoundary()
                 session.disconnect()
                 onExit()
             }
-            toolbarIcon(touchMode ? "hand.tap" : "computermouse") {
+            toolbarIcon("keyboard", highlighted: showNativeKeyboard) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showNativeKeyboard.toggle()
+                }
+            }
+            toolbarIcon(touchMode ? "hand.tap" : "computermouse", highlighted: false) {
                 touchMode.toggle()
             }
-            toolbarIcon("arrow.clockwise") {
-                session.requestKeyFrame()
+            toolbarIcon("gamecontroller", highlighted: keymapStore.enabled) {
+                showKeymapMenu = true
             }
-            toolbarIcon("ellipsis") {
+            toolbarIcon("ellipsis", highlighted: showControlMenu || virtualMouseActive) {
                 showControlMenu = true
             }
             Spacer()
-            toolbarIcon("chevron.down") {
+            toolbarIcon("chevron.down", highlighted: false) {
                 withAnimation(.easeOut(duration: 0.16)) { showToolbar = false }
             }
         }
@@ -212,136 +309,15 @@ struct RemoteSessionView: View {
         )
     }
 
-    private func toolbarIcon(_ systemName: String, action: @escaping () -> Void) -> some View {
+    private func toolbarIcon(_ systemName: String, highlighted: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 17, weight: .medium))
-                .foregroundColor(.white)
-                .frame(width: 44, height: 44)
+                .foregroundColor(highlighted ? .black : .white)
+                .frame(width: 40, height: 36)
+                .background(highlighted ? Color.white : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-    }
-
-    private var controlCenterOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.45)
-                .ignoresSafeArea()
-                .onTapGesture { showControlMenu = false }
-
-            VStack(spacing: 0) {
-                HStack {
-                    Text("控制")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Button { showControlMenu = false } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.white.opacity(0.7))
-                            .frame(width: 30, height: 30)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-
-                Divider().background(Color.white.opacity(0.12))
-
-                VStack(spacing: 14) {
-                    // Mouse & scroll speeds
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text("鼠标移动")
-                                .font(.system(size: 13))
-                                .foregroundColor(.white.opacity(0.8))
-                            Spacer()
-                            Text(String(format: "%.1fx", mouseSpeed))
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(.white)
-                        }
-                        Slider(value: $mouseSpeed, in: 0.5...5.0, step: 0.1)
-                            .tint(.white)
-
-                        HStack {
-                            Text("滚轮速度")
-                                .font(.system(size: 13))
-                                .foregroundColor(.white.opacity(0.8))
-                            Spacer()
-                            Text(String(format: "%.1fx", scrollSpeed))
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(.white)
-                        }
-                        Slider(value: $scrollSpeed, in: 0.5...6.0, step: 0.1)
-                            .tint(.white)
-                    }
-                    .padding(12)
-                    .background(Color(white: 0.15))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                    // Video transport & actions
-                    VStack(spacing: 0) {
-                        Toggle(isOn: Binding(
-                            get: { session.useTcpVideo },
-                            set: { session.setTcpVideoMode($0) }
-                        )) {
-                            Text("TCP 视频直传")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(.white)
-                        }
-                        .tint(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-
-                        Divider().background(Color.white.opacity(0.08))
-
-                        Button {
-                            resetTrigger += 1
-                            showControlMenu = false
-                        } label: {
-                            HStack {
-                                Text("重置画布缩放")
-                                    .font(.system(size: 13.5))
-                                    .foregroundColor(.white)
-                                Spacer()
-                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.white.opacity(0.6))
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                        }
-
-                        Divider().background(Color.white.opacity(0.08))
-
-                        Button {
-                            session.requestKeyFrame()
-                            showControlMenu = false
-                        } label: {
-                            HStack {
-                                Text("刷新关键帧")
-                                    .font(.system(size: 13.5))
-                                    .foregroundColor(.white)
-                                Spacer()
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.white.opacity(0.6))
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                        }
-                    }
-                    .background(Color(white: 0.15))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-                .padding(16)
-            }
-            .frame(maxWidth: 420)
-            .background(.ultraThinMaterial)
-            .background(Color(white: 0.09).opacity(0.8))
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Color.white.opacity(0.2), lineWidth: 0.75)
-            )
-            .padding(20)
-        }
+        .frame(width: 44, height: 44)
     }
 }

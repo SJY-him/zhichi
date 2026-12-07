@@ -71,21 +71,47 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Effective scale factor (view points per remote physical pixel).
+    func effectiveScale(for viewSize: CGSize) -> CGFloat {
+        guard viewSize.width > 0, viewSize.height > 0,
+              videoSize.width > 0, videoSize.height > 0 else { return 1.0 }
+        let fit = min(viewSize.width / videoSize.width, viewSize.height / videoSize.height)
+        return fit * zoomScale
+    }
+
+    /// Drawn origin of remote (0, 0) in view points.
+    func drawnOrigin(for viewSize: CGSize, panOverride: CGPoint? = nil) -> CGPoint {
+        let effScale = effectiveScale(for: viewSize)
+        let drawnW = videoSize.width * effScale
+        let drawnH = videoSize.height * effScale
+        let p = panOverride ?? panOffset
+        return CGPoint(
+            x: (viewSize.width - drawnW) * 0.5 + p.x,
+            y: (viewSize.height - drawnH) * 0.5 + p.y
+        )
+    }
+
     /// Maps a touch point in MTKView points to remote physical desktop pixel coordinates.
     func viewPointToRemote(_ pt: CGPoint, viewSize: CGSize) -> CGPoint? {
         guard viewSize.width > 0, viewSize.height > 0,
               videoSize.width > 0, videoSize.height > 0 else { return nil }
-        let fit = min(viewSize.width / videoSize.width, viewSize.height / videoSize.height)
-        let effScale = fit * zoomScale
-        let drawnW = videoSize.width * effScale
-        let drawnH = videoSize.height * effScale
-        let originX = (viewSize.width - drawnW) * 0.5 + panOffset.x
-        let originY = (viewSize.height - drawnH) * 0.5 + panOffset.y
+        let effScale = effectiveScale(for: viewSize)
+        let origin = drawnOrigin(for: viewSize)
 
-        let rx = (pt.x - originX) / effScale
-        let ry = (pt.y - originY) / effScale
+        let rx = (pt.x - origin.x) / effScale
+        let ry = (pt.y - origin.y) / effScale
         guard rx >= 0, rx <= videoSize.width, ry >= 0, ry <= videoSize.height else { return nil }
         return CGPoint(x: rx, y: ry)
+    }
+
+    /// Maps a remote physical desktop coordinate to MTKView points.
+    func remotePointToView(_ remote: CGPoint, viewSize: CGSize) -> CGPoint {
+        let effScale = effectiveScale(for: viewSize)
+        let origin = drawnOrigin(for: viewSize)
+        return CGPoint(
+            x: origin.x + remote.x * effScale,
+            y: origin.y + remote.y * effScale
+        )
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {

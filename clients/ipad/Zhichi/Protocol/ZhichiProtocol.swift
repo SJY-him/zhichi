@@ -212,17 +212,23 @@ enum ControlMessage {
     }
 }
 
-/// Zero-queue UDP video frame reassembler: drops incomplete older frames immediately
-/// and signals keyframe request on gap.
+/// Multi-slot out-of-order resilient UDP video frame reassembler:
+/// tolerates slight cross-frame datagram interleaving on virtual TUN/EasyTier links,
+/// delivers completed frames immediately, and throttles keyframe requests on genuine loss.
 final class UdpVideoAssembler {
-    private var currentFrameId: UInt32 = 0
-    private var expectedCount: Int = 0
-    private var receivedCount: Int = 0
-    private var chunks: [Data?] = []
-    private var codec: ZhichiProto.VideoCodec = .h265
-    private var flags: UInt8 = 0
-    private var ptsUs: UInt64 = 0
+    private struct FrameSlot {
+        let frameId: UInt32
+        let expectedCount: Int
+        var receivedCount: Int
+        var chunks: [Data?]
+        let codec: ZhichiProto.VideoCodec
+        let flags: UInt8
+        let ptsUs: UInt64
+    }
+
+    private var slots: [UInt32: FrameSlot] = [:]
     private var lastDeliveredFrameId: UInt32 = 0
+    private let maxActiveSlots = 4
 
     struct AssembledFrame {
         let frameId: UInt32
@@ -230,6 +236,11 @@ final class UdpVideoAssembler {
         let isKeyframe: Bool
         let ptsUs: UInt64
         let data: Data
+    }
+
+    func reset() {
+        slots.removeAll(keepingCapacity: false)
+        lastDeliveredFrameId = 0
     }
 
     func push(datagram: Data, expectedToken: UInt64, onDrop: () -> Void) -> AssembledFrame? {
@@ -246,47 +257,66 @@ final class UdpVideoAssembler {
               let ptsUs = r.readU64() else { return nil }
 
         let payload = r.readRemaining()
-        if frameId < lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 10000 {
+        if lastDeliveredFrameId != 0 && frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 10000 {
             return nil
         }
 
-        if frameId != currentFrameId {
-            if currentFrameId != 0 && receivedCount < expectedCount {
+        if slots[frameId] == nil {
+            if slots.count >= maxActiveSlots {
+                if let oldestId = slots.keys.min() {
+                    if let evicted = slots.removeValue(forKey: oldestId),
+                       evicted.receivedCount < evicted.expectedCount {
+                        onDrop()
+                    }
+                }
+            }
+            slots[frameId] = FrameSlot(
+                frameId: frameId,
+                expectedCount: Int(cnt),
+                receivedCount: 0,
+                chunks: Array(repeating: nil, count: Int(cnt)),
+                codec: codec,
+                flags: flags,
+                ptsUs: ptsUs
+            )
+        }
+
+        guard var slot = slots[frameId] else { return nil }
+        let i = Int(idx)
+        if i < slot.chunks.count && slot.chunks[i] == nil {
+            slot.chunks[i] = payload
+            slot.receivedCount += 1
+        }
+
+        if slot.receivedCount == slot.expectedCount {
+            slots.removeValue(forKey: frameId)
+            // Evict any strictly older incomplete frames
+            var droppedOlder = false
+            for key in Array(slots.keys) where key < frameId && (frameId - key) < 10000 {
+                if let old = slots.removeValue(forKey: key), old.receivedCount < old.expectedCount {
+                    droppedOlder = true
+                }
+            }
+            if droppedOlder && (slot.flags & ZhichiProto.videoFlagKeyframe) == 0 {
                 onDrop()
             }
-            currentFrameId = frameId
-            expectedCount = Int(cnt)
-            receivedCount = 0
-            chunks = Array(repeating: nil, count: expectedCount)
-            self.codec = codec
-            self.flags = flags
-            self.ptsUs = ptsUs
-        }
 
-        let i = Int(idx)
-        if i < chunks.count && chunks[i] == nil {
-            chunks[i] = payload
-            receivedCount += 1
-        }
-
-        if receivedCount == expectedCount {
             var totalLen = 0
-            for c in chunks { totalLen += c?.count ?? 0 }
+            for c in slot.chunks { totalLen += c?.count ?? 0 }
             var full = Data(capacity: totalLen)
-            for c in chunks {
+            for c in slot.chunks {
                 if let c { full.append(c) }
             }
             lastDeliveredFrameId = frameId
-            expectedCount = 0
-            receivedCount = 0
-            chunks.removeAll(keepingCapacity: true)
             return AssembledFrame(
                 frameId: frameId,
-                codec: self.codec,
-                isKeyframe: (self.flags & ZhichiProto.videoFlagKeyframe) != 0,
-                ptsUs: self.ptsUs,
+                codec: slot.codec,
+                isKeyframe: (slot.flags & ZhichiProto.videoFlagKeyframe) != 0,
+                ptsUs: slot.ptsUs,
                 data: full
             )
+        } else {
+            slots[frameId] = slot
         }
         return nil
     }

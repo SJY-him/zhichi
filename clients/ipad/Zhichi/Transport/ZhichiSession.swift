@@ -178,6 +178,7 @@ final class ZhichiSession: ObservableObject {
         udpConn = nil
         sessionToken = 0
         readBuffer.removeAll(keepingCapacity: false)
+        udpAssembler.reset()
         decoder.invalidate()
     }
 
@@ -207,6 +208,19 @@ final class ZhichiSession: ObservableObject {
         DispatchQueue.main.async { self.useTcpVideo = enabled }
         let action: ZhichiProto.VideoControlAction = enabled ? .setTransportTcp : .setTransportUdp
         send(.videoControl(action: action, codec: activeCodec, fps: 0, bitrateKbps: 0))
+    }
+
+    func queryTextCaret() {
+        send(.queryTextCaret)
+    }
+
+    func sendClipboardText(_ text: String) {
+        guard !text.isEmpty else { return }
+        send(.clipboardText(text))
+    }
+
+    func setPrivacyMode(_ enabled: Bool) {
+        send(.setPrivacyMode(enabled: enabled))
     }
 
     private func startTcpReceiveLoop(gen: UInt64) {
