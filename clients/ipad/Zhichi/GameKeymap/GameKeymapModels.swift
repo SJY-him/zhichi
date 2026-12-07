@@ -213,23 +213,32 @@ struct KeymapControl: Identifiable, Codable, Equatable {
 
         // Support both Zhichi (`bindingId` + `comboBindingIds`) and legacy RustDesk (`bindings: [String]`)
         let legacyBindings = (try? c.decode([String].self, forKey: .bindings)) ?? []
+        let primaryBinding: String
+        let extraBindings: [String]
         if let bid = try? c.decode(String.self, forKey: .bindingId), !bid.isEmpty {
-            self.bindingId = bid
-            self.comboBindingIds = (try? c.decode([String].self, forKey: .comboBindingIds)) ?? []
+            primaryBinding = bid
+            extraBindings = (try? c.decode([String].self, forKey: .comboBindingIds)) ?? []
         } else if !legacyBindings.isEmpty {
-            self.bindingId = legacyBindings[0]
-            self.comboBindingIds = Array(legacyBindings.dropFirst())
+            primaryBinding = legacyBindings[0]
+            extraBindings = Array(legacyBindings.dropFirst())
         } else {
-            self.bindingId = "space"
-            self.comboBindingIds = []
+            primaryBinding = "space"
+            extraBindings = []
         }
+        self.bindingId = primaryBinding
+        self.comboBindingIds = extraBindings
 
-        let fallbackLabel: String = {
-            if decodedType == .toggleGroup { return "显隐" }
-            if decodedType == .cameraPad { return "视角" }
-            if decodedType == .joystick { return "WASD" }
-            return GameKeyCatalog.spec(for: self.bindingId)?.label ?? self.bindingId.uppercased()
-        }()
+        let fallbackLabel: String
+        switch decodedType {
+        case .toggleGroup:
+            fallbackLabel = "显隐"
+        case .cameraPad:
+            fallbackLabel = "视角"
+        case .joystick:
+            fallbackLabel = "WASD"
+        case .keyButton:
+            fallbackLabel = GameKeyCatalog.spec(for: primaryBinding)?.label ?? primaryBinding.uppercased()
+        }
         let rawLabel = try? c.decode(String.self, forKey: .label)
         self.label = (rawLabel?.isEmpty == false) ? rawLabel! : fallbackLabel
 
