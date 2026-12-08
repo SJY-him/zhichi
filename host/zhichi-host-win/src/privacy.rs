@@ -6,6 +6,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_DISALLOW_PEEK, DWMWA_EXCLUDED_FROM_PEEK,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
     EnumDisplayMonitors, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect, SelectObject,
@@ -26,14 +30,12 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClassNameW, GetClientRect, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect,
-    IsWindowVisible, KillTimer, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, GWL_EXSTYLE, GW_HWNDPREV, HHOOK, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNA,
-    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_PAINT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetClientRect, GetMessageW, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED,
+    LWA_COLORKEY, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -43,7 +45,6 @@ const PRIVACY_CLASS_NAME: PCWSTR = w!("ZhichiPrivacyCurtainClass");
 const PRIVACY_WINDOW_TITLE: PCWSTR = w!("ZhichiPrivacyCurtain");
 const WM_PRIVACY_CMD: u32 = WM_APP + 40;
 const WM_PRIVACY_EXIT: u32 = WM_APP + 41;
-const TIMER_KEEP_TOPMOST: usize = 101;
 
 const VK_P_CODE: u32 = 0x50;
 const VK_LCONTROL_CODE: u32 = 0xA2;
@@ -349,9 +350,30 @@ unsafe fn apply_privacy_state_on_thread(enable: bool) -> (bool, u8) {
                 }
             };
 
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            // Use LWA_COLORKEY with an unused magenta key instead of LWA_ALPHA so click-through
+            // (WS_EX_LAYERED | WS_EX_TRANSPARENT) works without forcing per-window DWM alpha blending.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00FE_01FE), 255, LWA_COLORKEY);
+            let dwm_true: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &dwm_true as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_EXCLUDED_FROM_PEEK,
+                &dwm_true as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_DISALLOW_PEEK,
+                &dwm_true as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
 
-            // CRITICAL: Exclude curtain from DXGI Desktop Duplication BEFORE showing it!
+            // CRITICAL: Exclude curtain from capture APIs BEFORE showing it!
             if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
                 log::error!("SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed: {e}");
                 let _ = DestroyWindow(hwnd);
@@ -376,10 +398,9 @@ unsafe fn apply_privacy_state_on_thread(enable: bool) -> (bool, u8) {
                 r.top,
                 w,
                 h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW,
             );
             let _ = InvalidateRect(Some(hwnd), None, true);
-            SetTimer(Some(hwnd), TIMER_KEEP_TOPMOST, 1500, None);
         }
 
         // Block physical local keyboard & mouse (remote injected events & Ctrl+P pass through)
@@ -414,7 +435,6 @@ unsafe fn teardown_privacy_on_thread(st: &mut ThreadPrivacyState) {
         st.mouse_hook = HHOOK::default();
     }
     for hwnd in st.windows.drain(..) {
-        let _ = KillTimer(Some(hwnd), TIMER_KEEP_TOPMOST);
         let _ = DestroyWindow(hwnd);
     }
     st.wallpaper = None;
@@ -474,73 +494,6 @@ unsafe extern "system" fn privacy_mouse_hook(code: i32, wparam: WPARAM, lparam: 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// Detects Windows 11 shell / XAML Acrylic overlays (Start Menu, Notification Center,
-/// Alt+Tab switcher, Taskbar flyouts) that reside in higher DWM Z-order bands than
-/// normal desktop topmost windows. Fighting their Z-order with `SetWindowPos(HWND_TOPMOST)`
-/// causes severe DWM Acrylic recomposition flicker without being able to cover them.
-fn is_shell_overlay_window(hwnd: HWND) -> bool {
-    unsafe {
-        let mut buf = [0u16; 128];
-        let len = GetClassNameW(hwnd, &mut buf);
-        if len <= 0 {
-            return false;
-        }
-        let cls = String::from_utf16_lossy(&buf[..len as usize]);
-        matches!(
-            cls.as_str(),
-            "Windows.UI.Core.CoreWindow"
-                | "XamlExplorerHostIslandWindow"
-                | "MultitaskingViewFrame"
-                | "ForegroundStaging"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "TopLevelWindowForOverflowXamlIsland"
-                | "NotifyIconOverflowWindow"
-                | "TaskListThumbnailWnd"
-                | "EdgeUiInputTopWndClass"
-                | "ImmersiveLauncher"
-                | "SearchPane"
-                | "LivePreview"
-                | "Windows.UI.Input.InputSite.WindowClass"
-                | "NarratorHelperWindow"
-        )
-    }
-}
-
-unsafe fn needs_topmost_raise(hwnd: HWND, own_windows: &[HWND]) -> bool {
-    let mut cur = hwnd;
-    for _ in 0..64 {
-        let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
-            break;
-        };
-        if prev.0.is_null() {
-            break;
-        }
-        cur = prev;
-        if own_windows.contains(&prev) {
-            continue;
-        }
-        if !IsWindowVisible(prev).as_bool() {
-            continue;
-        }
-        let ex = GetWindowLongW(prev, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOPMOST.0) == 0 {
-            continue;
-        }
-        if is_shell_overlay_window(prev) {
-            continue;
-        }
-        let mut rc = RECT::default();
-        if GetWindowRect(prev, &mut rc).is_ok()
-            && (rc.right - rc.left) > 4
-            && (rc.bottom - rc.top) > 4
-        {
-            return true;
-        }
-    }
-    false
-}
-
 unsafe extern "system" fn privacy_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -549,29 +502,6 @@ unsafe extern "system" fn privacy_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_TIMER => {
-            if wparam.0 == TIMER_KEEP_TOPMOST {
-                let should_raise = TLS_PRIVACY.with(|cell| {
-                    let borrow = cell.borrow();
-                    match borrow.as_ref() {
-                        Some(st) => needs_topmost_raise(hwnd, &st.windows),
-                        None => false,
-                    }
-                });
-                if should_raise {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW,
-                    );
-                }
-            }
-            LRESULT(0)
-        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);

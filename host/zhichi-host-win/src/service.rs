@@ -102,6 +102,26 @@ pub fn sync_thread_to_input_desktop_throttled() {
     }
 }
 
+/// Returns `true` if Windows' active input desktop is the normal interactive `Default` desktop
+/// (as opposed to `Winlogon` Lock Screen / UAC secure desktop).
+pub fn active_input_desktop_is_default() -> bool {
+    unsafe {
+        let Ok(input_desk) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_SWITCH_RIGHTS),
+        ) else {
+            return true;
+        };
+        let name = desktop_name(input_desk);
+        let _ = CloseDesktop(input_desk);
+        match name {
+            Some(n) => n.eq_ignore_ascii_case("Default"),
+            None => true,
+        }
+    }
+}
+
 unsafe fn desktop_name(hdesk: windows::Win32::System::StationsAndDesktops::HDESK) -> Option<String> {
     let mut buf = [0u16; 128];
     let mut needed = 0u32;

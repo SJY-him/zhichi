@@ -1,9 +1,15 @@
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{Interface, GUID};
+use windows::core::{IInspectable, Interface, GUID};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -24,11 +30,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, IDXGISurface1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource, IDXGISurface1, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HMONITOR};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
@@ -45,6 +51,11 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
@@ -415,6 +426,321 @@ impl GpuBgraToNv12 {
         res.context("VideoProcessorBlt")?;
         context.Flush();
         Ok(())
+    }
+
+    /// Direct GPU BGRA -> NV12 conversion for Windows Graphics Capture (where DWM already
+    /// composites the hardware cursor into `src_bgra`).
+    unsafe fn convert_bgra_direct(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        src_bgra: &ID3D11Texture2D,
+    ) -> Result<()> {
+        context.CopyResource(&self.bgra_copy, src_bgra);
+        self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
+            ..Default::default()
+        };
+        let mut streams = [stream];
+        let res = self.video_context.VideoProcessorBlt(
+            &self.processor,
+            &self.nv12_ring[self.nv12_index].1,
+            0,
+            &streams,
+        );
+        let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
+        res.context("VideoProcessorBlt(direct)")?;
+        context.Flush();
+        Ok(())
+    }
+}
+
+/// Windows Graphics Capture (WGC) monitor backend: runs through DWM's dedicated capture
+/// visual tree so `WDA_EXCLUDEFROMCAPTURE` privacy screens never cause Acrylic flicker
+/// when Start Menu, Notification Center, or Alt+Tab overlays open on Windows 11.
+struct WgcCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    _d3d_device: IDirect3DDevice,
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    frame_signal: Arc<(Mutex<bool>, Condvar)>,
+    closed: Arc<AtomicBool>,
+    width: u32,
+    height: u32,
+    converter: GpuBgraToNv12,
+    has_frame: bool,
+}
+
+impl WgcCapture {
+    fn new() -> Result<Self> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
+            let mut chosen: Option<(IDXGIAdapter1, HMONITOR, u32, u32, i32, i32)> = None;
+
+            let mut adapter_idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+                adapter_idx += 1;
+                if let Ok(output) = adapter.EnumOutputs(0) {
+                    if let Ok(desc) = output.GetDesc() {
+                        let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left)
+                            .max(0) as u32;
+                        let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top)
+                            .max(0) as u32;
+                        if w > 0 && h > 0 && !desc.Monitor.is_invalid() {
+                            chosen = Some((
+                                adapter,
+                                desc.Monitor,
+                                w,
+                                h,
+                                desc.DesktopCoordinates.left,
+                                desc.DesktopCoordinates.top,
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (adapter, hmonitor, _width, _height, desktop_left, desktop_top) =
+                chosen.ok_or_else(|| anyhow!("no active monitor found for WGC"))?;
+
+            let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice(WGC)")?;
+
+            let device = device.ok_or_else(|| anyhow!("D3D11 device null"))?;
+            let context = context.ok_or_else(|| anyhow!("D3D11 context null"))?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+
+            let dxgi_device: IDXGIDevice = device.cast().context("cast IDXGIDevice")?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .context("CreateDirect3D11DeviceFromDXGIDevice")?;
+            let d3d_device: IDirect3DDevice = inspectable.cast().context("cast IDirect3DDevice")?;
+
+            let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .context("GraphicsCaptureItem factory")?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmonitor)
+                .context("CreateForMonitor")?;
+
+            let item_size = item.Size().context("GraphicsCaptureItem::Size")?;
+            if item_size.Width <= 0 || item_size.Height <= 0 {
+                bail!("invalid WGC item size {}x{}", item_size.Width, item_size.Height);
+            }
+            let cap_w = item_size.Width as u32;
+            let cap_h = item_size.Height as u32;
+
+            let converter =
+                GpuBgraToNv12::new(&device, &context, cap_w, cap_h, desktop_left, desktop_top)?;
+
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &d3d_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                item_size,
+            )
+            .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
+
+            let frame_signal = Arc::new((Mutex::new(false), Condvar::new()));
+            {
+                let sig = frame_signal.clone();
+                let handler =
+                    TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                        let (lock, cvar) = &*sig;
+                        if let Ok(mut ready) = lock.lock() {
+                            *ready = true;
+                            cvar.notify_one();
+                        }
+                        Ok(())
+                    });
+                pool.FrameArrived(&handler).context("pool.FrameArrived")?;
+            }
+
+            let closed = Arc::new(AtomicBool::new(false));
+            {
+                let closed_flag = closed.clone();
+                let sig = frame_signal.clone();
+                let handler =
+                    TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                        closed_flag.store(true, Ordering::Relaxed);
+                        let (lock, cvar) = &*sig;
+                        if let Ok(mut ready) = lock.lock() {
+                            *ready = true;
+                            cvar.notify_one();
+                        }
+                        Ok(())
+                    });
+                item.Closed(&handler).context("item.Closed")?;
+            }
+
+            let session = pool
+                .CreateCaptureSession(&item)
+                .context("CreateCaptureSession")?;
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+            session.StartCapture().context("StartCapture")?;
+
+            log::info!(
+                "Windows Graphics Capture ready: {cap_w}x{cap_h} (zero-copy GPU + DWM cursor, WDA-safe)"
+            );
+            Ok(Self {
+                device,
+                context,
+                _d3d_device: d3d_device,
+                _item: item,
+                pool,
+                session,
+                frame_signal,
+                closed,
+                width: cap_w,
+                height: cap_h,
+                converter,
+                has_frame: false,
+            })
+        }
+    }
+
+    fn drain_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
+        let mut latest = None;
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            latest = Some(frame);
+        }
+        latest
+    }
+
+    fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
+        if self.closed.load(Ordering::Relaxed) {
+            bail!("WGC capture item closed");
+        }
+        let mut latest = self.drain_latest_frame();
+        if latest.is_none() {
+            let (lock, cvar) = &*self.frame_signal;
+            if let Ok(guard) = lock.lock() {
+                if !*guard {
+                    let (mut g, _) = cvar
+                        .wait_timeout(guard, Duration::from_millis(timeout_ms as u64))
+                        .unwrap_or_else(|e| e.into_inner());
+                    *g = false;
+                } else {
+                    let mut g = guard;
+                    *g = false;
+                }
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                bail!("WGC capture item closed");
+            }
+            latest = self.drain_latest_frame();
+        }
+
+        let Some(frame) = latest else {
+            return Ok(false);
+        };
+
+        unsafe {
+            let sz = frame.ContentSize().context("frame.ContentSize")?;
+            if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
+                bail!(
+                    "WGC monitor resolution changed: {}x{} -> {}x{}",
+                    self.width,
+                    self.height,
+                    sz.Width,
+                    sz.Height
+                );
+            }
+            let surface = frame.Surface().context("frame.Surface")?;
+            let access: IDirect3DDxgiInterfaceAccess =
+                surface.cast().context("cast IDirect3DDxgiInterfaceAccess")?;
+            let src_tex: ID3D11Texture2D = access.GetInterface().context("GetInterface ID3D11Texture2D")?;
+            self.converter
+                .convert_bgra_direct(&self.context, &src_tex)?;
+            self.has_frame = true;
+            Ok(true)
+        }
+    }
+}
+
+impl Drop for WgcCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+enum CaptureBackend {
+    Wgc(WgcCapture),
+    Dxgi(DxgiCapture),
+}
+
+impl CaptureBackend {
+    fn is_wgc(&self) -> bool {
+        matches!(self, Self::Wgc(_))
+    }
+
+    fn device(&self) -> &ID3D11Device {
+        match self {
+            Self::Wgc(c) => &c.device,
+            Self::Dxgi(c) => &c.device,
+        }
+    }
+
+    fn context(&self) -> &ID3D11DeviceContext {
+        match self {
+            Self::Wgc(c) => &c.context,
+            Self::Dxgi(c) => &c.context,
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Self::Wgc(c) => c.width,
+            Self::Dxgi(c) => c.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Wgc(c) => c.height,
+            Self::Dxgi(c) => c.height,
+        }
+    }
+
+    fn has_frame(&self) -> bool {
+        match self {
+            Self::Wgc(c) => c.has_frame,
+            Self::Dxgi(c) => c.has_frame,
+        }
+    }
+
+    fn current_nv12_tex(&self) -> &ID3D11Texture2D {
+        match self {
+            Self::Wgc(c) => c.converter.current_nv12_tex(),
+            Self::Dxgi(c) => c.converter.current_nv12_tex(),
+        }
+    }
+
+    fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
+        match self {
+            Self::Wgc(c) => c.capture_nv12(timeout_ms),
+            Self::Dxgi(c) => c.capture_nv12(timeout_ms),
+        }
     }
 }
 
@@ -1266,8 +1592,12 @@ pub fn run_win_video_pipeline(
         set_display_keep_awake(true);
         wake_display_nudge();
 
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let should_uninit_com = hr.is_ok();
+        let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
+        let should_uninit_com = if ro_ok {
+            false
+        } else {
+            CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
+        };
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup")?;
 
         let result = (|| -> Result<()> {
@@ -1277,8 +1607,10 @@ pub fn run_win_video_pipeline(
             let started = Instant::now();
             let mut last_encode_at = Instant::now() - Duration::from_secs(1);
             let mut last_wake_nudge = Instant::now();
+            let mut last_desktop_check = Instant::now();
+            let mut wgc_unavailable = false;
 
-            let mut capture_opt: Option<DxgiCapture> = None;
+            let mut capture_opt: Option<CaptureBackend> = None;
             let mut encoder_opt: Option<MfEncoder> = None;
 
             while !stop.load(Ordering::Relaxed) {
@@ -1286,17 +1618,47 @@ pub fn run_win_video_pipeline(
                 let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
                 let cur_bitrate = target_bitrate_kbps.load(Ordering::Relaxed).clamp(1_000, 80_000);
 
-                // Lazily initialize or self-heal DXGI capture + MF encoder without ever killing the session
+                // Periodically check for Lock Screen / UAC desktop transitions so WGC yields
+                // cleanly to DXGI on `Winlogon` and resumes on `Default`.
+                if capture_opt.is_some() && last_desktop_check.elapsed() >= Duration::from_millis(300) {
+                    last_desktop_check = Instant::now();
+                    let on_default = crate::service::active_input_desktop_is_default();
+                    let using_wgc = capture_opt.as_ref().is_some_and(|c| c.is_wgc());
+                    if using_wgc && !on_default {
+                        log::info!("Active desktop left Default (Lock/UAC), switching WGC -> DXGI");
+                        encoder_opt = None;
+                        capture_opt = None;
+                    } else if !using_wgc && on_default && !wgc_unavailable {
+                        log::info!("Returned to Default desktop, switching DXGI -> WGC");
+                        encoder_opt = None;
+                        capture_opt = None;
+                    }
+                }
+
+                // Lazily initialize or self-heal capture + MF encoder without ever killing the session
                 if capture_opt.is_none() || encoder_opt.is_none() {
                     encoder_opt = None;
                     capture_opt = None;
                     crate::service::sync_thread_to_input_desktop();
-                    match DxgiCapture::new() {
+                    let on_default = crate::service::active_input_desktop_is_default();
+                    let cap_res = if on_default && !wgc_unavailable {
+                        match WgcCapture::new() {
+                            Ok(wgc) => Ok(CaptureBackend::Wgc(wgc)),
+                            Err(e) => {
+                                log::warn!("WgcCapture init failed ({e:#}), falling back to DXGI...");
+                                wgc_unavailable = true;
+                                DxgiCapture::new().map(CaptureBackend::Dxgi)
+                            }
+                        }
+                    } else {
+                        DxgiCapture::new().map(CaptureBackend::Dxgi)
+                    };
+                    match cap_res {
                         Ok(cap) => {
                             match MfEncoder::new(
-                                &cap.device,
-                                cap.width,
-                                cap.height,
+                                cap.device(),
+                                cap.width(),
+                                cap.height(),
                                 VideoStreamConfig {
                                     codec: active_codec,
                                     fps,
@@ -1319,7 +1681,7 @@ pub fn run_win_video_pipeline(
                             }
                         }
                         Err(e) => {
-                            log::warn!("DxgiCapture init failed ({e:#}), retrying in 250ms...");
+                            log::warn!("Capture init failed ({e:#}), retrying in 250ms...");
                             if last_wake_nudge.elapsed() >= Duration::from_millis(900) {
                                 wake_display_nudge();
                                 last_wake_nudge = Instant::now();
@@ -1341,7 +1703,7 @@ pub fn run_win_video_pipeline(
                 // Pace BEFORE capturing so high-refresh DWM animations (Start Menu / Alt+Tab)
                 // always deliver the freshest frame right on the target cadence without
                 // overwriting in-flight GPU surfaces or encoding stale frames.
-                if capture.has_frame && frame_id > 0 && !force_keyframe.load(Ordering::Relaxed) {
+                if capture.has_frame() && frame_id > 0 && !force_keyframe.load(Ordering::Relaxed) {
                     let pre_elapsed = last_encode_at.elapsed();
                     if pre_elapsed < frame_interval {
                         std::thread::sleep(frame_interval - pre_elapsed);
@@ -1352,7 +1714,7 @@ pub fn run_win_video_pipeline(
                 let updated = match capture.capture_nv12(wait_ms) {
                     Ok(u) => u,
                     Err(e) => {
-                        log::warn!("DXGI capture lost ({e:#}), rebuilding capture+encoder...");
+                        log::warn!("Capture lost ({e:#}), rebuilding capture+encoder...");
                         encoder_opt = None;
                         capture_opt = None;
                         std::thread::sleep(Duration::from_millis(180));
@@ -1360,14 +1722,14 @@ pub fn run_win_video_pipeline(
                     }
                 };
 
-                if !capture.has_frame && last_wake_nudge.elapsed() >= Duration::from_millis(120) {
+                if !capture.has_frame() && last_wake_nudge.elapsed() >= Duration::from_millis(120) {
                     wake_display_nudge();
                     last_wake_nudge = Instant::now();
                 }
 
                 let kf_requested = force_keyframe.swap(false, Ordering::Relaxed);
                 let elapsed = last_encode_at.elapsed();
-                let should_encode = capture.has_frame
+                let should_encode = capture.has_frame()
                     && (frame_id == 0 || updated || kf_requested || elapsed >= Duration::from_millis(500));
                 if !should_encode {
                     continue;
@@ -1378,8 +1740,8 @@ pub fn run_win_video_pipeline(
                 let dur_100ns = (frame_interval.as_micros() * 10) as i64;
 
                 let encoded_list = match encoder.encode_surface(
-                    &capture.context,
-                    capture.converter.current_nv12_tex(),
+                    capture.context(),
+                    capture.current_nv12_tex(),
                     pts_100ns,
                     dur_100ns,
                     kf_requested || frame_id == 0,
@@ -1411,7 +1773,9 @@ pub fn run_win_video_pipeline(
 
         set_display_keep_awake(false);
         let _ = MFShutdown();
-        if should_uninit_com {
+        if ro_ok {
+            RoUninitialize();
+        } else if should_uninit_com {
             CoUninitialize();
         }
         result
