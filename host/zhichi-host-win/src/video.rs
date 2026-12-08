@@ -92,6 +92,8 @@ pub fn primary_display_size() -> (u16, u16) {
     }
 }
 
+const NV12_RING_LEN: usize = 4;
+
 struct GpuBgraToNv12 {
     video_context: ID3D11VideoContext,
     _video_device: ID3D11VideoDevice,
@@ -101,8 +103,8 @@ struct GpuBgraToNv12 {
     gdi_cursor_tex: Option<ID3D11Texture2D>,
     bgra_copy: ID3D11Texture2D,
     bgra_input_view: ID3D11VideoProcessorInputView,
-    nv12_tex: ID3D11Texture2D,
-    nv12_output_view: ID3D11VideoProcessorOutputView,
+    nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    nv12_index: usize,
     desktop_left: i32,
     desktop_top: i32,
 }
@@ -269,7 +271,7 @@ impl GpuBgraToNv12 {
             D3D11_BIND_RENDER_TARGET.0 as u32,
             (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
         ];
-        let mut nv12_pair: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> = None;
+        let mut nv12_ring: Option<Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>> = None;
         let mut last_out_err = anyhow!("no NV12 output view candidate succeeded");
         for bind_flags in nv12_bind_candidates {
             let nv12_desc = D3D11_TEXTURE2D_DESC {
@@ -287,31 +289,42 @@ impl GpuBgraToNv12 {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut tex = None;
-            if let Err(e) = device.CreateTexture2D(&nv12_desc, None, Some(&mut tex)) {
-                last_out_err = anyhow!("CreateTexture2D NV12 (bind=0x{bind_flags:X}): {e}");
-                continue;
-            }
-            let tex = tex.unwrap();
-            let mut view = None;
-            match video_device.CreateVideoProcessorOutputView(
-                &tex,
-                &enumerator,
-                &out_view_desc,
-                Some(&mut view),
-            ) {
-                Ok(()) => {
-                    log::info!("CreateVideoProcessorOutputView succeeded with BindFlags=0x{bind_flags:X}");
-                    nv12_pair = Some((tex, view.unwrap()));
+            let mut ring = Vec::with_capacity(NV12_RING_LEN);
+            let mut ok = true;
+            for _ in 0..NV12_RING_LEN {
+                let mut tex = None;
+                if let Err(e) = device.CreateTexture2D(&nv12_desc, None, Some(&mut tex)) {
+                    last_out_err = anyhow!("CreateTexture2D NV12 (bind=0x{bind_flags:X}): {e}");
+                    ok = false;
                     break;
                 }
-                Err(e) => {
-                    log::debug!("CreateVideoProcessorOutputView failed for BindFlags=0x{bind_flags:X}: {e}");
-                    last_out_err = anyhow!("CreateVideoProcessorOutputView (bind=0x{bind_flags:X}): {e}");
+                let tex = tex.unwrap();
+                let mut view = None;
+                match video_device.CreateVideoProcessorOutputView(
+                    &tex,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut view),
+                ) {
+                    Ok(()) => ring.push((tex, view.unwrap())),
+                    Err(e) => {
+                        log::debug!("CreateVideoProcessorOutputView failed for BindFlags=0x{bind_flags:X}: {e}");
+                        last_out_err =
+                            anyhow!("CreateVideoProcessorOutputView (bind=0x{bind_flags:X}): {e}");
+                        ok = false;
+                        break;
+                    }
                 }
             }
+            if ok && ring.len() == NV12_RING_LEN {
+                log::info!(
+                    "CreateVideoProcessorOutputView succeeded with BindFlags=0x{bind_flags:X} ({NV12_RING_LEN}-slot NV12 ring)"
+                );
+                nv12_ring = Some(ring);
+                break;
+            }
         }
-        let (nv12_tex, nv12_output_view) = nv12_pair.ok_or(last_out_err)?;
+        let nv12_ring = nv12_ring.ok_or(last_out_err)?;
 
         Ok(Self {
             video_context,
@@ -322,18 +335,22 @@ impl GpuBgraToNv12 {
             gdi_cursor_tex,
             bgra_copy,
             bgra_input_view,
-            nv12_tex,
-            nv12_output_view,
+            nv12_ring,
+            nv12_index: 0,
             desktop_left,
             desktop_top,
         })
+    }
+
+    fn current_nv12_tex(&self) -> &ID3D11Texture2D {
+        &self.nv12_ring[self.nv12_index].0
     }
 
     unsafe fn update_raw_desktop(&self, context: &ID3D11DeviceContext, src_bgra: &ID3D11Texture2D) {
         context.CopyResource(&self.raw_desktop_bgra, src_bgra);
     }
 
-    unsafe fn composite_cursor_and_convert(&self, context: &ID3D11DeviceContext) -> Result<()> {
+    unsafe fn composite_cursor_and_convert(&mut self, context: &ID3D11DeviceContext) -> Result<()> {
         if let Some(gdi_tex) = &self.gdi_cursor_tex {
             context.CopyResource(gdi_tex, &self.raw_desktop_bgra);
             let mut ci = CURSORINFO {
@@ -381,6 +398,7 @@ impl GpuBgraToNv12 {
             context.CopyResource(&self.bgra_copy, &self.raw_desktop_bgra);
         }
 
+        self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
@@ -389,12 +407,14 @@ impl GpuBgraToNv12 {
         let mut streams = [stream];
         let res = self.video_context.VideoProcessorBlt(
             &self.processor,
-            &self.nv12_output_view,
+            &self.nv12_ring[self.nv12_index].1,
             0,
             &streams,
         );
         let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
-        res.context("VideoProcessorBlt")
+        res.context("VideoProcessorBlt")?;
+        context.Flush();
+        Ok(())
     }
 }
 
@@ -1091,7 +1111,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
 
             let width = 2560u32;
             let height = 1600u32;
-            let converter = GpuBgraToNv12::new(&device, &context, width, height, 0, 0)?;
+            let mut converter = GpuBgraToNv12::new(&device, &context, width, height, 0, 0)?;
 
             let src_bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -1135,7 +1155,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                 converter.composite_cursor_and_convert(&context)?;
                 let pkts = encoder.encode_surface(
                     &context,
-                    &converter.nv12_tex,
+                    converter.current_nv12_tex(),
                     i * 166_666,
                     166_666,
                     i == 0 || i == 15,
@@ -1318,6 +1338,16 @@ pub fn run_win_video_pipeline(
                     last_bitrate = cur_bitrate;
                 }
 
+                // Pace BEFORE capturing so high-refresh DWM animations (Start Menu / Alt+Tab)
+                // always deliver the freshest frame right on the target cadence without
+                // overwriting in-flight GPU surfaces or encoding stale frames.
+                if capture.has_frame && frame_id > 0 && !force_keyframe.load(Ordering::Relaxed) {
+                    let pre_elapsed = last_encode_at.elapsed();
+                    if pre_elapsed < frame_interval {
+                        std::thread::sleep(frame_interval - pre_elapsed);
+                    }
+                }
+
                 let wait_ms = frame_interval.as_millis().clamp(4, 33) as u32;
                 let updated = match capture.capture_nv12(wait_ms) {
                     Ok(u) => u,
@@ -1342,9 +1372,6 @@ pub fn run_win_video_pipeline(
                 if !should_encode {
                     continue;
                 }
-                if !kf_requested && frame_id > 0 && elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
-                }
 
                 let pts_us = started.elapsed().as_micros() as u64;
                 let pts_100ns = (pts_us * 10) as i64;
@@ -1352,7 +1379,7 @@ pub fn run_win_video_pipeline(
 
                 let encoded_list = match encoder.encode_surface(
                     &capture.context,
-                    &capture.converter.nv12_tex,
+                    capture.converter.current_nv12_tex(),
                     pts_100ns,
                     dur_100ns,
                     kf_requested || frame_id == 0,

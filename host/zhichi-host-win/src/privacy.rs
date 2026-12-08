@@ -25,14 +25,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, KillTimer, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClassNameW, GetClientRect, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect,
+    IsWindowVisible, KillTimer, PostThreadMessageW, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    LLKHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TranslateMessage, UnhookWindowsHookEx, GWL_EXSTYLE, GW_HWNDPREV, HHOOK, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNA,
+    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_PAINT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::input::{is_recent_remote_touch, ZHICHI_INPUT_EXTRA_INFO};
@@ -377,7 +379,7 @@ unsafe fn apply_privacy_state_on_thread(enable: bool) -> (bool, u8) {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(Some(hwnd), None, true);
-            SetTimer(Some(hwnd), TIMER_KEEP_TOPMOST, 500, None);
+            SetTimer(Some(hwnd), TIMER_KEEP_TOPMOST, 1500, None);
         }
 
         // Block physical local keyboard & mouse (remote injected events & Ctrl+P pass through)
@@ -472,6 +474,73 @@ unsafe extern "system" fn privacy_mouse_hook(code: i32, wparam: WPARAM, lparam: 
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// Detects Windows 11 shell / XAML Acrylic overlays (Start Menu, Notification Center,
+/// Alt+Tab switcher, Taskbar flyouts) that reside in higher DWM Z-order bands than
+/// normal desktop topmost windows. Fighting their Z-order with `SetWindowPos(HWND_TOPMOST)`
+/// causes severe DWM Acrylic recomposition flicker without being able to cover them.
+fn is_shell_overlay_window(hwnd: HWND) -> bool {
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(
+            cls.as_str(),
+            "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "MultitaskingViewFrame"
+                | "ForegroundStaging"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "NotifyIconOverflowWindow"
+                | "TaskListThumbnailWnd"
+                | "EdgeUiInputTopWndClass"
+                | "ImmersiveLauncher"
+                | "SearchPane"
+                | "LivePreview"
+                | "Windows.UI.Input.InputSite.WindowClass"
+                | "NarratorHelperWindow"
+        )
+    }
+}
+
+unsafe fn needs_topmost_raise(hwnd: HWND, own_windows: &[HWND]) -> bool {
+    let mut cur = hwnd;
+    for _ in 0..64 {
+        let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+            break;
+        };
+        if prev.0.is_null() {
+            break;
+        }
+        cur = prev;
+        if own_windows.contains(&prev) {
+            continue;
+        }
+        if !IsWindowVisible(prev).as_bool() {
+            continue;
+        }
+        let ex = GetWindowLongW(prev, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOPMOST.0) == 0 {
+            continue;
+        }
+        if is_shell_overlay_window(prev) {
+            continue;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(prev, &mut rc).is_ok()
+            && (rc.right - rc.left) > 4
+            && (rc.bottom - rc.top) > 4
+        {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe extern "system" fn privacy_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -482,15 +551,24 @@ unsafe extern "system" fn privacy_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
             if wparam.0 == TIMER_KEEP_TOPMOST {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
+                let should_raise = TLS_PRIVACY.with(|cell| {
+                    let borrow = cell.borrow();
+                    match borrow.as_ref() {
+                        Some(st) => needs_topmost_raise(hwnd, &st.windows),
+                        None => false,
+                    }
+                });
+                if should_raise {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW,
+                    );
+                }
             }
             LRESULT(0)
         }
