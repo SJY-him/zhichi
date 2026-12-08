@@ -17,9 +17,11 @@ final class VideoDecoder {
     private var consecutiveErrors: Int = 0
     private var needsSessionReset: Bool = false
     private var waitingForKeyframe: Bool = true
+    private var hasDecoded444Frame: Bool = false
 
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
     var onDecodeError: ((OSStatus) -> Void)?
+    var onUnsupported444: (() -> Void)?
 
     deinit {
         invalidate()
@@ -38,6 +40,7 @@ final class VideoDecoder {
         stateLock.lock()
         consecutiveErrors = 0
         needsSessionReset = false
+        hasDecoded444Frame = false
         stateLock.unlock()
         waitingForKeyframe = true
     }
@@ -71,7 +74,7 @@ final class VideoDecoder {
         for nalu in nalus {
             guard !nalu.isEmpty else { continue }
             switch codec {
-            case .h265:
+            case .h265, .h265_444:
                 let naluType = (nalu[0] >> 1) & 0x3F
                 switch naluType {
                 case 32: // VPS
@@ -201,6 +204,9 @@ final class VideoDecoder {
             }
             self.stateLock.lock()
             self.consecutiveErrors = 0
+            if codec == .h265_444 {
+                self.hasDecoded444Frame = true
+            }
             self.stateLock.unlock()
             self.onPixelBuffer?(pixelBuffer)
         }
@@ -210,14 +216,22 @@ final class VideoDecoder {
     }
 
     private func handleDecodeFailure(_ status: OSStatus) {
+        var trigger444Fallback = false
         stateLock.lock()
         consecutiveErrors += 1
         if consecutiveErrors >= 3 {
             consecutiveErrors = 0
             needsSessionReset = true
+            if currentCodec == .h265_444 && !hasDecoded444Frame {
+                trigger444Fallback = true
+            }
         }
         stateLock.unlock()
-        onDecodeError?(status)
+        if trigger444Fallback {
+            onUnsupported444?()
+        } else {
+            onDecodeError?(status)
+        }
     }
 
     private func rebuildSession(codec: ZhichiProto.VideoCodec) {
@@ -229,7 +243,7 @@ final class VideoDecoder {
         var newDesc: CMVideoFormatDescription?
         let status: OSStatus
         switch codec {
-        case .h265:
+        case .h265, .h265_444:
             guard let vps, let sps, let pps else { return }
             status = vps.withUnsafeBytes { vPtr in
                 sps.withUnsafeBytes { sPtr in
@@ -276,10 +290,16 @@ final class VideoDecoder {
         guard status == noErr, let newDesc else { return }
         formatDesc = newDesc
 
-        let pixelFormats: [OSType] = [
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-        ]
+        let pixelFormats: [OSType] = codec.is444
+            ? [
+                kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+                kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_32BGRA,
+            ]
+            : [
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ]
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormats,
             kCVPixelBufferMetalCompatibilityKey: true,
@@ -297,6 +317,8 @@ final class VideoDecoder {
             VTSessionSetProperty(newSession, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
             session = newSession
             waitingForKeyframe = true
+        } else if codec == .h265_444 {
+            onUnsupported444?()
         }
     }
 

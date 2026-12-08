@@ -133,6 +133,7 @@ unsafe fn handle_pipe_client(
         let snap = runtime.status_snapshot();
         let peer = snap.connected_peer.unwrap_or_default().replace('|', " ");
         let codec = match snap.active_codec {
+            Some(VideoCodec::H265_444) => "h265_444",
             Some(VideoCodec::H265) => "h265",
             Some(VideoCodec::H264) => "h264",
             None => "",
@@ -221,6 +222,7 @@ pub fn query_status() -> Option<WorkerRemoteSnapshot> {
         Some(parts[2].to_string())
     };
     let active_codec = match parts[3] {
+        "h265_444" => Some(VideoCodec::H265_444),
         "h265" => Some(VideoCodec::H265),
         "h264" => Some(VideoCodec::H264),
         _ => None,

@@ -16,14 +16,15 @@ struct FragmentUniforms {
     var uvScale: Float
     var colorSpace: UInt32
     var sharpness: Float
-    var _pad: Float = 0
+    var chromaShiftX: Float
 }
 
-/// Zero-copy Metal NV12 renderer consuming `CVPixelBuffer`s directly from VideoToolbox.
+/// Zero-copy Metal YUV (4:4:4 & 4:2:0) + BGRA renderer consuming `CVPixelBuffer`s directly from VideoToolbox.
 final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let pipelineState: MTLRenderPipelineState
+    private let pipelineStateYUV: MTLRenderPipelineState
+    private let pipelineStateBGRA: MTLRenderPipelineState
     private var textureCache: CVMetalTextureCache?
 
     private let lock = NSLock()
@@ -41,22 +42,30 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
               let queue = dev.makeCommandQueue(),
               let lib = dev.makeDefaultLibrary(),
               let vfn = lib.makeFunction(name: "zhichiVertex"),
-              let ffn = lib.makeFunction(name: "zhichiFragmentNV12") else {
+              let ffnYuv = lib.makeFunction(name: "zhichiFragmentNV12"),
+              let ffnBgra = lib.makeFunction(name: "zhichiFragmentBGRA") else {
             return nil
         }
 
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vfn
-        desc.fragmentFunction = ffn
-        desc.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
+        let yuvDesc = MTLRenderPipelineDescriptor()
+        yuvDesc.vertexFunction = vfn
+        yuvDesc.fragmentFunction = ffnYuv
+        yuvDesc.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
 
-        guard let pipeline = try? dev.makeRenderPipelineState(descriptor: desc) else {
+        let bgraDesc = MTLRenderPipelineDescriptor()
+        bgraDesc.vertexFunction = vfn
+        bgraDesc.fragmentFunction = ffnBgra
+        bgraDesc.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
+
+        guard let pipelineYuv = try? dev.makeRenderPipelineState(descriptor: yuvDesc),
+              let pipelineBgra = try? dev.makeRenderPipelineState(descriptor: bgraDesc) else {
             return nil
         }
 
         self.device = dev
         self.commandQueue = queue
-        self.pipelineState = pipeline
+        self.pipelineStateYUV = pipelineYuv
+        self.pipelineStateBGRA = pipelineBgra
         super.init()
 
         mtkView.device = dev
@@ -149,20 +158,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
-        var yCvTex: CVMetalTexture?
-        var uvCvTex: CVMetalTexture?
-        let s1 = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, .r8Unorm, w, h, 0, &yCvTex
-        )
-        let s2 = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, pb, nil, .rg8Unorm, w / 2, h / 2, 1, &uvCvTex
-        )
-        guard s1 == kCVReturnSuccess, s2 == kCVReturnSuccess,
-              let yTex = yCvTex.flatMap({ CVMetalTextureGetTexture($0) }),
-              let uvTex = uvCvTex.flatMap({ CVMetalTextureGetTexture($0) }) else {
-            enc.endEncoding()
-            return
-        }
+        let planeCount = CVPixelBufferGetPlaneCount(pb)
 
         let vw = max(1.0, view.bounds.width)
         let vh = max(1.0, view.bounds.height)
@@ -174,28 +170,79 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let oy = Float((-panOffset.y * 2.0) / vh)
         var uniforms = RenderUniforms(scale: SIMD2<Float>(sx, sy), offset: SIMD2<Float>(ox, oy))
 
-        let pixelFormat = CVPixelBufferGetPixelFormatType(pb)
-        let isFullRange = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-        var colorSpace: UInt32 = 0 // BT.709 default
-        if let matrixRef = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil),
-           CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
-            colorSpace = 1 // BT.601
-        }
-        var fragUniforms = FragmentUniforms(
-            texelSize: SIMD2<Float>(1.0 / Float(max(1, w)), 1.0 / Float(max(1, h))),
-            yOffset: isFullRange ? 0.0 : (16.0 / 255.0),
-            yScale: isFullRange ? 1.0 : (255.0 / 219.0),
-            uvScale: isFullRange ? 1.0 : (255.0 / 224.0),
-            colorSpace: colorSpace,
-            sharpness: max(0.0, min(1.0, sharpness))
-        )
+        if planeCount >= 2 {
+            let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
+            let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
+            let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+            let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+            var yCvTex: CVMetalTexture?
+            var uvCvTex: CVMetalTexture?
+            let s1 = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, cache, pb, nil, .r8Unorm, yW, yH, 0, &yCvTex
+            )
+            let s2 = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, cache, pb, nil, .rg8Unorm, uvW, uvH, 1, &uvCvTex
+            )
+            guard s1 == kCVReturnSuccess, s2 == kCVReturnSuccess,
+                  let yTex = yCvTex.flatMap({ CVMetalTextureGetTexture($0) }),
+                  let uvTex = uvCvTex.flatMap({ CVMetalTextureGetTexture($0) }) else {
+                enc.endEncoding()
+                return
+            }
 
-        enc.setRenderPipelineState(pipelineState)
-        enc.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-        enc.setFragmentBytes(&fragUniforms, length: MemoryLayout<FragmentUniforms>.stride, index: 0)
-        enc.setFragmentTexture(yTex, index: 0)
-        enc.setFragmentTexture(uvTex, index: 1)
-        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let pixelFormat = CVPixelBufferGetPixelFormatType(pb)
+            let isFullRange = (
+                pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                || pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+            )
+            var colorSpace: UInt32 = 0 // BT.709 default
+            if let matrixRef = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil),
+               CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
+                colorSpace = 1 // BT.601
+            }
+            // 4:4:4 has uvW == yW (zero chroma offset); 4:2:0 LEFT-sited needs +0.5 luma texel offset.
+            let chromaShiftX: Float = (uvW < yW) ? (0.5 / Float(max(1, yW))) : 0.0
+            var fragUniforms = FragmentUniforms(
+                texelSize: SIMD2<Float>(1.0 / Float(max(1, yW)), 1.0 / Float(max(1, yH))),
+                yOffset: isFullRange ? 0.0 : (16.0 / 255.0),
+                yScale: isFullRange ? 1.0 : (255.0 / 219.0),
+                uvScale: isFullRange ? 1.0 : (255.0 / 224.0),
+                colorSpace: colorSpace,
+                sharpness: max(0.0, min(1.0, sharpness)),
+                chromaShiftX: chromaShiftX
+            )
+
+            enc.setRenderPipelineState(pipelineStateYUV)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&fragUniforms, length: MemoryLayout<FragmentUniforms>.stride, index: 0)
+            enc.setFragmentTexture(yTex, index: 0)
+            enc.setFragmentTexture(uvTex, index: 1)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        } else {
+            var bgraCvTex: CVMetalTexture?
+            let s0 = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, w, h, 0, &bgraCvTex
+            )
+            guard s0 == kCVReturnSuccess,
+                  let bgraTex = bgraCvTex.flatMap({ CVMetalTextureGetTexture($0) }) else {
+                enc.endEncoding()
+                return
+            }
+            var fragUniforms = FragmentUniforms(
+                texelSize: SIMD2<Float>(1.0 / Float(max(1, w)), 1.0 / Float(max(1, h))),
+                yOffset: 0.0,
+                yScale: 1.0,
+                uvScale: 1.0,
+                colorSpace: 0,
+                sharpness: max(0.0, min(1.0, sharpness)),
+                chromaShiftX: 0.0
+            )
+            enc.setRenderPipelineState(pipelineStateBGRA)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&fragUniforms, length: MemoryLayout<FragmentUniforms>.stride, index: 0)
+            enc.setFragmentTexture(bgraTex, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
         enc.endEncoding()
 
         cmdBuf.present(drawable)

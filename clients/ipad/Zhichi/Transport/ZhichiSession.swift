@@ -21,6 +21,7 @@ final class ZhichiSession: ObservableObject {
     @Published private(set) var hasReceivedFrame: Bool = false
     @Published private(set) var remoteSize: CGSize = CGSize(width: 2560, height: 1600)
     @Published private(set) var activeCodec: ZhichiProto.VideoCodec = .h265
+    @Published private(set) var is444Active: Bool = false
     @Published private(set) var useTcpVideo: Bool = false
     @Published private(set) var rttMs: Int = 0
     @Published private(set) var fps: Int = 0
@@ -66,6 +67,9 @@ final class ZhichiSession: ObservableObject {
     init() {
         decoder.onDecodeError = { [weak self] _ in
             self?.requestKeyFrame()
+        }
+        decoder.onUnsupported444 = { [weak self] in
+            self?.setChroma444(false)
         }
         observeClipboardNotifications()
     }
@@ -163,7 +167,7 @@ final class ZhichiSession: ObservableObject {
             self.cleanupConnections()
 
             self.hostProfile = cleanProfile
-            self.negotiatedCodec = cleanProfile.preferCodec
+            self.negotiatedCodec = cleanProfile.effectiveCodec
             self.totalFramesReceived = 0
             self.udpFramesReceived = 0
             self.framesThisSecond = 0
@@ -182,7 +186,8 @@ final class ZhichiSession: ObservableObject {
                 self.useTcpVideo = cleanProfile.preferTcpVideo
                 self.fps = 0
                 self.rttMs = 0
-                self.activeCodec = cleanProfile.preferCodec
+                self.activeCodec = cleanProfile.effectiveCodec
+                self.is444Active = cleanProfile.effectiveCodec.is444
             }
 
             let tcpOptions = NWProtocolTCP.Options()
@@ -296,10 +301,41 @@ final class ZhichiSession: ObservableObject {
         let clampedFps = UInt8(max(15, min(120, fps)))
         let clampedBr = UInt32(max(2, min(100, bitrateMbps))) * 1000
         queue.async { [weak self] in
-            self?.hostProfile?.targetFps = Int(clampedFps)
-            self?.hostProfile?.bitrateMbps = Int(clampedBr / 1000)
+            guard let self else { return }
+            self.hostProfile?.targetFps = Int(clampedFps)
+            self.hostProfile?.bitrateMbps = Int(clampedBr / 1000)
+            let codec = self.negotiatedCodec
+            let data = ControlMessage.videoControl(
+                action: .updateConfig,
+                codec: codec,
+                fps: clampedFps,
+                bitrateKbps: clampedBr
+            ).encodeFramed()
+            self.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
         }
-        send(.videoControl(action: .updateConfig, codec: activeCodec, fps: clampedFps, bitrateKbps: clampedBr))
+    }
+
+    func setChroma444(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let targetCodec: ZhichiProto.VideoCodec = enabled ? .h265_444 : .h265
+            self.hostProfile?.prefer444 = enabled
+            self.hostProfile?.preferCodec = targetCodec
+            self.negotiatedCodec = targetCodec
+            let fpsVal = UInt8(max(15, min(120, self.hostProfile?.targetFps ?? 60)))
+            let brVal = UInt32(max(2, min(100, self.hostProfile?.bitrateMbps ?? 20))) * 1000
+            DispatchQueue.main.async {
+                self.activeCodec = targetCodec
+                self.is444Active = enabled
+            }
+            let data = ControlMessage.videoControl(
+                action: .updateConfig,
+                codec: targetCodec,
+                fps: fpsVal,
+                bitrateKbps: brVal
+            ).encodeFramed()
+            self.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
+        }
     }
 
     func setTcpVideoMode(_ enabled: Bool) {
@@ -395,7 +431,7 @@ final class ZhichiSession: ObservableObject {
             send(.authResponse(
                 hmac: hmac,
                 clientUdpPort: 0,
-                preferCodec: profile.preferCodec,
+                preferCodec: profile.effectiveCodec,
                 targetFps: fpsVal,
                 bitrateKbps: brVal
             ))
@@ -413,6 +449,7 @@ final class ZhichiSession: ObservableObject {
             let wantTcp = hostProfile?.preferTcpVideo ?? false
             DispatchQueue.main.async {
                 self.activeCodec = codec
+                self.is444Active = codec.is444
                 self.remoteSize = CGSize(width: Int(w), height: Int(h))
                 self.useTcpVideo = wantTcp
                 self.state = .connected
@@ -441,6 +478,13 @@ final class ZhichiSession: ObservableObject {
             framesThisSecond += 1
             totalFramesReceived += 1
             lastFrameReceivedAt = Date()
+            if self.negotiatedCodec != codec {
+                self.negotiatedCodec = codec
+                DispatchQueue.main.async {
+                    self.activeCodec = codec
+                    self.is444Active = codec.is444
+                }
+            }
             decoder.decode(annexB: data, codec: codec)
 
         case let .audioFrame(_, codec, sampleRate, channels, _, data):
@@ -536,6 +580,13 @@ final class ZhichiSession: ObservableObject {
                     self.totalFramesReceived += 1
                     self.udpFramesReceived += 1
                     self.lastFrameReceivedAt = Date()
+                    if self.negotiatedCodec != frame.codec {
+                        self.negotiatedCodec = frame.codec
+                        DispatchQueue.main.async {
+                            self.activeCodec = frame.codec
+                            self.is444Active = frame.codec.is444
+                        }
+                    }
                     self.decoder.decode(annexB: frame.data, codec: frame.codec)
                 }
             }

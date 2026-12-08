@@ -41,7 +41,7 @@
 
 - `PROTOCOL_VERSION = 1`
 - `HostOs`: `1 = Windows`, `2 = macOS`
-- `VideoCodec`: `1 = H265 (HEVC)`, `2 = H264 (AVC)`
+- `VideoCodec`: `1 = H265 (HEVC)`, `2 = H264 (AVC)`, `3 = H265_444 (HEVC 4:4:4)`
 - `VideoFlags`: `bit0 = KeyFrame (IDR)`
 
 ## 2. 媒体通道包格式（UDP，单包 <= 1220 字节）

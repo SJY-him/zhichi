@@ -264,11 +264,13 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn display_size(&self) -> (u16, u16);
 
     /// Runs the capture + hardware encode loop until `stop` becomes true.
+    #[allow(clippy::too_many_arguments)]
     fn run_video_pipeline(
         &self,
         initial: VideoStreamConfig,
         stop: Arc<AtomicBool>,
         force_keyframe: Arc<AtomicBool>,
+        target_codec: Arc<AtomicU8>,
         target_fps: Arc<AtomicU8>,
         target_bitrate_kbps: Arc<AtomicU32>,
         on_packet: Box<dyn FnMut(EncodedVideoPacket) + Send>,
@@ -626,6 +628,7 @@ async fn handle_session<P: HostPlatform>(
     let force_keyframe = Arc::new(AtomicBool::new(true));
     *active_force_keyframe.lock().unwrap() = Some(force_keyframe.clone());
     let use_tcp_video = Arc::new(AtomicBool::new(false));
+    let atomic_codec = Arc::new(AtomicU8::new(prefer_codec as u8));
     let atomic_fps = Arc::new(AtomicU8::new(fps));
     let atomic_bitrate = Arc::new(AtomicU32::new(bitrate));
 
@@ -789,6 +792,7 @@ async fn handle_session<P: HostPlatform>(
         let tcp_video_flag = use_tcp_video.clone();
         let tx_tcp_v = tx_tcp_video.clone();
         let tx_udp_frame = tx_udp.clone();
+        let codec_ref = atomic_codec.clone();
         let fps_ref = atomic_fps.clone();
         let br_ref = atomic_bitrate.clone();
         let st_video = state.clone();
@@ -806,7 +810,12 @@ async fn handle_session<P: HostPlatform>(
                 let mut waiting_for_idr = false;
                 let mut last_backpressure_kf = Instant::now() - Duration::from_secs(1);
                 let st_cb = st_video.clone();
+                let mut last_reported_codec: Option<VideoCodec> = None;
                 let cb = Box::new(move |pkt: EncodedVideoPacket| {
+                    if last_reported_codec != Some(pkt.codec) {
+                        last_reported_codec = Some(pkt.codec);
+                        *st_cb.active_codec.lock().unwrap() = Some(pkt.codec);
+                    }
                     fps_window_frames += 1;
                     if fps_window_start.elapsed() >= Duration::from_secs(1) {
                         st_cb
@@ -889,6 +898,7 @@ async fn handle_session<P: HostPlatform>(
                     initial,
                     stop.clone(),
                     force_kf,
+                    codec_ref,
                     fps_ref,
                     br_ref,
                     cb,
@@ -936,14 +946,15 @@ async fn handle_session<P: HostPlatform>(
             }
             ControlMessage::VideoControl {
                 action,
+                codec,
                 fps,
                 bitrate_kbps,
-                ..
             } => match action {
                 VideoControlAction::RequestKeyFrame => {
                     force_keyframe.store(true, Ordering::Relaxed);
                 }
                 VideoControlAction::UpdateConfig => {
+                    atomic_codec.store(codec as u8, Ordering::Relaxed);
                     if fps > 0 {
                         atomic_fps.store(fps.clamp(15, 120), Ordering::Relaxed);
                     }

@@ -87,6 +87,10 @@ struct RemoteSessionView: View {
                                 Text("\(session.fps) FPS")
                                 Text("·").foregroundColor(palette.tertiaryText)
                                 Text("\(session.rttMs) ms")
+                                if session.is444Active {
+                                    Text("·").foregroundColor(palette.tertiaryText)
+                                    Text("4:4:4")
+                                }
                                 Text("·").foregroundColor(palette.tertiaryText)
                                 Text(session.useTcpVideo ? "TCP" : "UDP")
                             }
@@ -173,12 +177,13 @@ struct RemoteSessionView: View {
                         bitrateMbps: $bitrateMbps,
                         sharpness: $sharpness,
                         onResetCanvas: { resetTrigger += 1 },
-                        onPersistStreamConfig: { fps, br, tcp in
+                        onPersistStreamConfig: { fps, br, tcp, chroma444 in
                             hostStore.updateStreamSettings(
                                 id: profile.id,
                                 fps: fps,
                                 bitrateMbps: br,
-                                preferTcpVideo: tcp
+                                preferTcpVideo: tcp,
+                                prefer444: chroma444
                             )
                         }
                     )

@@ -457,11 +457,19 @@ impl GpuBgraToNv12 {
         &self.nv12_ring[self.nv12_index].0
     }
 
+    fn current_bgra_tex(&self) -> &ID3D11Texture2D {
+        &self.bgra_copy
+    }
+
     unsafe fn update_raw_desktop(&self, context: &ID3D11DeviceContext, src_bgra: &ID3D11Texture2D) {
         context.CopyResource(&self.raw_desktop_bgra, src_bgra);
     }
 
-    unsafe fn composite_cursor_and_convert(&mut self, context: &ID3D11DeviceContext) -> Result<()> {
+    unsafe fn composite_cursor_and_convert(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        need_nv12: bool,
+    ) -> Result<()> {
         if let Some(gdi_tex) = &self.gdi_cursor_tex {
             context.CopyResource(gdi_tex, &self.raw_desktop_bgra);
             let mut ci = CURSORINFO {
@@ -509,48 +517,53 @@ impl GpuBgraToNv12 {
             context.CopyResource(&self.bgra_copy, &self.raw_desktop_bgra);
         }
 
-        self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
-            ..Default::default()
-        };
-        let mut streams = [stream];
-        let res = self.video_context.VideoProcessorBlt(
-            &self.processor,
-            &self.nv12_ring[self.nv12_index].1,
-            0,
-            &streams,
-        );
-        let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
-        res.context("VideoProcessorBlt")?;
+        if need_nv12 {
+            self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
+            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
+                ..Default::default()
+            };
+            let mut streams = [stream];
+            let res = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                &self.nv12_ring[self.nv12_index].1,
+                0,
+                &streams,
+            );
+            let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
+            res.context("VideoProcessorBlt")?;
+        }
         context.Flush();
         Ok(())
     }
 
-    /// Direct GPU BGRA -> NV12 conversion for Windows Graphics Capture (where DWM already
-    /// composites the hardware cursor into `src_bgra`).
+    /// Direct GPU BGRA copy (+ optional NV12 conversion) for Windows Graphics Capture
+    /// (where DWM already composites the hardware cursor into `src_bgra`).
     unsafe fn convert_bgra_direct(
         &mut self,
         context: &ID3D11DeviceContext,
         src_bgra: &ID3D11Texture2D,
+        need_nv12: bool,
     ) -> Result<()> {
         context.CopyResource(&self.bgra_copy, src_bgra);
-        self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
-            ..Default::default()
-        };
-        let mut streams = [stream];
-        let res = self.video_context.VideoProcessorBlt(
-            &self.processor,
-            &self.nv12_ring[self.nv12_index].1,
-            0,
-            &streams,
-        );
-        let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
-        res.context("VideoProcessorBlt(direct)")?;
+        if need_nv12 {
+            self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
+            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_input_view.clone())),
+                ..Default::default()
+            };
+            let mut streams = [stream];
+            let res = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                &self.nv12_ring[self.nv12_index].1,
+                0,
+                &streams,
+            );
+            let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
+            res.context("VideoProcessorBlt(direct)")?;
+        }
         context.Flush();
         Ok(())
     }
@@ -726,7 +739,7 @@ impl WgcCapture {
         latest
     }
 
-    fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
+    fn capture_frame(&mut self, timeout_ms: u32, need_nv12: bool) -> Result<bool> {
         if self.closed.load(Ordering::Relaxed) {
             bail!("WGC capture item closed");
         }
@@ -770,7 +783,7 @@ impl WgcCapture {
                 surface.cast().context("cast IDirect3DDxgiInterfaceAccess")?;
             let src_tex: ID3D11Texture2D = access.GetInterface().context("GetInterface ID3D11Texture2D")?;
             self.converter
-                .convert_bgra_direct(&self.context, &src_tex)?;
+                .convert_bgra_direct(&self.context, &src_tex, need_nv12)?;
             self.has_frame = true;
             Ok(true)
         }
@@ -836,6 +849,13 @@ impl CaptureBackend {
         }
     }
 
+    fn current_bgra_tex(&self) -> &ID3D11Texture2D {
+        match self {
+            Self::Wgc(c) => c.converter.current_bgra_tex(),
+            Self::Dxgi(c) => c.converter.current_bgra_tex(),
+        }
+    }
+
     fn is_full_range(&self) -> bool {
         match self {
             Self::Wgc(c) => c.converter.is_full_range(),
@@ -843,10 +863,10 @@ impl CaptureBackend {
         }
     }
 
-    fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
+    fn capture_frame(&mut self, timeout_ms: u32, need_nv12: bool) -> Result<bool> {
         match self {
-            Self::Wgc(c) => c.capture_nv12(timeout_ms),
-            Self::Dxgi(c) => c.capture_nv12(timeout_ms),
+            Self::Wgc(c) => c.capture_frame(timeout_ms, need_nv12),
+            Self::Dxgi(c) => c.capture_frame(timeout_ms, need_nv12),
         }
     }
 }
@@ -939,9 +959,9 @@ impl DxgiCapture {
         }
     }
 
-    /// Acquires the next desktop/cursor frame and updates `converter.nv12_tex` in VRAM.
+    /// Acquires the next desktop/cursor frame and updates `bgra_copy` (+ optional NV12) in VRAM.
     /// Returns `Ok(true)` if desktop pixels or mouse cursor changed, `Ok(false)` on timeout.
-    fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
+    fn capture_frame(&mut self, timeout_ms: u32, need_nv12: bool) -> Result<bool> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
@@ -963,8 +983,11 @@ impl DxgiCapture {
                     let _ = self.duplication.ReleaseFrame();
 
                     if self.has_frame && (desktop_updated || mouse_updated) {
-                        if let Err(e) = self.converter.composite_cursor_and_convert(&self.context) {
-                            log::warn!("GPU cursor composite / NV12 convert error: {e:#}");
+                        if let Err(e) = self
+                            .converter
+                            .composite_cursor_and_convert(&self.context, need_nv12)
+                        {
+                            log::warn!("GPU cursor composite / convert error: {e:#}");
                             return Ok(false);
                         }
                         return Ok(true);
@@ -1005,8 +1028,9 @@ impl MfEncoder {
         full_range: bool,
     ) -> Result<Self> {
         // Prefer requested codec hardware encoder, fallback to H.264 hardware, then software.
+        // Note: MF MFTs operate on NV12 (4:2:0), so H265_444 gracefully degrades to H265 here.
         let candidates = match cfg.codec {
-            VideoCodec::H265 => [
+            VideoCodec::H265 | VideoCodec::H265_444 => [
                 (VideoCodec::H265, true),
                 (VideoCodec::H264, true),
                 (VideoCodec::H264, false),
@@ -1065,7 +1089,7 @@ impl MfEncoder {
     ) -> Result<Self> {
         unsafe {
             let subtype = match codec {
-                VideoCodec::H265 => MFVideoFormat_HEVC,
+                VideoCodec::H265 | VideoCodec::H265_444 => MFVideoFormat_HEVC,
                 VideoCodec::H264 => MFVideoFormat_H264,
             };
             let output_info = MFT_REGISTER_TYPE_INFO {
@@ -1739,7 +1763,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
             let src_bgra = src_bgra.unwrap();
 
             converter.update_raw_desktop(&context, &src_bgra);
-            converter.composite_cursor_and_convert(&context)?;
+            converter.composite_cursor_and_convert(&context, true)?;
 
             let mut encoder = MfEncoder::new(
                 &device,
@@ -1803,7 +1827,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
             let mut first_enc_ms = 0.0f64;
             for i in 0..60i64 {
                 let t0 = Instant::now();
-                converter.convert_bgra_direct(&context, &vram_frames[(i as usize) % vram_frames.len()])?;
+                converter.convert_bgra_direct(&context, &vram_frames[(i as usize) % vram_frames.len()], true)?;
                 let t1 = Instant::now();
                 let pkts = encoder.encode_surface(
                     &context,
@@ -1957,10 +1981,115 @@ fn wake_display_nudge() {
     }
 }
 
+enum VideoEncoder {
+    Nvenc(crate::nvenc::NvencEncoder),
+    Mf(MfEncoder),
+}
+
+impl VideoEncoder {
+    fn new(
+        capture_device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        cfg: VideoStreamConfig,
+        full_range: bool,
+    ) -> Result<Self> {
+        // 1. Prefer native NVIDIA NVENC (supports true HEVC 4:4:4 + Spatial AQ + ultra-low latency).
+        match crate::nvenc::NvencEncoder::new(
+            capture_device,
+            width,
+            height,
+            cfg.codec,
+            cfg.fps,
+            cfg.bitrate_kbps,
+        ) {
+            Ok(nv) => return Ok(Self::Nvenc(nv)),
+            Err(e) => {
+                log::info!("Native NVENC ({:?}) unavailable ({e:#}); trying fallback", cfg.codec);
+            }
+        }
+        // If 4:4:4 was requested on an older NVIDIA GPU without 4:4:4, try NVENC 4:2:0 first.
+        if cfg.codec == VideoCodec::H265_444 {
+            if let Ok(nv) = crate::nvenc::NvencEncoder::new(
+                capture_device,
+                width,
+                height,
+                VideoCodec::H265,
+                cfg.fps,
+                cfg.bitrate_kbps,
+            ) {
+                log::info!("NVENC fell back from HEVC 4:4:4 to HEVC 4:2:0");
+                return Ok(Self::Nvenc(nv));
+            }
+        }
+        // 2. Fallback to Windows Media Foundation hardware/software MFT (Intel QSV / AMD AMF / SW).
+        let mf = MfEncoder::new(capture_device, width, height, cfg, full_range)?;
+        Ok(Self::Mf(mf))
+    }
+
+    fn codec(&self) -> VideoCodec {
+        match self {
+            Self::Nvenc(nv) => nv.codec,
+            Self::Mf(mf) => mf.codec,
+        }
+    }
+
+    fn needs_nv12(&self) -> bool {
+        matches!(self, Self::Mf(_))
+    }
+
+    fn reconfigure(&self, fps: u8, bitrate_kbps: u32, fps_changed: bool) -> bool {
+        match self {
+            Self::Nvenc(nv) => nv.reconfigure(fps, bitrate_kbps),
+            Self::Mf(mf) => {
+                if fps_changed {
+                    false
+                } else {
+                    mf.update_bitrate(bitrate_kbps)
+                }
+            }
+        }
+    }
+
+    fn encode(
+        &mut self,
+        capture: &CaptureBackend,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        force_kf: bool,
+    ) -> Result<Vec<(Bytes, bool)>> {
+        match self {
+            Self::Nvenc(nv) => {
+                let (data, is_kf, _qp) = nv.encode_bgra(
+                    capture.context(),
+                    capture.current_bgra_tex(),
+                    pts_100ns,
+                    duration_100ns,
+                    force_kf,
+                )?;
+                if data.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![(data, is_kf)])
+                }
+            }
+            Self::Mf(mf) => mf.encode_surface(
+                capture.context(),
+                capture.current_nv12_tex(),
+                pts_100ns,
+                duration_100ns,
+                force_kf,
+            ),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_win_video_pipeline(
     initial: VideoStreamConfig,
     stop: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
+    target_codec: Arc<AtomicU8>,
     target_fps: Arc<AtomicU8>,
     target_bitrate_kbps: Arc<AtomicU32>,
     mut on_packet: Box<dyn FnMut(EncodedVideoPacket) + Send>,
@@ -1979,7 +2108,7 @@ pub fn run_win_video_pipeline(
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup")?;
 
         let result = (|| -> Result<()> {
-            let mut active_codec = initial.codec;
+            let mut last_requested_codec = initial.codec;
             let mut last_fps = initial.fps.clamp(15, 120);
             let mut last_bitrate = initial.bitrate_kbps.clamp(1_000, 100_000);
             let mut frame_id = 0u32;
@@ -1990,9 +2119,11 @@ pub fn run_win_video_pipeline(
             let mut wgc_unavailable = false;
 
             let mut capture_opt: Option<CaptureBackend> = None;
-            let mut encoder_opt: Option<MfEncoder> = None;
+            let mut encoder_opt: Option<VideoEncoder> = None;
 
             while !stop.load(Ordering::Relaxed) {
+                let req_codec = VideoCodec::try_from(target_codec.load(Ordering::Relaxed))
+                    .unwrap_or(last_requested_codec);
                 let fps = target_fps.load(Ordering::Relaxed).clamp(15, 120);
                 let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
                 let cur_bitrate = target_bitrate_kbps
@@ -2050,48 +2181,51 @@ pub fn run_win_video_pipeline(
                     }
                 }
 
-                // Lazily initialize / rebuild MF encoder independently without interrupting capture
+                // Lazily initialize / rebuild encoder independently without interrupting capture
                 if encoder_opt.is_none() {
                     let cap = capture_opt.as_ref().unwrap();
-                    match MfEncoder::new(
+                    match VideoEncoder::new(
                         cap.device(),
                         cap.width(),
                         cap.height(),
                         VideoStreamConfig {
-                            codec: active_codec,
+                            codec: req_codec,
                             fps,
                             bitrate_kbps: cur_bitrate,
                         },
                         cap.is_full_range(),
                     ) {
                         Ok(enc) => {
-                            active_codec = enc.codec;
+                            last_requested_codec = req_codec;
                             last_fps = fps;
                             last_bitrate = cur_bitrate;
                             encoder_opt = Some(enc);
                             force_keyframe.store(true, Ordering::Relaxed);
                         }
                         Err(e) => {
-                            log::warn!("MfEncoder init failed ({e:#}), retrying in 250ms...");
+                            log::warn!("VideoEncoder init failed ({e:#}), retrying in 250ms...");
                             std::thread::sleep(Duration::from_millis(250));
                             continue;
                         }
                     }
                 }
 
-                // Rebuild encoder cleanly when FPS changes so MFT rate controller's per-frame budget stays accurate.
-                if fps != last_fps {
-                    log::info!("Target FPS changed {last_fps} -> {fps}, rebuilding MF encoder");
+                if req_codec != last_requested_codec {
+                    log::info!("Requested codec changed {last_requested_codec:?} -> {req_codec:?}, rebuilding encoder");
+                    last_requested_codec = req_codec;
                     encoder_opt = None;
                     continue;
                 }
 
-                if cur_bitrate != last_bitrate {
-                    let updated_live = encoder_opt
+                let fps_changed = fps != last_fps;
+                let br_changed = cur_bitrate != last_bitrate;
+                if fps_changed || br_changed {
+                    let ok = encoder_opt
                         .as_ref()
-                        .is_some_and(|enc| enc.update_bitrate(cur_bitrate));
+                        .is_some_and(|enc| enc.reconfigure(fps, cur_bitrate, fps_changed));
+                    last_fps = fps;
                     last_bitrate = cur_bitrate;
-                    if !updated_live {
+                    if !ok {
                         encoder_opt = None;
                         continue;
                     }
@@ -2111,7 +2245,7 @@ pub fn run_win_video_pipeline(
                 }
 
                 let wait_ms = frame_interval.as_millis().clamp(4, 33) as u32;
-                let updated = match capture.capture_nv12(wait_ms) {
+                let updated = match capture.capture_frame(wait_ms, encoder.needs_nv12()) {
                     Ok(u) => u,
                     Err(e) => {
                         log::warn!("Capture lost ({e:#}), rebuilding capture+encoder...");
@@ -2139,9 +2273,8 @@ pub fn run_win_video_pipeline(
                 let pts_100ns = (pts_us * 10) as i64;
                 let dur_100ns = (frame_interval.as_micros() * 10) as i64;
 
-                let encoded_list = match encoder.encode_surface(
-                    capture.context(),
-                    capture.current_nv12_tex(),
+                let encoded_list = match encoder.encode(
+                    capture,
                     pts_100ns,
                     dur_100ns,
                     kf_requested || frame_id == 0,
@@ -2157,11 +2290,12 @@ pub fn run_win_video_pipeline(
                 };
                 last_encode_at = Instant::now();
 
+                let actual_codec = encoder.codec();
                 for (data, is_keyframe) in encoded_list {
                     frame_id = frame_id.wrapping_add(1);
                     on_packet(EncodedVideoPacket {
                         frame_id,
-                        codec: encoder.codec,
+                        codec: actual_codec,
                         is_keyframe,
                         pts_us,
                         data,

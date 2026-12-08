@@ -16,7 +16,7 @@ struct RemoteControlMenuView: View {
     @Binding var bitrateMbps: Int
     @Binding var sharpness: Double
     let onResetCanvas: () -> Void
-    let onPersistStreamConfig: (Int?, Int?, Bool?) -> Void
+    let onPersistStreamConfig: (Int?, Int?, Bool?, Bool?) -> Void
 
     @State private var selectedTab: Int = 0
     @State private var clipboardSentHint = false
@@ -201,12 +201,23 @@ struct RemoteControlMenuView: View {
         VStack(spacing: 12) {
             cardGroup {
                 toggleRow(
+                    "4:4:4 色彩",
+                    isOn: Binding(
+                        get: { session.is444Active },
+                        set: { enabled in
+                            session.setChroma444(enabled)
+                            onPersistStreamConfig(nil, nil, nil, enabled)
+                        }
+                    )
+                )
+                rowDivider
+                toggleRow(
                     "TCP 视频直传",
                     isOn: Binding(
                         get: { session.useTcpVideo },
                         set: { enabled in
                             session.setTcpVideoMode(enabled)
-                            onPersistStreamConfig(nil, nil, enabled)
+                            onPersistStreamConfig(nil, nil, enabled, nil)
                         }
                     )
                 )
@@ -222,7 +233,7 @@ struct RemoteControlMenuView: View {
                         Button {
                             targetFps = v
                             session.updateVideoConfig(fps: v, bitrateMbps: bitrateMbps)
-                            onPersistStreamConfig(v, nil, nil)
+                            onPersistStreamConfig(v, nil, nil, nil)
                         } label: {
                             Text("\(v)")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -253,7 +264,7 @@ struct RemoteControlMenuView: View {
                         Button {
                             bitrateMbps = mbps
                             session.updateVideoConfig(fps: targetFps, bitrateMbps: mbps)
-                            onPersistStreamConfig(nil, mbps, nil)
+                            onPersistStreamConfig(nil, mbps, nil, nil)
                         } label: {
                             Text("\(mbps)M")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))

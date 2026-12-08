@@ -6,6 +6,7 @@ mod gui;
 mod hid;
 mod input;
 mod ipc;
+mod nvenc;
 mod privacy;
 mod service;
 mod sysinfo;
@@ -60,6 +61,7 @@ impl HostPlatform for WindowsPlatform {
         initial: VideoStreamConfig,
         stop: Arc<AtomicBool>,
         force_keyframe: Arc<AtomicBool>,
+        target_codec: Arc<AtomicU8>,
         target_fps: Arc<AtomicU8>,
         target_bitrate_kbps: Arc<AtomicU32>,
         on_packet: Box<dyn FnMut(EncodedVideoPacket) + Send>,
@@ -68,6 +70,7 @@ impl HostPlatform for WindowsPlatform {
             initial,
             stop,
             force_keyframe,
+            target_codec,
             target_fps,
             target_bitrate_kbps,
             on_packet,
@@ -224,8 +227,9 @@ fn run_video_self_test() -> Result<()> {
     log::info!("Running 2-second DXGI + Media Foundation hardware encode self-test...");
     let stop = Arc::new(AtomicBool::new(false));
     let force_kf = Arc::new(AtomicBool::new(true));
+    let codec = Arc::new(AtomicU8::new(VideoCodec::H265_444 as u8));
     let fps = Arc::new(AtomicU8::new(60));
-    let bitrate = Arc::new(AtomicU32::new(16_000));
+    let bitrate = Arc::new(AtomicU32::new(20_000));
 
     let stop_bg = stop.clone();
     std::thread::spawn(move || {
@@ -239,12 +243,13 @@ fn run_video_self_test() -> Result<()> {
 
     video::run_win_video_pipeline(
         VideoStreamConfig {
-            codec: VideoCodec::H265,
+            codec: VideoCodec::H265_444,
             fps: 60,
-            bitrate_kbps: 16_000,
+            bitrate_kbps: 20_000,
         },
         stop,
         force_kf,
+        codec,
         fps,
         bitrate,
         Box::new(move |pkt| {
@@ -352,6 +357,8 @@ fn main() -> Result<()> {
     let cli_mode = args.iter().any(|a| {
         a == "--self-test-video"
             || a == "--self-test-encoder"
+            || a == "--self-test-nvenc"
+            || a == "--self-test-nvenc-ayuv"
             || a == "--self-test-audio"
             || a == "--self-test-privacy"
             || a == "--self-test-service"
@@ -396,6 +403,22 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--self-test-encoder") {
         return video::run_encoder_only_self_test();
+    }
+    if args.iter().any(|a| a == "--self-test-nvenc") {
+        let dump = args
+            .iter()
+            .position(|a| a == "--dump")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from);
+        return nvenc::run_nvenc_self_test(dump.as_deref(), false);
+    }
+    if args.iter().any(|a| a == "--self-test-nvenc-ayuv") {
+        let dump = args
+            .iter()
+            .position(|a| a == "--dump")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from);
+        return nvenc::run_nvenc_self_test(dump.as_deref(), true);
     }
     if args.iter().any(|a| a == "--self-test-audio") {
         return audio::run_audio_self_test();

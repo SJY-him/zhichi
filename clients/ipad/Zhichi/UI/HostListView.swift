@@ -194,7 +194,7 @@ struct HostListView: View {
 
             // Compact spec badges
             HStack(spacing: 6) {
-                specPill(host.preferCodec.label)
+                specPill(host.effectiveCodec.label)
                 specPill("\(host.targetFps) FPS")
                 specPill("\(host.bitrateMbps)M")
                 specPill(host.preferTcpVideo ? "TCP" : "UDP")
@@ -291,6 +291,7 @@ private struct HostEditorSheet: View {
                         var copy = profile
                         copy.host = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
                         copy.port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 21980
+                        copy.prefer444 = copy.preferCodec.is444
                         onSave(copy)
                     }
                     .fontWeight(.semibold)

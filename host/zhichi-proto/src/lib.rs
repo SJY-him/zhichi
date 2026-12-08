@@ -35,9 +35,11 @@ impl TryFrom<u8> for HostOs {
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
 pub enum VideoCodec {
     H265 = 1,
     H264 = 2,
+    H265_444 = 3,
 }
 
 impl TryFrom<u8> for VideoCodec {
@@ -46,6 +48,7 @@ impl TryFrom<u8> for VideoCodec {
         match value {
             1 => Ok(Self::H265),
             2 => Ok(Self::H264),
+            3 => Ok(Self::H265_444),
             _ => bail!("unknown video codec: {value}"),
         }
     }

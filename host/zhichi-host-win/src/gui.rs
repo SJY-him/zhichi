@@ -936,6 +936,7 @@ impl AppState {
 
         let status_right = if is_connected {
             let codec_s = match snap.active_codec {
+                Some(VideoCodec::H265_444) => "H.265 4:4:4",
                 Some(VideoCodec::H265) => "H.265",
                 Some(VideoCodec::H264) => "H.264",
                 None => "H.265",

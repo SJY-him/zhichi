@@ -17,14 +17,18 @@ enum ZhichiProto {
     enum VideoCodec: UInt8, Codable, CaseIterable, Identifiable {
         case h265 = 1
         case h264 = 2
+        case h265_444 = 3
 
         var id: UInt8 { rawValue }
         var label: String {
             switch self {
             case .h265: return "H.265"
             case .h264: return "H.264"
+            case .h265_444: return "H.265 4:4:4"
             }
         }
+
+        var is444: Bool { self == .h265_444 }
     }
 
     enum AudioCodec: UInt8 {

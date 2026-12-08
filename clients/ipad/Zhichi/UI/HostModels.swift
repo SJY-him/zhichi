@@ -7,13 +7,14 @@ struct HostProfile: Identifiable, Codable, Equatable {
     var host: String
     var port: UInt16 = 21980
     var secret: String
-    var preferCodec: ZhichiProto.VideoCodec = .h265
+    var preferCodec: ZhichiProto.VideoCodec = .h265_444
     var targetFps: Int = 60
     var bitrateMbps: Int = 20
     var preferTcpVideo: Bool = false
+    var prefer444: Bool = true
 
     enum CodingKeys: String, CodingKey {
-        case id, name, host, port, secret, preferCodec, targetFps, bitrateMbps, preferTcpVideo
+        case id, name, host, port, secret, preferCodec, targetFps, bitrateMbps, preferTcpVideo, prefer444
     }
 
     init(
@@ -22,10 +23,11 @@ struct HostProfile: Identifiable, Codable, Equatable {
         host: String,
         port: UInt16 = 21980,
         secret: String,
-        preferCodec: ZhichiProto.VideoCodec = .h265,
+        preferCodec: ZhichiProto.VideoCodec = .h265_444,
         targetFps: Int = 60,
         bitrateMbps: Int = 20,
-        preferTcpVideo: Bool = false
+        preferTcpVideo: Bool = false,
+        prefer444: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -36,6 +38,7 @@ struct HostProfile: Identifiable, Codable, Equatable {
         self.targetFps = targetFps
         self.bitrateMbps = bitrateMbps
         self.preferTcpVideo = preferTcpVideo
+        self.prefer444 = prefer444
     }
 
     init(from decoder: Decoder) throws {
@@ -45,10 +48,18 @@ struct HostProfile: Identifiable, Codable, Equatable {
         host = try c.decode(String.self, forKey: .host)
         port = try c.decodeIfPresent(UInt16.self, forKey: .port) ?? 21980
         secret = try c.decodeIfPresent(String.self, forKey: .secret) ?? ""
-        preferCodec = try c.decodeIfPresent(ZhichiProto.VideoCodec.self, forKey: .preferCodec) ?? .h265
+        preferCodec = try c.decodeIfPresent(ZhichiProto.VideoCodec.self, forKey: .preferCodec) ?? .h265_444
         targetFps = try c.decodeIfPresent(Int.self, forKey: .targetFps) ?? 60
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 20
         preferTcpVideo = try c.decodeIfPresent(Bool.self, forKey: .preferTcpVideo) ?? false
+        prefer444 = try c.decodeIfPresent(Bool.self, forKey: .prefer444) ?? true
+    }
+
+    var effectiveCodec: ZhichiProto.VideoCodec {
+        if prefer444 {
+            return .h265_444
+        }
+        return preferCodec == .h265_444 ? .h265 : preferCodec
     }
 }
 
@@ -96,11 +107,21 @@ final class HostStore: ObservableObject {
         save()
     }
 
-    func updateStreamSettings(id: UUID, fps: Int? = nil, bitrateMbps: Int? = nil, preferTcpVideo: Bool? = nil) {
+    func updateStreamSettings(
+        id: UUID,
+        fps: Int? = nil,
+        bitrateMbps: Int? = nil,
+        preferTcpVideo: Bool? = nil,
+        prefer444: Bool? = nil
+    ) {
         guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
         if let fps { hosts[idx].targetFps = fps }
         if let bitrateMbps { hosts[idx].bitrateMbps = bitrateMbps }
         if let preferTcpVideo { hosts[idx].preferTcpVideo = preferTcpVideo }
+        if let prefer444 {
+            hosts[idx].prefer444 = prefer444
+            hosts[idx].preferCodec = prefer444 ? .h265_444 : .h265
+        }
         save()
     }
 }
