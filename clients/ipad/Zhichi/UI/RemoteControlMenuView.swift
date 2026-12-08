@@ -21,14 +21,19 @@ struct RemoteControlMenuView: View {
     @State private var selectedTab: Int = 0
     @State private var clipboardSentHint = false
 
+    private struct SharpnessOption: Identifiable {
+        let id: String
+        let value: Double
+    }
+
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
     private let fpsChoices = [30, 60, 90, 120]
     private let bitrateChoices = [10, 20, 35, 50, 80]
-    private let sharpnessChoices: [(String, Double)] = [
-        ("关", 0.0),
-        ("低", 0.30),
-        ("中", 0.55),
-        ("高", 0.85),
+    private let sharpnessChoices: [SharpnessOption] = [
+        SharpnessOption(id: "关", value: 0.0),
+        SharpnessOption(id: "低", value: 0.30),
+        SharpnessOption(id: "中", value: 0.55),
+        SharpnessOption(id: "高", value: 0.85),
     ]
 
     var body: some View {
@@ -274,12 +279,12 @@ struct RemoteControlMenuView: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(palette.secondaryText)
                 HStack(spacing: 6) {
-                    ForEach(sharpnessChoices, id: \.0) { label, value in
-                        let selected = abs(sharpness - value) < 0.05
+                    ForEach(sharpnessChoices) { opt in
+                        let selected = abs(sharpness - opt.value) < 0.05
                         Button {
-                            sharpness = value
+                            sharpness = opt.value
                         } label: {
-                            Text(label)
+                            Text(opt.id)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
                                 .frame(maxWidth: .infinity)

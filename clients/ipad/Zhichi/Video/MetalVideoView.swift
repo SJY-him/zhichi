@@ -177,7 +177,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pb)
         let isFullRange = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
         var colorSpace: UInt32 = 0 // BT.709 default
-        if let matrixRef = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil)?.takeRetainedValue(),
+        if let matrixRef = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil),
            CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
             colorSpace = 1 // BT.601
         }
