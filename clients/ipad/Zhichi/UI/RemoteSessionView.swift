@@ -18,6 +18,7 @@ struct RemoteSessionView: View {
     @AppStorage("zhichi.pref.canvasLocked") private var canvasLocked = false
     @AppStorage("zhichi.pref.mouseSpeed") private var mouseSpeed: Double = 2.2
     @AppStorage("zhichi.pref.scrollSpeed") private var scrollSpeed: Double = 2.5
+    @AppStorage("zhichi.pref.sharpness") private var sharpness: Double = 0.55
 
     @State private var showToolbar = true
     @State private var showNativeKeyboard = false
@@ -49,6 +50,7 @@ struct RemoteSessionView: View {
                     mouseSpeed: mouseSpeed,
                     scrollSpeed: scrollSpeed,
                     pointerLockEnabled: pointerLockAllowed,
+                    sharpness: sharpness,
                     keyboardVisible: showNativeKeyboard,
                     keyboardHeight: kbHeight,
                     resetTrigger: resetTrigger
@@ -169,6 +171,7 @@ struct RemoteSessionView: View {
                         scrollSpeed: $scrollSpeed,
                         targetFps: $targetFps,
                         bitrateMbps: $bitrateMbps,
+                        sharpness: $sharpness,
                         onResetCanvas: { resetTrigger += 1 },
                         onPersistStreamConfig: { fps, br, tcp in
                             hostStore.updateStreamSettings(

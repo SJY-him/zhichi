@@ -294,7 +294,11 @@ final class ZhichiSession: ObservableObject {
 
     func updateVideoConfig(fps: Int, bitrateMbps: Int) {
         let clampedFps = UInt8(max(15, min(120, fps)))
-        let clampedBr = UInt32(max(2, min(80, bitrateMbps))) * 1000
+        let clampedBr = UInt32(max(2, min(100, bitrateMbps))) * 1000
+        queue.async { [weak self] in
+            self?.hostProfile?.targetFps = Int(clampedFps)
+            self?.hostProfile?.bitrateMbps = Int(clampedBr / 1000)
+        }
         send(.videoControl(action: .updateConfig, codec: activeCodec, fps: clampedFps, bitrateKbps: clampedBr))
     }
 
@@ -383,7 +387,7 @@ final class ZhichiSession: ObservableObject {
             guard let profile = hostProfile else { return }
             let hmac = ZhichiProto.computeAuthHMAC(secret: profile.secret, nonce: nonce)
             let fpsVal = UInt8(max(15, min(120, profile.targetFps)))
-            let brVal = UInt32(max(2, min(80, profile.bitrateMbps))) * 1000
+            let brVal = UInt32(max(2, min(100, profile.bitrateMbps))) * 1000
             DispatchQueue.main.async {
                 self.hostOs = os
                 self.remoteSize = CGSize(width: Int(w), height: Int(h))

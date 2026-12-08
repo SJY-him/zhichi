@@ -14,20 +14,23 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorEnumerator1,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
@@ -68,19 +71,56 @@ use zhichi_proto::VideoCodec;
 
 // Exact Windows SDK codecapi.h GUIDs (ICodecAPI)
 const CODECAPI_AV_LOW_LATENCY_MODE: GUID =
-    GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+    GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee); // UINT32 (0/1)
 const CODECAPI_AV_ENC_COMMON_LOW_LATENCY: GUID =
-    GUID::from_u128(0x9d3ecd55_89e8_490a_970a_0c9548d5a56e);
+    GUID::from_u128(0x9d3ecd55_89e8_490a_970a_0c9548d5a56e); // BOOL
+const CODECAPI_AV_ENC_COMMON_REAL_TIME: GUID =
+    GUID::from_u128(0x143a0ff6_a131_43da_b81e_98fbb8ec378e); // BOOL
+const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f); // UINT32 (0=fastest..100=best)
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
-    GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+    GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345); // UINT32 (1)
 const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
-    GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+    GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52); // UINT32 (bps)
+const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: GUID =
+    GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465); // UINT32 (bps)
+const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: GUID =
+    GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd); // UINT32 (bytes)
 const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
-    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423); // UINT32 (0=CBR, 1=PeakVBR, 4=LowDelayVBR)
 const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID =
-    GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+    GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1); // UINT32
 const CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT: GUID =
-    GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
+    GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2); // UINT32
+const CODECAPI_AV_ENC_VIDEO_MIN_QP: GUID =
+    GUID::from_u128(0x0ee22c6a_a37c_4568_b5f1_9d4c2b3ab886); // UINT32
+const CODECAPI_AV_ENC_VIDEO_MAX_QP: GUID =
+    GUID::from_u128(0x3daf6f66_a6a7_45e0_a8e5_f2743f46a3a2); // UINT32
+const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
+    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8); // BOOL
+
+// Exact Windows SDK mfapi.h video color metadata GUIDs
+const MF_MT_VIDEO_CHROMA_SITING: GUID =
+    GUID::from_u128(0x65df2370_c773_4c33_aa64_843e068efb0c);
+const MF_MT_TRANSFER_FUNCTION: GUID =
+    GUID::from_u128(0x5fb0fce9_be5c_4935_a811_ec838f8eed93);
+const MF_MT_VIDEO_PRIMARIES: GUID =
+    GUID::from_u128(0xdbfbe4d7_0740_4ee0_8192_850ab0e21935);
+const MF_MT_YUV_MATRIX: GUID =
+    GUID::from_u128(0x3e23d450_2c75_4d25_a00e_b91670d12327);
+const MF_MT_VIDEO_NOMINAL_RANGE: GUID =
+    GUID::from_u128(0xc21b8ee5_b956_4071_8daf_325edf5cab11);
+
+const MF_VIDEO_TRANSFER_MATRIX_BT709: u32 = 1;
+const MF_VIDEO_PRIMARIES_BT709: u32 = 2;
+const MF_VIDEO_TRANS_FUNC_709: u32 = 5;
+const MF_NOMINAL_RANGE_0_255: u32 = 1;
+const MF_NOMINAL_RANGE_16_235: u32 = 2;
+const MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2: u32 = 5; // Horizontally_Cosited | Vertically_Aligned (Left)
+
+const RC_MODE_CBR: u32 = 0;
+const RC_MODE_PEAK_CONSTRAINED_VBR: u32 = 1;
+const RC_MODE_LOW_DELAY_VBR: u32 = 4;
 // mfobjects.h: METransformUnknown=600, METransformNeedInput=601, METransformHaveOutput=602
 const ME_TRANSFORM_NEED_INPUT: u32 = 601;
 const ME_TRANSFORM_HAVE_OUTPUT: u32 = 602;
@@ -118,6 +158,7 @@ struct GpuBgraToNv12 {
     nv12_index: usize,
     desktop_left: i32,
     desktop_top: i32,
+    full_range: bool,
 }
 
 impl GpuBgraToNv12 {
@@ -154,6 +195,60 @@ impl GpuBgraToNv12 {
         let processor = video_device
             .CreateVideoProcessor(&enumerator, 0)
             .context("CreateVideoProcessor")?;
+
+        // Disable driver-default video auto-processing (denoise / edge softening / film filters)
+        // which noticeably softens crisp game textures, HUD edges, and small text.
+        video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+        // Configure explicit BT.709 color conversion (prefer Full-Range 0-255, fallback Studio 16-235)
+        // so D3D11 output matches both encoder VUI metadata and iPad Metal shader reconstruction.
+        let mut full_range = false;
+        if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+            let supports_full = enumerator
+                .cast::<ID3D11VideoProcessorEnumerator1>()
+                .ok()
+                .and_then(|e1| {
+                    e1.CheckVideoProcessorFormatConversion(
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                        DXGI_FORMAT_NV12,
+                        DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+                    )
+                    .ok()
+                })
+                .map(|b| b.as_bool())
+                .unwrap_or(true);
+            let out_cs = if supports_full {
+                full_range = true;
+                DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+            } else {
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            };
+            vc1.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            vc1.VideoProcessorSetOutputColorSpace1(&processor, out_cs);
+            log::info!(
+                "D3D11 VideoProcessor ColorSpace1: BT.709 {} (auto-processing OFF)",
+                if full_range { "Full 0-255" } else { "Studio 16-235" }
+            );
+        } else {
+            // Legacy D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
+            // bit0: Usage(0=playback), bit1: RGB_Range(0=full), bit2: YCbCr_Matrix(1=BT.709),
+            // bit3: xvYCC(0), bits4..5: Nominal_Range (2 = 0_255, 1 = 16_235)
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (2 << 4),
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (2 << 4),
+            };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            full_range = true;
+            log::info!("D3D11 VideoProcessor legacy ColorSpace: BT.709 Full 0-255 (auto-processing OFF)");
+        }
 
         let bgra_flags = enumerator
             .CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -350,7 +445,12 @@ impl GpuBgraToNv12 {
             nv12_index: 0,
             desktop_left,
             desktop_top,
+            full_range,
         })
+    }
+
+    fn is_full_range(&self) -> bool {
+        self.full_range
     }
 
     fn current_nv12_tex(&self) -> &ID3D11Texture2D {
@@ -736,6 +836,13 @@ impl CaptureBackend {
         }
     }
 
+    fn is_full_range(&self) -> bool {
+        match self {
+            Self::Wgc(c) => c.converter.is_full_range(),
+            Self::Dxgi(c) => c.converter.is_full_range(),
+        }
+    }
+
     fn capture_nv12(&mut self, timeout_ms: u32) -> Result<bool> {
         match self {
             Self::Wgc(c) => c.capture_nv12(timeout_ms),
@@ -895,6 +1002,7 @@ impl MfEncoder {
         width: u32,
         height: u32,
         cfg: VideoStreamConfig,
+        full_range: bool,
     ) -> Result<Self> {
         // Prefer requested codec hardware encoder, fallback to H.264 hardware, then software.
         let candidates = match cfg.codec {
@@ -912,15 +1020,24 @@ impl MfEncoder {
 
         let mut last_err = anyhow!("no Media Foundation video encoder available");
         for (codec, hardware) in candidates {
-            match Self::try_create(device, width, height, codec, cfg.fps, cfg.bitrate_kbps, hardware)
-            {
+            match Self::try_create(
+                device,
+                width,
+                height,
+                codec,
+                cfg.fps,
+                cfg.bitrate_kbps,
+                hardware,
+                full_range,
+            ) {
                 Ok(enc) => {
                     log::info!(
-                        "Media Foundation encoder initialized: codec={codec:?} hardware={hardware} d3d={} async={} {width}x{height}@{}fps {}kbps",
+                        "Media Foundation encoder initialized: codec={codec:?} hardware={hardware} d3d={} async={} {width}x{height}@{}fps {}kbps range={}",
                         enc.uses_d3d_manager,
                         enc.event_gen.is_some(),
                         cfg.fps,
-                        cfg.bitrate_kbps
+                        cfg.bitrate_kbps,
+                        if full_range { "full" } else { "studio" }
                     );
                     return Ok(enc);
                 }
@@ -935,6 +1052,7 @@ impl MfEncoder {
         Err(last_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_create(
         device: &ID3D11Device,
         width: u32,
@@ -943,6 +1061,7 @@ impl MfEncoder {
         fps: u8,
         bitrate_kbps: u32,
         hardware: bool,
+        full_range: bool,
     ) -> Result<Self> {
         unsafe {
             let subtype = match codec {
@@ -998,6 +1117,7 @@ impl MfEncoder {
                     fps,
                     bitrate_kbps,
                     hardware,
+                    full_range,
                 ) {
                     Ok(enc) => {
                         log::info!("Selected MFT #{idx}: '{name}'");
@@ -1031,6 +1151,112 @@ impl MfEncoder {
         "<unknown>".to_string()
     }
 
+    unsafe fn calc_rate_params(bitrate_kbps: u32) -> (u32, u32, u32) {
+        let mean_bps = bitrate_kbps.saturating_mul(1000);
+        // Allow 1.35x short-term VBR bursts on rapid game camera turns while staying
+        // friendly to virtual TUN / TCP links (e.g. EasyTier).
+        let max_bps = mean_bps.saturating_mul(27).saturating_div(20).min(135_000_000);
+        // VBV buffer ~0.25s in BYTES (codecapi.h AVEncCommonBufferSize is in bytes):
+        // spacious enough to prevent single-frame QP collapse without giant startup bursts.
+        let vbv_bytes = (mean_bps / 32).max(192 * 1024);
+        (mean_bps, max_bps, vbv_bytes)
+    }
+
+    unsafe fn apply_codec_api_settings(
+        codec_api: &ICodecAPI,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u8,
+        bitrate_kbps: u32,
+        log_summary: bool,
+    ) {
+        let (mean_bps, max_bps, vbv_bytes) = Self::calc_rate_params(bitrate_kbps);
+
+        // AVLowLatencyMode takes DWORD/UINT32 (1 = enabled), AVEncCommonLowLatency takes BOOL.
+        let low_lat_u32 = VARIANT::from(1u32);
+        let r_ll_mode = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat_u32);
+        let low_lat_bool = VARIANT::from(true);
+        let r_ll_common = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_LOW_LATENCY, &low_lat_bool);
+        let r_realtime = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_REAL_TIME, &low_lat_bool);
+
+        let no_bframes = VARIANT::from(0u32);
+        let r_bframes = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT, &no_bframes);
+
+        // Prefer LowDelayVBR (4) -> PeakConstrainedVBR (1) -> CBR (0).
+        // Avoids strict single-frame CBR filler padding and QP spikes during rapid 3D camera movement.
+        let mut chosen_rc = "default";
+        for (mode, label) in [
+            (RC_MODE_LOW_DELAY_VBR, "LowDelayVBR"),
+            (RC_MODE_PEAK_CONSTRAINED_VBR, "PeakConstrainedVBR"),
+            (RC_MODE_CBR, "CBR"),
+        ] {
+            let v = VARIANT::from(mode);
+            if codec_api
+                .SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &v)
+                .is_ok()
+            {
+                chosen_rc = label;
+                break;
+            }
+        }
+
+        // Balance visual detail with real-time encode throughput (0=fastest..100=best quality).
+        // Balanced (50 -> Intel QSV TU4) yields noticeably cleaner textures than TU7 at 60fps;
+        // drop to 0 for high-refresh (>60fps) or >1600p so frame pacing stays locked.
+        let pixels = (width as u64) * (height as u64);
+        let qvs_val: u32 = if fps > 60 || pixels > 2560 * 1600 {
+            0
+        } else {
+            50
+        };
+        let qvs = VARIANT::from(qvs_val);
+        let r_qvs = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &qvs);
+
+        // Long GOP (~60s): avoids 2-second IDR bitrate spikes/breathing in games; loss recovery uses on-demand IDR.
+        let gop_frames = (fps as u32).saturating_mul(60).max(1800);
+        let gop_v = VARIANT::from(gop_frames);
+        let r_gop = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &gop_v);
+
+        let mean_v = VARIANT::from(mean_bps);
+        let r_mean = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &mean_v);
+        let max_v = VARIANT::from(max_bps);
+        let r_max = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &max_v);
+        let buf_v = VARIANT::from(vbv_bytes);
+        let r_buf = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, &buf_v);
+
+        // Soft QP guardrails prevent sudden heavy blur while allowing high detail on static/low-motion frames.
+        let min_qp = VARIANT::from(12u32);
+        let max_qp = VARIANT::from(38u32);
+        let r_min_qp = codec_api.SetValue(&CODECAPI_AV_ENC_VIDEO_MIN_QP, &min_qp);
+        let r_max_qp = codec_api.SetValue(&CODECAPI_AV_ENC_VIDEO_MAX_QP, &max_qp);
+
+        if codec == VideoCodec::H264 {
+            let cabac = VARIANT::from(true);
+            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_H264_CABAC_ENABLE, &cabac);
+        }
+
+        if log_summary {
+            log::info!(
+                "MFT ICodecAPI configured: rc={chosen_rc} mean={}kbps max={}kbps vbv={}KB gop={gop_frames} qvs={qvs_val}(ok={}) ll=(mode:{} common:{} rt:{}) b0={} qp=(min:{} max:{}) mean_ok={} max_ok={} buf_ok={} gop_ok={}",
+                mean_bps / 1000,
+                max_bps / 1000,
+                vbv_bytes / 1024,
+                r_qvs.is_ok(),
+                r_ll_mode.is_ok(),
+                r_ll_common.is_ok(),
+                r_realtime.is_ok(),
+                r_bframes.is_ok(),
+                r_min_qp.is_ok(),
+                r_max_qp.is_ok(),
+                r_mean.is_ok(),
+                r_max.is_ok(),
+                r_buf.is_ok(),
+                r_gop.is_ok(),
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn init_one_mft(
         device: &ID3D11Device,
@@ -1042,6 +1268,7 @@ impl MfEncoder {
         fps: u8,
         bitrate_kbps: u32,
         hardware: bool,
+        full_range: bool,
     ) -> Result<Self> {
         let transform: IMFTransform = activate
             .ActivateObject()
@@ -1083,45 +1310,76 @@ impl MfEncoder {
             }
         }
 
-        // Configure zero-reorder low-latency streaming via ICodecAPI
-        if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
-            let low_lat = VARIANT::from(true);
-            let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat);
-            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_LOW_LATENCY, &low_lat);
-            let no_bframes = VARIANT::from(0u32);
-            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_BPICTURE_COUNT, &no_bframes);
-            // Periodic IDR every ~2 seconds guarantees fast self-recovery on any packet drop
-            let gop_frames = VARIANT::from((fps as u32).saturating_mul(2).max(60));
-            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &gop_frames);
-            // 0 = CBR (consistent low-latency streaming)
-            let rc_cbr = VARIANT::from(0u32);
-            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &rc_cbr);
-            let br = VARIANT::from(bitrate_kbps.saturating_mul(1000));
-            let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &br);
+        // Pre-configure low-latency properties before media type negotiation (required by some MFTs).
+        let codec_api_opt = transform.cast::<ICodecAPI>().ok();
+        if let Some(ref codec_api) = codec_api_opt {
+            Self::apply_codec_api_settings(codec_api, codec, width, height, fps, bitrate_kbps, false);
         }
 
-        // Output media type (HEVC / H264 Annex-B)
-        let out_type = MFCreateMediaType().context("MFCreateMediaType output")?;
-        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-        out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
-        out_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?; // Progressive
-        out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
-        out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))?;
-        transform
-            .SetOutputType(0, &out_type, 0)
-            .context("SetOutputType")?;
+        let nominal_range = if full_range {
+            MF_NOMINAL_RANGE_0_255
+        } else {
+            MF_NOMINAL_RANGE_16_235
+        };
 
-        // Input media type (NV12)
-        let in_type = MFCreateMediaType().context("MFCreateMediaType input")?;
-        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
-        in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
-        in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))?;
-        transform
-            .SetInputType(0, &in_type, 0)
-            .context("SetInputType")?;
+        // Output media type (HEVC / H264 Annex-B) with BT.709 color VUI metadata (safe fallback if rejected).
+        let build_out_type = |with_color: bool| -> Result<_> {
+            let t = MFCreateMediaType().context("MFCreateMediaType output")?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?; // Progressive
+            t.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))?;
+            if with_color {
+                let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MF_VIDEO_TRANSFER_MATRIX_BT709);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MF_VIDEO_PRIMARIES_BT709);
+                let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MF_VIDEO_TRANS_FUNC_709);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2);
+            }
+            Ok(t)
+        };
+        let out_type_color = build_out_type(true)?;
+        if let Err(e) = transform.SetOutputType(0, &out_type_color, 0) {
+            log::debug!("SetOutputType with BT.709 color metadata rejected ({e}), retrying basic type");
+            let out_type_basic = build_out_type(false)?;
+            transform
+                .SetOutputType(0, &out_type_basic, 0)
+                .context("SetOutputType")?;
+        }
+
+        // Input media type (NV12) with matching BT.709 color metadata (safe fallback if rejected).
+        let build_in_type = |with_color: bool| -> Result<_> {
+            let t = MFCreateMediaType().context("MFCreateMediaType input")?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps as u32, 1))?;
+            if with_color {
+                let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MF_VIDEO_TRANSFER_MATRIX_BT709);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MF_VIDEO_PRIMARIES_BT709);
+                let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MF_VIDEO_TRANS_FUNC_709);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2);
+            }
+            Ok(t)
+        };
+        let in_type_color = build_in_type(true)?;
+        if let Err(e) = transform.SetInputType(0, &in_type_color, 0) {
+            log::debug!("SetInputType with BT.709 color metadata rejected ({e}), retrying basic type");
+            let in_type_basic = build_in_type(false)?;
+            transform
+                .SetInputType(0, &in_type_basic, 0)
+                .context("SetInputType")?;
+        }
+
+        // Re-apply ICodecAPI AFTER SetOutputType/SetInputType because many hardware MFTs
+        // (Intel QSV / NVIDIA / AMD) reset or only accept RC/Quality/VBV properties post-negotiation.
+        if let Some(ref codec_api) = codec_api_opt {
+            Self::apply_codec_api_settings(codec_api, codec, width, height, fps, bitrate_kbps, true);
+        }
 
         let out_info = transform
             .GetOutputStreamInfo(0)
@@ -1192,12 +1450,31 @@ impl MfEncoder {
         }
     }
 
-    fn update_bitrate(&self, bitrate_kbps: u32) {
+    fn update_bitrate(&self, bitrate_kbps: u32) -> bool {
         unsafe {
             if let Ok(codec_api) = self.transform.cast::<ICodecAPI>() {
-                let v = VARIANT::from(bitrate_kbps.saturating_mul(1000));
-                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v);
+                let (mean_bps, max_bps, vbv_bytes) = Self::calc_rate_params(bitrate_kbps);
+                let mean_v = VARIANT::from(mean_bps);
+                let ok = codec_api
+                    .SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &mean_v)
+                    .is_ok();
+                let max_v = VARIANT::from(max_bps);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &max_v);
+                let buf_v = VARIANT::from(vbv_bytes);
+                let _ = codec_api.SetValue(&CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, &buf_v);
+                if ok {
+                    log::info!(
+                        "Updated encoder bitrate live -> mean={}kbps max={}kbps vbv={}KB",
+                        mean_bps / 1000,
+                        max_bps / 1000,
+                        vbv_bytes / 1024
+                    );
+                } else {
+                    log::warn!("Live bitrate update to {bitrate_kbps}kbps rejected by MFT, will rebuild encoder");
+                }
+                return ok;
             }
+            false
         }
     }
 
@@ -1407,6 +1684,7 @@ impl Drop for MfEncoder {
 /// Standalone hardware encoder self-test that does not require interactive DXGI desktop access.
 pub fn run_encoder_only_self_test() -> Result<()> {
     unsafe {
+        let _timer_guard = HighResTimerGuard::new();
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit_com = hr.is_ok();
         MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup")?;
@@ -1472,27 +1750,97 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                     fps: 60,
                     bitrate_kbps: 20_000,
                 },
+                converter.is_full_range(),
             )?;
+
+            // Pre-upload 4 smoothly panning textured BGRA surfaces to VRAM (4px pan/frame,
+            // realistic 3D camera motion) to benchmark true GPU VideoProcessor + hardware MFT latency.
+            let mut vram_frames = Vec::with_capacity(4);
+            let mut cpu_bgra = vec![0u8; (width * height * 4) as usize];
+            for variant in 0..4u32 {
+                let shift = variant * 4;
+                for y in 0..height {
+                    let row = (y * width * 4) as usize;
+                    let cy = y >> 5;
+                    for x in 0..width {
+                        let sx = x + shift;
+                        let cx = sx >> 5;
+                        let checker = ((cx ^ cy) & 1) as u8;
+                        let grad = ((sx >> 3) & 0x3F) as u8;
+                        let idx = row + (x * 4) as usize;
+                        cpu_bgra[idx] = if checker != 0 { 200u8.saturating_sub(grad) } else { 40 + grad };
+                        cpu_bgra[idx + 1] = ((sx >> 2) & 0xFF) as u8;
+                        cpu_bgra[idx + 2] = ((y >> 2) & 0xFF) as u8;
+                        cpu_bgra[idx + 3] = 255;
+                    }
+                }
+                let mut tex = None;
+                device
+                    .CreateTexture2D(&src_bgra_desc, None, Some(&mut tex))
+                    .context("CreateTexture2D synthetic BGRA variant")?;
+                let tex = tex.unwrap();
+                context.UpdateSubresource(
+                    &tex,
+                    0,
+                    None,
+                    cpu_bgra.as_ptr() as *const _,
+                    width * 4,
+                    0,
+                );
+                vram_frames.push(tex);
+            }
+            context.Flush();
 
             let mut total_frames = 0u32;
             let mut keyframes = 0u32;
             let mut total_bytes = 0usize;
-            for i in 0..30i64 {
-                converter.composite_cursor_and_convert(&context)?;
+            let mut max_p_bytes = 0usize;
+            let mut min_p_bytes = usize::MAX;
+            let mut pure_convert_us = 0u128;
+            let mut pure_encode_us = 0u128;
+            let mut steady_encode_us = 0u128;
+            let mut steady_count = 0u32;
+            let mut first_enc_ms = 0.0f64;
+            for i in 0..60i64 {
+                let t0 = Instant::now();
+                converter.convert_bgra_direct(&context, &vram_frames[(i as usize) % vram_frames.len()])?;
+                let t1 = Instant::now();
                 let pkts = encoder.encode_surface(
                     &context,
                     converter.current_nv12_tex(),
                     i * 166_666,
                     166_666,
-                    i == 0 || i == 15,
+                    i == 0 || i == 30,
                 )?;
+                let t2 = Instant::now();
+                pure_convert_us += (t1 - t0).as_micros();
+                let enc_us = (t2 - t1).as_micros();
+                pure_encode_us += enc_us;
+                if i == 0 {
+                    first_enc_ms = enc_us as f64 / 1000.0;
+                } else if i >= 5 {
+                    steady_encode_us += enc_us;
+                    steady_count += 1;
+                }
                 for (data, is_kf) in pkts {
                     total_frames += 1;
                     if is_kf {
                         keyframes += 1;
+                    } else {
+                        max_p_bytes = max_p_bytes.max(data.len());
+                        min_p_bytes = min_p_bytes.min(data.len());
                     }
                     total_bytes += data.len();
-                    if total_frames <= 3 || is_kf {
+                    if total_frames == 1 {
+                        let head: Vec<String> =
+                            data.iter().take(128).map(|b| format!("{b:02X}")).collect();
+                        log::info!(
+                            "Encoded frame #1 (SPS/PPS header): codec={:?} kf={is_kf} bytes={} head={}",
+                            encoder.codec,
+                            data.len(),
+                            head.join(" ")
+                        );
+                    } else if total_frames <= 4 || is_kf {
                         let head: Vec<String> =
                             data.iter().take(24).map(|b| format!("{b:02X}")).collect();
                         log::info!(
@@ -1510,8 +1858,12 @@ pub fn run_encoder_only_self_test() -> Result<()> {
             if keyframes < 2 {
                 bail!("force_keyframe did not produce second IDR (keyframes={keyframes})");
             }
+            let avg_conv_ms = (pure_convert_us as f64 / 1000.0) / (total_frames as f64);
+            let avg_enc_ms = (pure_encode_us as f64 / 1000.0) / (total_frames as f64);
+            let steady_enc_ms = (steady_encode_us as f64 / 1000.0) / (steady_count.max(1) as f64);
+            let simulated_mbps = (total_bytes as f64 * 8.0) / (total_frames as f64 / 60.0) / 1_000_000.0;
             log::info!(
-                "Encoder-only self-test PASSED: codec={:?} frames={total_frames} keyframes={keyframes} bytes={total_bytes}",
+                "Encoder-only self-test PASSED: codec={:?} frames={total_frames} keyframes={keyframes} bytes={total_bytes} (~{simulated_mbps:.1} Mbps @60fps, P-frame min={min_p_bytes}B max={max_p_bytes}B, avg_convert={avg_conv_ms:.2}ms first_enc={first_enc_ms:.2}ms steady_enc={steady_enc_ms:.2}ms avg_enc={avg_enc_ms:.2}ms)",
                 encoder.codec
             );
             Ok(())
@@ -1531,6 +1883,31 @@ const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
 extern "system" {
     fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+struct HighResTimerGuard(bool);
+
+impl HighResTimerGuard {
+    fn new() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self(ok)
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
 }
 
 fn set_display_keep_awake(active: bool) {
@@ -1590,6 +1967,7 @@ pub fn run_win_video_pipeline(
 ) -> Result<()> {
     unsafe {
         set_display_keep_awake(true);
+        let _timer_guard = HighResTimerGuard::new();
         wake_display_nudge();
 
         let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
@@ -1602,7 +1980,8 @@ pub fn run_win_video_pipeline(
 
         let result = (|| -> Result<()> {
             let mut active_codec = initial.codec;
-            let mut last_bitrate = initial.bitrate_kbps;
+            let mut last_fps = initial.fps.clamp(15, 120);
+            let mut last_bitrate = initial.bitrate_kbps.clamp(1_000, 100_000);
             let mut frame_id = 0u32;
             let started = Instant::now();
             let mut last_encode_at = Instant::now() - Duration::from_secs(1);
@@ -1616,7 +1995,9 @@ pub fn run_win_video_pipeline(
             while !stop.load(Ordering::Relaxed) {
                 let fps = target_fps.load(Ordering::Relaxed).clamp(15, 120);
                 let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
-                let cur_bitrate = target_bitrate_kbps.load(Ordering::Relaxed).clamp(1_000, 80_000);
+                let cur_bitrate = target_bitrate_kbps
+                    .load(Ordering::Relaxed)
+                    .clamp(1_000, 100_000);
 
                 // Periodically check for Lock Screen / UAC desktop transitions so WGC yields
                 // cleanly to DXGI on `Winlogon` and resumes on `Default`.
@@ -1635,10 +2016,9 @@ pub fn run_win_video_pipeline(
                     }
                 }
 
-                // Lazily initialize or self-heal capture + MF encoder without ever killing the session
-                if capture_opt.is_none() || encoder_opt.is_none() {
+                // Lazily initialize capture first (only tear down capture when capture itself fails)
+                if capture_opt.is_none() {
                     encoder_opt = None;
-                    capture_opt = None;
                     crate::service::sync_thread_to_input_desktop();
                     let on_default = crate::service::active_input_desktop_is_default();
                     let cap_res = if on_default && !wgc_unavailable {
@@ -1655,30 +2035,8 @@ pub fn run_win_video_pipeline(
                     };
                     match cap_res {
                         Ok(cap) => {
-                            match MfEncoder::new(
-                                cap.device(),
-                                cap.width(),
-                                cap.height(),
-                                VideoStreamConfig {
-                                    codec: active_codec,
-                                    fps,
-                                    bitrate_kbps: cur_bitrate,
-                                },
-                            ) {
-                                Ok(enc) => {
-                                    active_codec = enc.codec;
-                                    last_bitrate = cur_bitrate;
-                                    capture_opt = Some(cap);
-                                    encoder_opt = Some(enc);
-                                    force_keyframe.store(true, Ordering::Relaxed);
-                                    last_wake_nudge = Instant::now() - Duration::from_millis(120);
-                                }
-                                Err(e) => {
-                                    log::warn!("MfEncoder init failed ({e:#}), retrying in 250ms...");
-                                    std::thread::sleep(Duration::from_millis(250));
-                                    continue;
-                                }
-                            }
+                            capture_opt = Some(cap);
+                            last_wake_nudge = Instant::now() - Duration::from_millis(120);
                         }
                         Err(e) => {
                             log::warn!("Capture init failed ({e:#}), retrying in 250ms...");
@@ -1692,13 +2050,55 @@ pub fn run_win_video_pipeline(
                     }
                 }
 
-                let capture = capture_opt.as_mut().unwrap();
-                let encoder = encoder_opt.as_mut().unwrap();
+                // Lazily initialize / rebuild MF encoder independently without interrupting capture
+                if encoder_opt.is_none() {
+                    let cap = capture_opt.as_ref().unwrap();
+                    match MfEncoder::new(
+                        cap.device(),
+                        cap.width(),
+                        cap.height(),
+                        VideoStreamConfig {
+                            codec: active_codec,
+                            fps,
+                            bitrate_kbps: cur_bitrate,
+                        },
+                        cap.is_full_range(),
+                    ) {
+                        Ok(enc) => {
+                            active_codec = enc.codec;
+                            last_fps = fps;
+                            last_bitrate = cur_bitrate;
+                            encoder_opt = Some(enc);
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            log::warn!("MfEncoder init failed ({e:#}), retrying in 250ms...");
+                            std::thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
+                    }
+                }
+
+                // Rebuild encoder cleanly when FPS changes so MFT rate controller's per-frame budget stays accurate.
+                if fps != last_fps {
+                    log::info!("Target FPS changed {last_fps} -> {fps}, rebuilding MF encoder");
+                    encoder_opt = None;
+                    continue;
+                }
 
                 if cur_bitrate != last_bitrate {
-                    encoder.update_bitrate(cur_bitrate);
+                    let updated_live = encoder_opt
+                        .as_ref()
+                        .is_some_and(|enc| enc.update_bitrate(cur_bitrate));
                     last_bitrate = cur_bitrate;
+                    if !updated_live {
+                        encoder_opt = None;
+                        continue;
+                    }
                 }
+
+                let capture = capture_opt.as_mut().unwrap();
+                let encoder = encoder_opt.as_mut().unwrap();
 
                 // Pace BEFORE capturing so high-refresh DWM animations (Start Menu / Alt+Tab)
                 // always deliver the freshest frame right on the target cadence without

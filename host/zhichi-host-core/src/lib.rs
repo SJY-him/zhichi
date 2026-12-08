@@ -180,7 +180,7 @@ impl HostRuntimeState {
         }
         if let Some(br_atom) = self.active_bitrate_override.lock().unwrap().as_ref() {
             br_atom.store(
-                updated.default_bitrate_kbps.clamp(1_000, 80_000),
+                updated.default_bitrate_kbps.clamp(1_000, 100_000),
                 Ordering::Relaxed,
             );
         }
@@ -201,7 +201,7 @@ impl HostRuntimeState {
         }
         if let Some(br_atom) = self.active_bitrate_override.lock().unwrap().as_ref() {
             br_atom.store(
-                loaded.default_bitrate_kbps.clamp(1_000, 80_000),
+                loaded.default_bitrate_kbps.clamp(1_000, 100_000),
                 Ordering::Relaxed,
             );
         }
@@ -366,6 +366,9 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
         }
         match UdpSocket::bind(&udp_addr).await {
             Ok(s) => {
+                let sock_ref = socket2::SockRef::from(&s);
+                let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
+                let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
                 udp_socket_opt = Some(Arc::new(s));
                 break;
             }
@@ -443,6 +446,11 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
         };
         let (stream, peer_addr) = accepted?;
         let _ = stream.set_nodelay(true);
+        {
+            let sock_ref = socket2::SockRef::from(&stream);
+            let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
+            let _ = sock_ref.set_recv_buffer_size(512 * 1024);
+        }
         log::info!("Incoming connection from {peer_addr}");
 
         let st = state.clone();
@@ -580,7 +588,7 @@ async fn handle_session<P: HostPlatform>(
     let bitrate = if bitrate_kbps == 0 {
         config.default_bitrate_kbps
     } else {
-        bitrate_kbps.clamp(1_000, 80_000)
+        bitrate_kbps.clamp(1_000, 100_000)
     };
 
     write_control_message(
@@ -609,8 +617,8 @@ async fn handle_session<P: HostPlatform>(
         });
     }
     let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(16);
-    let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(8);
-    let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(4);
+    let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(16);
+    let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(8);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(tokio::sync::Notify::new());
     *active_session_cancel.lock().unwrap() = Some((stop.clone(), stop_notify.clone()));
@@ -630,15 +638,21 @@ async fn handle_session<P: HostPlatform>(
     *state.active_force_kf.lock().unwrap() = Some(force_keyframe.clone());
 
     // Serialized UDP video sender task: prevents cross-frame datagram interleaving
-    // and applies gentle pacing on large keyframes over virtual TUN links (EasyTier).
+    // and paces large bursts over Wi-Fi / virtual TUN links (EasyTier) to avoid queue drops.
     let udp_sender_task = {
         let sock = udp_socket.clone();
         tokio::spawn(async move {
             while let Some((dst, datagrams)) = rx_udp.recv().await {
+                let total = datagrams.len();
+                let pace_large = total > 24;
                 for (idx, d) in datagrams.iter().enumerate() {
                     let _ = sock.send_to(d, dst).await;
-                    if idx > 0 && idx % 10 == 0 {
-                        tokio::task::yield_now().await;
+                    if idx > 0 && idx % 16 == 0 {
+                        if pace_large {
+                            tokio::time::sleep(Duration::from_micros(600)).await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
                     }
                 }
             }
@@ -790,6 +804,7 @@ async fn handle_session<P: HostPlatform>(
                 let mut fps_window_start = Instant::now();
                 let mut fps_window_frames = 0u32;
                 let mut waiting_for_idr = false;
+                let mut last_backpressure_kf = Instant::now() - Duration::from_secs(1);
                 let st_cb = st_video.clone();
                 let cb = Box::new(move |pkt: EncodedVideoPacket| {
                     fps_window_frames += 1;
@@ -816,7 +831,10 @@ async fn handle_session<P: HostPlatform>(
                     };
                     if let Some(dst) = peer_udp {
                         if waiting_for_idr {
-                            force_kf_cb.store(true, Ordering::Relaxed);
+                            if last_backpressure_kf.elapsed() >= Duration::from_millis(500) {
+                                last_backpressure_kf = Instant::now();
+                                force_kf_cb.store(true, Ordering::Relaxed);
+                            }
                             return;
                         }
                         let datagrams = zhichi_proto::packetize_udp_video_frame(
@@ -828,13 +846,21 @@ async fn handle_session<P: HostPlatform>(
                             &pkt.data,
                         );
                         if tx_udp_frame.try_send((dst, datagrams)).is_err() {
-                            force_kf_cb.store(true, Ordering::Relaxed);
+                            waiting_for_idr = true;
+                            if last_backpressure_kf.elapsed() >= Duration::from_millis(500) {
+                                last_backpressure_kf = Instant::now();
+                                force_kf_cb.store(true, Ordering::Relaxed);
+                            }
                         }
                     } else {
                         // On TCP backpressure, never feed broken P-frame chains to VideoToolbox:
-                        // drop until the next clean IDR keyframe arrives.
+                        // drop until the next clean IDR keyframe arrives, while throttling IDR
+                        // requests so backpressure never triggers an IDR storm.
                         if waiting_for_idr && !pkt.is_keyframe {
-                            force_kf_cb.store(true, Ordering::Relaxed);
+                            if last_backpressure_kf.elapsed() >= Duration::from_millis(500) {
+                                last_backpressure_kf = Instant::now();
+                                force_kf_cb.store(true, Ordering::Relaxed);
+                            }
                             return;
                         }
                         if pkt.is_keyframe {
@@ -851,7 +877,10 @@ async fn handle_session<P: HostPlatform>(
                             .is_err()
                         {
                             waiting_for_idr = true;
-                            force_kf_cb.store(true, Ordering::Relaxed);
+                            if last_backpressure_kf.elapsed() >= Duration::from_millis(500) {
+                                last_backpressure_kf = Instant::now();
+                                force_kf_cb.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 });
@@ -920,7 +949,7 @@ async fn handle_session<P: HostPlatform>(
                     }
                     if bitrate_kbps > 0 {
                         atomic_bitrate
-                            .store(bitrate_kbps.clamp(1_000, 80_000), Ordering::Relaxed);
+                            .store(bitrate_kbps.clamp(1_000, 100_000), Ordering::Relaxed);
                     }
                     force_keyframe.store(true, Ordering::Relaxed);
                 }

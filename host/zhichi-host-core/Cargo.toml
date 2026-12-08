@@ -9,6 +9,7 @@ bytes.workspace = true
 log.workspace = true
 rand.workspace = true
 serde.workspace = true
+socket2 = "0.5"
 tokio.workspace = true
 toml.workspace = true
 zhichi-proto = { path = "../zhichi-proto" }

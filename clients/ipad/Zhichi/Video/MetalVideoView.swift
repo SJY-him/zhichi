@@ -2,10 +2,21 @@ import CoreVideo
 import Metal
 import MetalKit
 import SwiftUI
+import UIKit
 
 struct RenderUniforms {
     var scale: SIMD2<Float>
     var offset: SIMD2<Float>
+}
+
+struct FragmentUniforms {
+    var texelSize: SIMD2<Float>
+    var yOffset: Float
+    var yScale: Float
+    var uvScale: Float
+    var colorSpace: UInt32
+    var sharpness: Float
+    var _pad: Float = 0
 }
 
 /// Zero-copy Metal NV12 renderer consuming `CVPixelBuffer`s directly from VideoToolbox.
@@ -22,6 +33,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     /// Canvas zoom & pan (in view points) for user zoom and keyboard avoidance.
     var zoomScale: CGFloat = 1.0
     var panOffset: CGPoint = .zero
+    /// Luma Contrast Adaptive Sharpening intensity (0.0 = off .. 1.0 = max).
+    var sharpness: Float = 0.55
 
     init?(mtkView: MTKView) {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -47,6 +60,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         super.init()
 
         mtkView.device = dev
+        mtkView.contentScaleFactor = UIScreen.main.nativeScale
         mtkView.framebufferOnly = true
         mtkView.isPaused = true
         mtkView.enableSetNeedsDisplay = true
@@ -160,8 +174,25 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let oy = Float((-panOffset.y * 2.0) / vh)
         var uniforms = RenderUniforms(scale: SIMD2<Float>(sx, sy), offset: SIMD2<Float>(ox, oy))
 
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pb)
+        let isFullRange = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        var colorSpace: UInt32 = 0 // BT.709 default
+        if let matrixRef = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil)?.takeRetainedValue(),
+           CFEqual(matrixRef, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
+            colorSpace = 1 // BT.601
+        }
+        var fragUniforms = FragmentUniforms(
+            texelSize: SIMD2<Float>(1.0 / Float(max(1, w)), 1.0 / Float(max(1, h))),
+            yOffset: isFullRange ? 0.0 : (16.0 / 255.0),
+            yScale: isFullRange ? 1.0 : (255.0 / 219.0),
+            uvScale: isFullRange ? 1.0 : (255.0 / 224.0),
+            colorSpace: colorSpace,
+            sharpness: max(0.0, min(1.0, sharpness))
+        )
+
         enc.setRenderPipelineState(pipelineState)
         enc.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&fragUniforms, length: MemoryLayout<FragmentUniforms>.stride, index: 0)
         enc.setFragmentTexture(yTex, index: 0)
         enc.setFragmentTexture(uvTex, index: 1)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)

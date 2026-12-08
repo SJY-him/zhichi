@@ -276,8 +276,12 @@ final class VideoDecoder {
         guard status == noErr, let newDesc else { return }
         formatDesc = newDesc
 
+        let pixelFormats: [OSType] = [
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ]
         let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferPixelFormatTypeKey: pixelFormats,
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
         var newSession: VTDecompressionSession?

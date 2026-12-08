@@ -14,6 +14,7 @@ struct RemoteControlMenuView: View {
     @Binding var scrollSpeed: Double
     @Binding var targetFps: Int
     @Binding var bitrateMbps: Int
+    @Binding var sharpness: Double
     let onResetCanvas: () -> Void
     let onPersistStreamConfig: (Int?, Int?, Bool?) -> Void
 
@@ -22,7 +23,13 @@ struct RemoteControlMenuView: View {
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
     private let fpsChoices = [30, 60, 90, 120]
-    private let bitrateChoices = [10, 20, 35, 50]
+    private let bitrateChoices = [10, 20, 35, 50, 80]
+    private let sharpnessChoices: [(String, Double)] = [
+        ("关", 0.0),
+        ("低", 0.30),
+        ("中", 0.55),
+        ("高", 0.85),
+    ]
 
     var body: some View {
         ZStack {
@@ -245,6 +252,35 @@ struct RemoteControlMenuView: View {
                         } label: {
                             Text("\(mbps)M")
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8.5)
+                                .background(selected ? palette.accentFill : palette.controlFill)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .background(palette.groupSurface)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 9) {
+                Text("锐化")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
+                HStack(spacing: 6) {
+                    ForEach(sharpnessChoices, id: \.0) { label, value in
+                        let selected = abs(sharpness - value) < 0.05
+                        Button {
+                            sharpness = value
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8.5)

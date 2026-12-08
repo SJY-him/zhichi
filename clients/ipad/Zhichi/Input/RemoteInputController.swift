@@ -31,6 +31,14 @@ final class RemoteCanvasViewController: UIViewController {
     var pointerLockEnabled: Bool = true {
         didSet { syncRootPointerLock() }
     }
+    var sharpness: Float = 0.55 {
+        didSet {
+            if abs(oldValue - sharpness) > 0.001 {
+                renderer?.sharpness = sharpness
+                mtkView.setNeedsDisplay()
+            }
+        }
+    }
 
     private var keyboardAvoidanceActive = false
     private var activeKeyboardHeight: CGFloat = 0
@@ -98,6 +106,7 @@ final class RemoteCanvasViewController: UIViewController {
         view.addSubview(mtkView)
 
         renderer = MetalVideoRenderer(mtkView: mtkView)
+        renderer?.sharpness = sharpness
         session.decoder.onPixelBuffer = { [weak self] pb in
             guard let self else { return }
             self.session.markFrameRendered()
@@ -111,6 +120,14 @@ final class RemoteCanvasViewController: UIViewController {
         bindExistingControllers()
         ZhichiPointerLockBridge.shared.onHardwareScroll = { [weak self] dx, dy in
             self?.handleUIKitHardwareScroll(dx: dx, dy: dy)
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let nativeScale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        if abs(mtkView.contentScaleFactor - nativeScale) > 0.01 {
+            mtkView.contentScaleFactor = nativeScale
         }
     }
 
@@ -778,6 +795,7 @@ struct RemoteCanvasRepresentable: UIViewControllerRepresentable {
     let mouseSpeed: Double
     let scrollSpeed: Double
     let pointerLockEnabled: Bool
+    let sharpness: Double
     let keyboardVisible: Bool
     let keyboardHeight: CGFloat
     let resetTrigger: Int
@@ -792,6 +810,7 @@ struct RemoteCanvasRepresentable: UIViewControllerRepresentable {
         uiViewController.mouseSpeed = mouseSpeed
         uiViewController.scrollSpeed = scrollSpeed
         uiViewController.pointerLockEnabled = pointerLockEnabled
+        uiViewController.sharpness = Float(sharpness)
 
         if context.coordinator.lastResetTrigger != resetTrigger {
             context.coordinator.lastResetTrigger = resetTrigger

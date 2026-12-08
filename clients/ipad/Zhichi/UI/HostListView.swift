@@ -276,7 +276,7 @@ private struct HostEditorSheet: View {
                         }
                     }
                     Stepper("帧率 \(profile.targetFps) FPS", value: $profile.targetFps, in: 30...120, step: 15)
-                    Stepper("码率 \(profile.bitrateMbps) Mbps", value: $profile.bitrateMbps, in: 4...60, step: 2)
+                    Stepper("码率 \(profile.bitrateMbps) Mbps", value: $profile.bitrateMbps, in: 4...100, step: 2)
                 }
             }
             .tint(palette.primaryText)
