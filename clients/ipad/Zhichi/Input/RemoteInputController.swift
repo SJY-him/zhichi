@@ -76,6 +76,7 @@ final class RemoteCanvasViewController: UIViewController {
     private var mouseMoveRemainderY: Double = 0
     private var scrollRemainderX: Double = 0
     private var scrollRemainderY: Double = 0
+    private var lastGCMouseScrollAt: TimeInterval = 0
     private var boundMice: [GCMouse] = []
     private var boundKeyboard: GCKeyboard?
 
@@ -108,16 +109,23 @@ final class RemoteCanvasViewController: UIViewController {
 
         observeGameControllers()
         bindExistingControllers()
+        ZhichiPointerLockBridge.shared.onHardwareScroll = { [weak self] dx, dy in
+            self?.handleUIKitHardwareScroll(dx: dx, dy: dy)
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        ZhichiPointerLockBridge.shared.onHardwareScroll = { [weak self] dx, dy in
+            self?.handleUIKitHardwareScroll(dx: dx, dy: dy)
+        }
         syncRootPointerLock()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         releaseAllActiveTouches()
+        ZhichiPointerLockBridge.shared.onHardwareScroll = nil
         ZhichiPointerLockBridge.shared.update(inSession: false, allowPointerLock: false, captureKeyboard: false)
     }
 
@@ -125,6 +133,7 @@ final class RemoteCanvasViewController: UIViewController {
         pendingCaretFallback?.cancel()
         mouseLongPressWork?.cancel()
         releaseAllActiveTouches()
+        ZhichiPointerLockBridge.shared.onHardwareScroll = nil
         ZhichiPointerLockBridge.shared.update(inSession: false, allowPointerLock: false, captureKeyboard: false)
         NotificationCenter.default.removeObserver(self)
         unbindMouse()
@@ -541,6 +550,7 @@ final class RemoteCanvasViewController: UIViewController {
     private func observeGameControllers() {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(onMouseConnected(_:)), name: .GCMouseDidConnect, object: nil)
+        nc.addObserver(self, selector: #selector(onMouseConnected(_:)), name: .GCMouseDidBecomeCurrent, object: nil)
         nc.addObserver(self, selector: #selector(onMouseDisconnected(_:)), name: .GCMouseDidDisconnect, object: nil)
         nc.addObserver(self, selector: #selector(onKeyboardConnected(_:)), name: .GCKeyboardDidConnect, object: nil)
         nc.addObserver(self, selector: #selector(onKeyboardDisconnected(_:)), name: .GCKeyboardDidDisconnect, object: nil)
@@ -610,6 +620,43 @@ final class RemoteCanvasViewController: UIViewController {
         }
     }
 
+    private func markGCMouseScrollActive() {
+        mouseDeltaLock.lock()
+        lastGCMouseScrollAt = ProcessInfo.processInfo.systemUptime
+        mouseDeltaLock.unlock()
+    }
+
+    private func handleUIKitHardwareScroll(dx: CGFloat, dy: CGFloat) {
+        guard pointerLockEnabled else { return }
+        mouseDeltaLock.lock()
+        let recentlyHandledByGC = (ProcessInfo.processInfo.systemUptime - lastGCMouseScrollAt) < 0.25
+        mouseDeltaLock.unlock()
+        if recentlyHandledByGC { return }
+
+        flushHardwareMouseDelta()
+        // UIKit scroll translation.y matches Windows WHEEL_DELTA sign (+ = up, - = down)
+        // and follows iPadOS Natural Scrolling; invert horizontal delta for Windows HWHEEL.
+        emitHardwareScroll(
+            deltaX: Double(-dx) * scrollSpeed * 2.0,
+            deltaY: Double(dy) * scrollSpeed * 2.0
+        )
+    }
+
+    private func emitHardwareScroll(deltaX: Double, deltaY: Double) {
+        scrollRemainderX += deltaX
+        scrollRemainderY += deltaY
+        let sx = Int(scrollRemainderX.rounded(.towardZero))
+        let sy = Int(scrollRemainderY.rounded(.towardZero))
+        scrollRemainderX -= Double(sx)
+        scrollRemainderY -= Double(sy)
+        if sx != 0 || sy != 0 {
+            session.send(.mouseWheel(
+                dx: Int16(max(-32000, min(32000, sx))),
+                dy: Int16(max(-32000, min(32000, sy)))
+            ))
+        }
+    }
+
     private func bindAllMice() {
         unbindMouse()
         var mice = GCMouse.mice()
@@ -670,23 +717,21 @@ final class RemoteCanvasViewController: UIViewController {
                     }
                 }
             }
-            input.scroll.valueChangedHandler = { [weak self] _, xVal, yVal in
-                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer else { return }
-                if xVal == 0 && yVal == 0 { return }
+            input.scroll.valueChangedHandler = nil
+            input.scroll.yAxis.valueChangedHandler = { [weak self] _, yVal in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer, yVal != 0 else { return }
+                self.markGCMouseScrollActive()
                 DispatchQueue.main.async {
                     self.flushHardwareMouseDelta()
-                    self.scrollRemainderX += Double(xVal) * self.scrollSpeed * 40.0
-                    self.scrollRemainderY += Double(yVal) * self.scrollSpeed * 40.0
-                    let sx = Int(self.scrollRemainderX.rounded(.towardZero))
-                    let sy = Int(self.scrollRemainderY.rounded(.towardZero))
-                    self.scrollRemainderX -= Double(sx)
-                    self.scrollRemainderY -= Double(sy)
-                    if sx != 0 || sy != 0 {
-                        self.session.send(.mouseWheel(
-                            dx: Int16(max(-32000, min(32000, sx))),
-                            dy: Int16(max(-32000, min(32000, sy)))
-                        ))
-                    }
+                    self.emitHardwareScroll(deltaX: 0, deltaY: Double(yVal) * self.scrollSpeed * 48.0)
+                }
+            }
+            input.scroll.xAxis.valueChangedHandler = { [weak self] _, xVal in
+                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer, xVal != 0 else { return }
+                self.markGCMouseScrollActive()
+                DispatchQueue.main.async {
+                    self.flushHardwareMouseDelta()
+                    self.emitHardwareScroll(deltaX: Double(xVal) * self.scrollSpeed * 48.0, deltaY: 0)
                 }
             }
         }
@@ -706,6 +751,8 @@ final class RemoteCanvasViewController: UIViewController {
             input.middleButton?.pressedChangedHandler = nil
             input.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
             input.scroll.valueChangedHandler = nil
+            input.scroll.xAxis.valueChangedHandler = nil
+            input.scroll.yAxis.valueChangedHandler = nil
         }
         boundMice.removeAll()
     }
