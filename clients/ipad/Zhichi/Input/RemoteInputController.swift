@@ -13,7 +13,7 @@ import UIKit
 /// NOTE: The real Windows cursor (including custom cursor themes, I-beam, hand, animated
 /// cursors, and automatic hide in 3D games) is composited directly by the Windows host
 /// into the video stream, so no fake local cursor arrow is ever drawn on iPad.
-final class RemoteCanvasViewController: UIViewController {
+final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDelegate {
     let session: ZhichiSession
     let mtkView = MTKView()
     private(set) var renderer: MetalVideoRenderer?
@@ -28,8 +28,14 @@ final class RemoteCanvasViewController: UIViewController {
     var canvasLocked: Bool = false
     var mouseSpeed: Double = 2.2
     var scrollSpeed: Double = 2.5
+    var reverseScroll: Bool = false
     var pointerLockEnabled: Bool = true {
-        didSet { syncRootPointerLock() }
+        didSet {
+            if oldValue != pointerLockEnabled {
+                updateHardwareScrollRecognizers()
+                syncRootPointerLock()
+            }
+        }
     }
     var sharpness: Float = 0.55 {
         didSet {
@@ -84,9 +90,40 @@ final class RemoteCanvasViewController: UIViewController {
     private var mouseMoveRemainderY: Double = 0
     private var scrollRemainderX: Double = 0
     private var scrollRemainderY: Double = 0
-    private var lastGCMouseScrollAt: TimeInterval = 0
+    private var lastDiscreteScrollTranslation: CGPoint = .zero
+    private var lastContinuousScrollTranslation: CGPoint = .zero
     private var boundMice: [GCMouse] = []
     private var boundKeyboard: GCKeyboard?
+
+    /// Discrete external mouse scroll wheel (notched wheel) captured via UIKit.
+    /// Matches Moonlight iOS / UTM: `maximumNumberOfTouches = 0` + `.indirectPointer`
+    /// works reliably under `prefersPointerLocked = true` where `GCMouseInput.scroll` drops ticks.
+    private lazy var discreteScrollRecognizer: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDiscreteScroll(_:)))
+        pan.minimumNumberOfTouches = 0
+        pan.maximumNumberOfTouches = 0
+        pan.allowedScrollTypesMask = .discrete
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        pan.cancelsTouchesInView = false
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.delegate = self
+        return pan
+    }()
+
+    /// Continuous scroll (Magic Trackpad, Magic Mouse, free-spin wheel) captured via UIKit.
+    private lazy var continuousScrollRecognizer: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleContinuousScroll(_:)))
+        pan.minimumNumberOfTouches = 0
+        pan.maximumNumberOfTouches = 0
+        pan.allowedScrollTypesMask = .continuous
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        pan.cancelsTouchesInView = false
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
+        pan.delegate = self
+        return pan
+    }()
 
     init(session: ZhichiSession) {
         self.session = session
@@ -118,9 +155,9 @@ final class RemoteCanvasViewController: UIViewController {
 
         observeGameControllers()
         bindExistingControllers()
-        ZhichiPointerLockBridge.shared.onHardwareScroll = { [weak self] dx, dy in
-            self?.handleUIKitHardwareScroll(dx: dx, dy: dy)
-        }
+        view.addGestureRecognizer(discreteScrollRecognizer)
+        view.addGestureRecognizer(continuousScrollRecognizer)
+        updateHardwareScrollRecognizers()
     }
 
     override func viewDidLayoutSubviews() {
@@ -133,16 +170,17 @@ final class RemoteCanvasViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        ZhichiPointerLockBridge.shared.onHardwareScroll = { [weak self] dx, dy in
-            self?.handleUIKitHardwareScroll(dx: dx, dy: dy)
-        }
+        updateHardwareScrollRecognizers()
         syncRootPointerLock()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         releaseAllActiveTouches()
-        ZhichiPointerLockBridge.shared.onHardwareScroll = nil
+        discreteScrollRecognizer.isEnabled = false
+        continuousScrollRecognizer.isEnabled = false
+        lastDiscreteScrollTranslation = .zero
+        lastContinuousScrollTranslation = .zero
         ZhichiPointerLockBridge.shared.update(inSession: false, allowPointerLock: false, captureKeyboard: false)
     }
 
@@ -150,11 +188,44 @@ final class RemoteCanvasViewController: UIViewController {
         pendingCaretFallback?.cancel()
         mouseLongPressWork?.cancel()
         releaseAllActiveTouches()
-        ZhichiPointerLockBridge.shared.onHardwareScroll = nil
         ZhichiPointerLockBridge.shared.update(inSession: false, allowPointerLock: false, captureKeyboard: false)
         NotificationCenter.default.removeObserver(self)
         unbindMouse()
         unbindKeyboard()
+    }
+
+    private func updateHardwareScrollRecognizers() {
+        if discreteScrollRecognizer.isEnabled != pointerLockEnabled {
+            discreteScrollRecognizer.isEnabled = pointerLockEnabled
+        }
+        if continuousScrollRecognizer.isEnabled != pointerLockEnabled {
+            continuousScrollRecognizer.isEnabled = pointerLockEnabled
+        }
+        if !pointerLockEnabled {
+            lastDiscreteScrollTranslation = .zero
+            lastContinuousScrollTranslation = .zero
+        }
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
     }
 
     private func syncRootPointerLock() {
@@ -637,26 +708,66 @@ final class RemoteCanvasViewController: UIViewController {
         }
     }
 
-    private func markGCMouseScrollActive() {
-        mouseDeltaLock.lock()
-        lastGCMouseScrollAt = ProcessInfo.processInfo.systemUptime
-        mouseDeltaLock.unlock()
+    @objc private func handleDiscreteScroll(_ gesture: UIPanGestureRecognizer) {
+        guard pointerLockEnabled else {
+            lastDiscreteScrollTranslation = .zero
+            return
+        }
+        switch gesture.state {
+        case .began, .changed, .ended:
+            let current = gesture.translation(in: view)
+            let dx = current.x - lastDiscreteScrollTranslation.x
+            let dy = current.y - lastDiscreteScrollTranslation.y
+            lastDiscreteScrollTranslation = (gesture.state == .ended) ? .zero : current
+
+            let dir = reverseScroll ? -1 : 1
+            // 120 = 1 standard Windows WHEEL_DELTA notch at default scrollSpeed (2.5x).
+            let step = max(24, Int((120.0 * (scrollSpeed / 2.5)).rounded()))
+
+            var sendX = 0
+            var sendY = 0
+            if abs(dy) > 0.001 {
+                sendY = (dy > 0 ? step : -step) * dir
+            }
+            if abs(dx) > 0.001 {
+                // Horizontal scroll translation is opposite to Windows HWHEEL (+ = right).
+                sendX = (dx < 0 ? step : -step) * dir
+            }
+            if sendX != 0 || sendY != 0 {
+                flushHardwareMouseDelta()
+                session.send(.mouseWheel(
+                    dx: Int16(max(-32000, min(32000, sendX))),
+                    dy: Int16(max(-32000, min(32000, sendY)))
+                ))
+            }
+        default:
+            lastDiscreteScrollTranslation = .zero
+        }
     }
 
-    private func handleUIKitHardwareScroll(dx: CGFloat, dy: CGFloat) {
-        guard pointerLockEnabled else { return }
-        mouseDeltaLock.lock()
-        let recentlyHandledByGC = (ProcessInfo.processInfo.systemUptime - lastGCMouseScrollAt) < 0.25
-        mouseDeltaLock.unlock()
-        if recentlyHandledByGC { return }
+    @objc private func handleContinuousScroll(_ gesture: UIPanGestureRecognizer) {
+        guard pointerLockEnabled else {
+            lastContinuousScrollTranslation = .zero
+            return
+        }
+        switch gesture.state {
+        case .began, .changed, .ended:
+            let current = gesture.translation(in: view)
+            let dx = current.x - lastContinuousScrollTranslation.x
+            let dy = current.y - lastContinuousScrollTranslation.y
+            lastContinuousScrollTranslation = (gesture.state == .ended) ? .zero : current
 
-        flushHardwareMouseDelta()
-        // UIKit scroll translation.y matches Windows WHEEL_DELTA sign (+ = up, - = down)
-        // and follows iPadOS Natural Scrolling; invert horizontal delta for Windows HWHEEL.
-        emitHardwareScroll(
-            deltaX: Double(-dx) * scrollSpeed * 2.0,
-            deltaY: Double(dy) * scrollSpeed * 2.0
-        )
+            if dx != 0 || dy != 0 {
+                let sign = reverseScroll ? -1.0 : 1.0
+                flushHardwareMouseDelta()
+                emitHardwareScroll(
+                    deltaX: Double(-dx) * scrollSpeed * 1.6 * sign,
+                    deltaY: Double(dy) * scrollSpeed * 1.6 * sign
+                )
+            }
+        default:
+            lastContinuousScrollTranslation = .zero
+        }
     }
 
     private func emitHardwareScroll(deltaX: Double, deltaY: Double) {
@@ -734,23 +845,12 @@ final class RemoteCanvasViewController: UIViewController {
                     }
                 }
             }
+            // On iPadOS, GCMouseInput.scroll drops discrete mouse wheel ticks, fails to repeat
+            // same-direction single ticks, and swaps axes on some OS versions. All external mouse
+            // wheel and trackpad scrolling is captured via UIKit discrete/continuous recognizers.
             input.scroll.valueChangedHandler = nil
-            input.scroll.yAxis.valueChangedHandler = { [weak self] _, yVal in
-                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer, yVal != 0 else { return }
-                self.markGCMouseScrollActive()
-                DispatchQueue.main.async {
-                    self.flushHardwareMouseDelta()
-                    self.emitHardwareScroll(deltaX: 0, deltaY: Double(yVal) * self.scrollSpeed * 48.0)
-                }
-            }
-            input.scroll.xAxis.valueChangedHandler = { [weak self] _, xVal in
-                guard let self, ZhichiPointerLockBridge.shared.shouldLockPointer, xVal != 0 else { return }
-                self.markGCMouseScrollActive()
-                DispatchQueue.main.async {
-                    self.flushHardwareMouseDelta()
-                    self.emitHardwareScroll(deltaX: Double(xVal) * self.scrollSpeed * 48.0, deltaY: 0)
-                }
-            }
+            input.scroll.xAxis.valueChangedHandler = nil
+            input.scroll.yAxis.valueChangedHandler = nil
         }
     }
 
@@ -794,6 +894,7 @@ struct RemoteCanvasRepresentable: UIViewControllerRepresentable {
     let canvasLocked: Bool
     let mouseSpeed: Double
     let scrollSpeed: Double
+    let reverseScroll: Bool
     let pointerLockEnabled: Bool
     let sharpness: Double
     let keyboardVisible: Bool
@@ -809,6 +910,7 @@ struct RemoteCanvasRepresentable: UIViewControllerRepresentable {
         uiViewController.canvasLocked = canvasLocked
         uiViewController.mouseSpeed = mouseSpeed
         uiViewController.scrollSpeed = scrollSpeed
+        uiViewController.reverseScroll = reverseScroll
         uiViewController.pointerLockEnabled = pointerLockEnabled
         uiViewController.sharpness = Float(sharpness)
 

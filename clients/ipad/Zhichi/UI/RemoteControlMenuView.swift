@@ -12,6 +12,7 @@ struct RemoteControlMenuView: View {
     @Binding var canvasLocked: Bool
     @Binding var mouseSpeed: Double
     @Binding var scrollSpeed: Double
+    @Binding var reverseScroll: Bool
     @Binding var targetFps: Int
     @Binding var bitrateMbps: Int
     @Binding var sharpness: Double
@@ -159,6 +160,18 @@ struct RemoteControlMenuView: View {
                 }
                 Slider(value: $scrollSpeed, in: 0.5...6.0, step: 0.1)
                     .tint(palette.accentFill)
+
+                Rectangle()
+                    .fill(palette.divider)
+                    .frame(height: 0.6)
+                    .padding(.vertical, 2)
+
+                Toggle(isOn: $reverseScroll) {
+                    Text("滚轮反向")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(palette.primaryText)
+                }
+                .tint(palette.toggleTint)
             }
             .padding(14)
             .background(palette.groupSurface)

@@ -116,6 +116,7 @@ final class GameKeymapRuntimeUIView: UIView {
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if event?.type == .scroll { return nil }
         guard !visibleControls.isEmpty else { return nil }
         return hitControl(at: point) != nil ? self : nil
     }

@@ -9,7 +9,6 @@ final class ZhichiPointerLockBridge {
     static let shared = ZhichiPointerLockBridge()
 
     weak var rootController: ZhichiRootHostingController?
-    var onHardwareScroll: ((CGFloat, CGFloat) -> Void)?
     private(set) var inRemoteSession: Bool = false
     private(set) var allowPointerLock: Bool = false
     private(set) var captureHardwareKeyboard: Bool = false
@@ -51,10 +50,6 @@ final class ZhichiPointerLockBridge {
         appActive && inRemoteSession && captureHardwareKeyboard && GCKeyboard.coalesced != nil
     }
 
-    var shouldCaptureHardwareScroll: Bool {
-        appActive && inRemoteSession && allowPointerLock
-    }
-
     func update(inSession: Bool, allowPointerLock: Bool, captureKeyboard: Bool) {
         DispatchQueue.main.async {
             self.inRemoteSession = inSession
@@ -71,56 +66,16 @@ final class ZhichiPointerLockBridge {
             vc.applySystemInputState(
                 inSession: self.inRemoteSession,
                 lockPointer: self.shouldLockPointer,
-                captureKeyboard: self.shouldCaptureKeyboard,
-                captureScroll: self.shouldCaptureHardwareScroll
+                captureKeyboard: self.shouldCaptureKeyboard
             )
         }
     }
 }
 
-final class ZhichiRootHostingController: UIHostingController<ZhichiRootView>, UIGestureRecognizerDelegate {
+final class ZhichiRootHostingController: UIHostingController<ZhichiRootView> {
     private var pointerLocked: Bool = false
     private var inSession: Bool = false
     private var captureKeyboard: Bool = false
-
-    /// Captures discrete external mouse wheel & trackpad scroll events via UIKit even under
-    /// `prefersPointerLocked = true` (fixes iPadOS versions/mice where `GCMouseInput.scroll` is silent).
-    private lazy var hardwareScrollRecognizer: UIPanGestureRecognizer = {
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleHardwareScroll(_:)))
-        pan.allowedTouchTypes = []
-        pan.allowedScrollTypesMask = .all
-        pan.cancelsTouchesInView = false
-        pan.delaysTouchesBegan = false
-        pan.delaysTouchesEnded = false
-        pan.isEnabled = false
-        pan.delegate = self
-        return pan
-    }()
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.addGestureRecognizer(hardwareScrollRecognizer)
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        true
-    }
-
-    @objc private func handleHardwareScroll(_ gesture: UIPanGestureRecognizer) {
-        switch gesture.state {
-        case .began, .changed, .ended:
-            let delta = gesture.translation(in: view)
-            gesture.setTranslation(.zero, in: view)
-            if delta.x != 0 || delta.y != 0 {
-                ZhichiPointerLockBridge.shared.onHardwareScroll?(delta.x, delta.y)
-            }
-        default:
-            break
-        }
-    }
 
     override var prefersPointerLocked: Bool { pointerLocked }
     override var prefersStatusBarHidden: Bool { inSession }
@@ -195,17 +150,15 @@ final class ZhichiRootHostingController: UIHostingController<ZhichiRootView>, UI
     func applySystemInputState(
         inSession: Bool,
         lockPointer: Bool,
-        captureKeyboard: Bool,
-        captureScroll: Bool
+        captureKeyboard: Bool
     ) {
         let sessionChanged = self.inSession != inSession
         let lockChanged = self.pointerLocked != lockPointer
         self.inSession = inSession
         self.pointerLocked = lockPointer
         self.captureKeyboard = captureKeyboard
-        hardwareScrollRecognizer.isEnabled = captureScroll
 
-        if captureKeyboard && !isFirstResponder {
+        if (captureKeyboard || lockPointer) && !isFirstResponder {
             becomeFirstResponder()
         }
         if sessionChanged {
@@ -213,7 +166,8 @@ final class ZhichiRootHostingController: UIHostingController<ZhichiRootView>, UI
             setNeedsUpdateOfHomeIndicatorAutoHidden()
             setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         }
-        if lockChanged || lockPointer {
+        let currentlyLocked = view.window?.windowScene?.pointerLockState?.isLocked ?? false
+        if lockChanged || (lockPointer && !currentlyLocked) {
             setNeedsUpdateOfPrefersPointerLocked()
         }
     }
