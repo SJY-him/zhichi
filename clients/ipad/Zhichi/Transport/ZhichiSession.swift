@@ -494,6 +494,13 @@ final class ZhichiSession: ObservableObject {
             windowChoiceCount = titles.count
             DispatchQueue.main.async { self.state = .choosingWindow(titles) }
 
+        case .windowCaptureFailed:
+            guard windowOnly else { return }
+            DispatchQueue.main.async {
+                self.state = .failed("Windows 无法采集或编码该窗口，请确认电脑已登录并解锁后重试")
+            }
+            cleanupConnections()
+
         case .windowUnavailable:
             guard windowOnly else { return }
             DispatchQueue.main.async {

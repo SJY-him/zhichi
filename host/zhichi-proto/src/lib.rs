@@ -163,6 +163,7 @@ pub enum ControlMessage {
     WindowList(Vec<String>),
     WindowSelect(u16),
     WindowUnavailable,
+    WindowCaptureFailed,
     AuthResult {
         ok: bool,
         server_udp_port: u16,
@@ -355,6 +356,7 @@ impl ControlMessage {
                 body.put_u16(*index);
             }
             Self::WindowUnavailable => body.put_u8(0x09),
+            Self::WindowCaptureFailed => body.put_u8(0x0a),
             Self::AuthResult {
                 ok,
                 server_udp_port,
@@ -582,6 +584,7 @@ impl ControlMessage {
             }
             0x08 if buf.remaining() == 2 => Ok(Self::WindowSelect(buf.get_u16())),
             0x09 if buf.is_empty() => Ok(Self::WindowUnavailable),
+            0x0a if buf.is_empty() => Ok(Self::WindowCaptureFailed),
             0x03 => {
                 ensure!(buf.remaining() == 16, "invalid AuthResult length");
                 let ok = buf.get_u8() != 0;
@@ -871,6 +874,7 @@ mod tests {
             ControlMessage::WindowList(vec!["记事本".into(), "Browser".into()]),
             ControlMessage::WindowSelect(1),
             ControlMessage::WindowUnavailable,
+            ControlMessage::WindowCaptureFailed,
             ControlMessage::AuthResponse {
                 hmac: [2; 32],
                 client_udp_port: 0,

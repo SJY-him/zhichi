@@ -105,6 +105,7 @@ enum ControlMessage {
     case windowList([String])
     case windowSelect(UInt16)
     case windowUnavailable
+    case windowCaptureFailed
     case authResult(ok: Bool, serverUdpPort: UInt16, codec: ZhichiProto.VideoCodec, width: UInt16, height: UInt16, sessionToken: UInt64)
     case ping(clientTsUs: UInt64)
     case pong(clientTsUs: UInt64, serverTsUs: UInt64)
@@ -244,6 +245,8 @@ enum ControlMessage {
             return .windowList(titles)
         case 0x09 where payload.count == 1:
             return .windowUnavailable
+        case 0x0A where payload.count == 1:
+            return .windowCaptureFailed
         case 0x05:
             guard let c = r.readU64(), let s = r.readU64() else { return nil }
             return .pong(clientTsUs: c, serverTsUs: s)

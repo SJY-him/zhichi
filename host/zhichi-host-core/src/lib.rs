@@ -309,8 +309,10 @@ pub trait HostPlatform: Send + Sync + 'static {
         anyhow::bail!("virtual displays unsupported")
     }
 
+    type WindowSource: Send + 'static;
+
     fn list_windows(&self) -> Result<Vec<(usize, u32, String)>> { Ok(Vec::new()) }
-    fn prepare_window(&self, _handle: usize, _pid: u32) -> Result<WindowTarget> {
+    fn prepare_window(&self, _handle: usize, _pid: u32) -> Result<(WindowTarget, Option<Self::WindowSource>)> {
         anyhow::bail!("window capture unsupported")
     }
     fn activate_window(&self, _window: WindowTarget) {}
@@ -323,6 +325,7 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn run_video_pipeline(
         &self,
         initial: VideoStreamConfig,
+        window_source: Option<Self::WindowSource>,
         stop: Arc<AtomicBool>,
         force_keyframe: Arc<AtomicBool>,
         target_codec: Arc<AtomicU8>,
@@ -631,7 +634,7 @@ async fn handle_session<P: HostPlatform>(
         }
     }
 
-    let window = if window_mode {
+    let (window, window_source) = if window_mode {
         let plat = platform.clone();
         let mut choices = tokio::task::spawn_blocking(move || plat.list_windows()).await??;
         choices.truncate(zhichi_proto::MAX_WINDOW_CHOICES);
@@ -646,15 +649,15 @@ async fn handle_session<P: HostPlatform>(
         };
         let plat = platform.clone();
         match tokio::task::spawn_blocking(move || plat.prepare_window(handle, pid)).await? {
-            Ok(window) => Some(window),
+            Ok((window, source)) => (Some(window), source),
             Err(e) => {
                 log::warn!("Window unavailable: {e:#}");
-                write_control_message(&mut writer, &ControlMessage::WindowUnavailable).await?;
+                write_control_message(&mut writer, &ControlMessage::WindowCaptureFailed).await?;
                 return Ok(());
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     // Preempt any previous active or zombie session and wait for it to finish
@@ -1031,6 +1034,7 @@ async fn handle_session<P: HostPlatform>(
 
                 if let Err(e) = plat.run_video_pipeline(
                     initial,
+                    window_source,
                     stop.clone(),
                     force_kf,
                     codec_ref,
@@ -1041,7 +1045,12 @@ async fn handle_session<P: HostPlatform>(
                     log::error!("Video pipeline exited with error: {e:#}");
                     st_video.set_error(Some(format!("{e:#}")));
                     if window_mode {
-                        let _ = video_notice.try_send(ControlMessage::WindowUnavailable);
+                        let message = if window.and_then(|w| plat.window_region(w)).is_some() {
+                            ControlMessage::WindowCaptureFailed
+                        } else {
+                            ControlMessage::WindowUnavailable
+                        };
+                        let _ = video_notice.try_send(message);
                     }
                     stop.store(true, Ordering::Relaxed);
                     stop_notify.notify_waiters();

@@ -13,6 +13,7 @@ mod service;
 mod sysinfo;
 mod video;
 mod window_capture;
+mod window_worker;
 mod virtual_display;
 
 use anyhow::Result;
@@ -51,6 +52,7 @@ impl WindowsPlatform {
 }
 
 impl HostPlatform for WindowsPlatform {
+    type WindowSource = window_worker::Source;
     fn host_os(&self) -> HostOs {
         HostOs::Windows
     }
@@ -67,8 +69,12 @@ impl HostPlatform for WindowsPlatform {
         window_capture::list()
     }
 
-    fn prepare_window(&self, handle: usize, pid: u32) -> Result<zhichi_host_core::WindowTarget> {
-        window_capture::prepare(handle, pid)
+    fn prepare_window(&self, handle: usize, pid: u32) -> Result<(zhichi_host_core::WindowTarget, Option<Self::WindowSource>)> {
+        if std::env::args().any(|arg| arg == "--server-worker") {
+            let (target, source) = window_worker::Source::start(handle, pid)?;
+            return Ok((target, Some(source)));
+        }
+        Ok((window_capture::prepare(handle, pid)?, None))
     }
 
     fn activate_window(&self, window: zhichi_host_core::WindowTarget) {
@@ -90,6 +96,7 @@ impl HostPlatform for WindowsPlatform {
     fn run_video_pipeline(
         &self,
         initial: VideoStreamConfig,
+        window_source: Option<Self::WindowSource>,
         stop: Arc<AtomicBool>,
         force_keyframe: Arc<AtomicBool>,
         target_codec: Arc<AtomicU8>,
@@ -97,6 +104,9 @@ impl HostPlatform for WindowsPlatform {
         target_bitrate_kbps: Arc<AtomicU32>,
         on_packet: Box<dyn FnMut(EncodedVideoPacket) + Send>,
     ) -> Result<()> {
+        if let Some(source) = window_source {
+            return source.stream(stop, force_keyframe, target_codec, target_fps, target_bitrate_kbps, on_packet);
+        }
         video::run_win_video_pipeline(
             initial,
             stop,
@@ -406,6 +416,10 @@ fn main() -> Result<()> {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    if args.get(1).map(String::as_str) == Some("--window-capture") {
+        return window_worker::capture(&args[2..]);
     }
 
     if args.len() == 2 && matches!(args[1].as_str(), "--install-display" | "--remove-display") {
