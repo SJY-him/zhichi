@@ -5,9 +5,8 @@ import UIKit
 struct RemoteControlMenuView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var session: ZhichiSession
-    let useIPadDisplay: Bool
-    let windowOnly: Bool
-    let onChooseWindow: () -> Void
+    let mode: RemoteDisplayMode
+    let onSwitchMode: (RemoteDisplayMode) -> Void
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
     @Binding var autoClipboardSync: Bool
@@ -31,7 +30,7 @@ struct RemoteControlMenuView: View {
     }
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
-    private var fpsChoices: [Int] { useIPadDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120] }
+    private var fpsChoices: [Int] { mode == .virtualDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120] }
     private let bitrateChoices = [10, 20, 35, 50, 80]
     private let sharpnessChoices: [SharpnessOption] = [
         SharpnessOption(id: "关", value: 0.0),
@@ -122,7 +121,7 @@ struct RemoteControlMenuView: View {
     private var controlTab: some View {
         VStack(spacing: 12) {
             cardGroup {
-                if !windowOnly {
+                if mode != .window {
                     toggleRow(
                         "隐私屏",
                         isOn: Binding(
@@ -187,10 +186,7 @@ struct RemoteControlMenuView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             cardGroup {
-                if windowOnly {
-                    actionRow("选择其他窗口", icon: "macwindow", action: onChooseWindow)
-                    rowDivider
-                } else {
+                if mode != .window {
                     actionRow(clipboardSentHint ? "已发送剪贴板" : "发送剪贴板", icon: "doc.on.clipboard") {
                         if let text = UIPasteboard.general.string, !text.isEmpty {
                             session.sendClipboardText(text)
@@ -201,13 +197,6 @@ struct RemoteControlMenuView: View {
                         }
                     }
                     rowDivider
-                    if useIPadDisplay {
-                        actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
-                            sendCombo([0xE3, 0xE1, 0x4F]) // Win + Shift + Right
-                            isPresented = false
-                        }
-                        rowDivider
-                    }
                     actionRow("任务管理器", icon: "cpu") {
                         sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
                         isPresented = false
@@ -229,6 +218,28 @@ struct RemoteControlMenuView: View {
 
     private var displayTab: some View {
         VStack(spacing: 12) {
+            cardGroup {
+                Picker("显示模式", selection: Binding(
+                    get: { mode },
+                    set: { if $0 != mode { onSwitchMode($0) } }
+                )) {
+                    ForEach(RemoteDisplayMode.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(10)
+                if mode == .window {
+                    rowDivider
+                    actionRow("选择其他窗口", icon: "macwindow") { onSwitchMode(.window) }
+                } else if mode == .virtualDisplay {
+                    rowDivider
+                    actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
+                        sendCombo([0xE3, 0xE1, 0x4F])
+                        isPresented = false
+                    }
+                }
+            }
             cardGroup {
                 toggleRow(
                     "4:4:4 色彩",

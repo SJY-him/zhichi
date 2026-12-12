@@ -3,7 +3,7 @@ import SwiftUI
 struct HostListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: HostStore
-    let onConnect: (HostProfile, Bool) -> Void
+    let onConnect: (HostProfile) -> Void
 
     @State private var editingHost: HostProfile?
 
@@ -148,7 +148,7 @@ struct HostListView: View {
                             RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .stroke(palette.border, lineWidth: 0.6)
                         )
-                    Image(systemName: host.useIPadDisplay ? "ipad.landscape" : "desktopcomputer")
+                    Image(systemName: "desktopcomputer")
                         .font(.system(size: 17, weight: .medium))
                         .foregroundColor(palette.primaryText)
                 }
@@ -168,11 +168,6 @@ struct HostListView: View {
                 Spacer(minLength: 4)
 
                 Menu {
-                    Button {
-                        onConnect(host, true)
-                    } label: {
-                        Label("连接单窗口", systemImage: "macwindow")
-                    }
                     Button {
                         editingHost = host
                     } label: {
@@ -196,14 +191,14 @@ struct HostListView: View {
             // Compact spec badges
             HStack(spacing: 6) {
                 specPill(host.effectiveCodec.label)
-                specPill("\(host.streamFps) FPS")
+                specPill("\(host.targetFps) FPS")
                 specPill("\(host.bitrateMbps)M")
                 specPill(host.preferTcpVideo ? "TCP" : "UDP")
                 Spacer()
             }
 
             Button {
-                onConnect(host, false)
+                onConnect(host)
             } label: {
                 HStack(spacing: 6) {
                     Spacer()
@@ -277,18 +272,12 @@ private struct HostEditorSheet: View {
                 }
 
                 Section {
-                    Toggle("iPad 独立扩展屏", isOn: $profile.useIPadDisplay)
                     Picker("编码", selection: $profile.preferCodec) {
                         ForEach(ZhichiProto.VideoCodec.allCases) { codec in
                             Text(codec.label).tag(codec)
                         }
                     }
-                    if profile.useIPadDisplay {
-                        Stepper("帧率 \(profile.displayFps) FPS", value: $profile.displayFps,
-                                in: 30...HostProfile.displayRefreshRate, step: 30)
-                    } else {
-                        Stepper("帧率 \(profile.targetFps) FPS", value: $profile.targetFps, in: 30...120, step: 15)
-                    }
+                    Stepper("帧率 \(profile.targetFps) FPS", value: $profile.targetFps, in: 30...120, step: 15)
                     Stepper("码率 \(profile.bitrateMbps) Mbps", value: $profile.bitrateMbps, in: 4...100, step: 2)
                 }
             }

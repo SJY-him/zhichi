@@ -145,10 +145,15 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
-    func connect(to profile: HostProfile, pixels: CGSize, windowOnly: Bool) {
-        let display = !windowOnly && profile.useIPadDisplay ? ZhichiProto.DisplayRequest(pixels: pixels) : nil
-        guard windowOnly || !profile.useIPadDisplay || display != nil else {
-            DispatchQueue.main.async { self.state = .failed("请放大窗口后重试") }
+    func connect(to profile: HostProfile, pixels: CGSize, mode: RemoteDisplayMode) {
+        let windowOnly = mode == .window
+        let display = mode == .virtualDisplay ? ZhichiProto.DisplayRequest(pixels: pixels) : nil
+        guard mode != .virtualDisplay || display != nil else {
+            queue.async {
+                self.connectionGen &+= 1
+                self.cleanupConnections()
+                DispatchQueue.main.async { self.state = .failed("请放大窗口后重试") }
+            }
             return
         }
         let trimmedHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,7 +168,7 @@ final class ZhichiSession: ObservableObject {
 
         var cleanProfile = profile
         cleanProfile.host = trimmedHost
-        cleanProfile.targetFps = windowOnly ? profile.targetFps : profile.streamFps
+        cleanProfile.targetFps = profile.streamFps(for: mode)
 
         DispatchQueue.main.async {
             self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
@@ -192,6 +197,7 @@ final class ZhichiSession: ObservableObject {
             self.renderFlagLock.unlock()
 
             DispatchQueue.main.async {
+                self.privacyModeEnabled = false
                 self.state = .connecting
                 self.statusDetail = "\(trimmedHost):\(profile.port)"
                 self.hasReceivedFrame = false
@@ -287,7 +293,7 @@ final class ZhichiSession: ObservableObject {
         let data = message.encodeFramed()
         queue.async { [weak self] in
             guard let self else { return }
-            if self.windowOnly && self.sessionToken == 0 {
+            if self.sessionToken == 0 {
                 guard case .authResponse = message else { return }
             }
             self.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
@@ -530,8 +536,8 @@ final class ZhichiSession: ObservableObject {
             } else {
                 startUdpMediaChannel(serverUdpPort: serverUdpPort, token: token, gen: gen)
             }
-            if displayRequest != nil, let profile = hostProfile, profile.streamFps < HostProfile.displayRefreshRate {
-                send(.videoControl(action: .updateConfig, codec: codec, fps: UInt8(profile.streamFps),
+            if displayRequest != nil, let profile = hostProfile, profile.displayFps < HostProfile.displayRefreshRate {
+                send(.videoControl(action: .updateConfig, codec: codec, fps: UInt8(profile.displayFps),
                                    bitrateKbps: UInt32(max(2, min(100, profile.bitrateMbps))) * 1000))
             }
             if !windowOnly {

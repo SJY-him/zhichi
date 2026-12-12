@@ -4,7 +4,6 @@ struct RemoteSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     let profile: HostProfile
     @ObservedObject var hostStore: HostStore
-    let windowOnly: Bool
     let onExit: () -> Void
 
     @StateObject private var session = ZhichiSession()
@@ -35,7 +34,9 @@ struct RemoteSessionView: View {
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
-    private var useIPadDisplay: Bool { !windowOnly && profile.useIPadDisplay }
+    @State private var mode: RemoteDisplayMode = .desktop
+    @State private var returnMode: RemoteDisplayMode = .desktop
+    private var windowOnly: Bool { mode == .window }
 
     private var pointerLockAllowed: Bool {
         session.state == .connected && !showControlMenu && !showKeymapMenu && !keymapStore.editing && !showNativeKeyboard
@@ -65,13 +66,13 @@ struct RemoteSessionView: View {
                 .ignoresSafeArea()
 
                 // 2. Game Keymap runtime multi-touch overlay (pass-through on empty areas)
-                if keymapStore.enabled && !keymapStore.editing {
+                if session.state == .connected && keymapStore.enabled && !keymapStore.editing {
                     GameKeymapRuntimeRepresentable(store: keymapStore, session: session)
                         .ignoresSafeArea()
                 }
 
                 // 3. Floating virtual mouse trackpad
-                if virtualMouseActive && !keymapStore.editing {
+                if session.state == .connected && virtualMouseActive && !keymapStore.editing {
                     VirtualMouseOverlay(
                         session: session,
                         mouseSpeed: mouseSpeed,
@@ -120,6 +121,7 @@ struct RemoteSessionView: View {
 
                 // 5. Connection / waiting-for-first-frame status overlay
                 if session.state != .connected || !session.hasReceivedFrame {
+                    Color.black.ignoresSafeArea()
                     statusOverlay
                 }
 
@@ -173,12 +175,8 @@ struct RemoteSessionView: View {
                 if showControlMenu && session.state == .connected {
                     RemoteControlMenuView(
                         session: session,
-                        useIPadDisplay: useIPadDisplay,
-                        windowOnly: windowOnly,
-                        onChooseWindow: {
-                            showControlMenu = false
-                            startSession(profile, size: viewport)
-                        },
+                        mode: mode,
+                        onSwitchMode: switchMode,
                         isPresented: $showControlMenu,
                         audioEnabled: $audioEnabled,
                         autoClipboardSync: $autoClipboardSync,
@@ -194,6 +192,7 @@ struct RemoteSessionView: View {
                         onPersistStreamConfig: { fps, br, tcp, chroma444 in
                             hostStore.updateStreamSettings(
                                 id: profile.id,
+                                mode: mode,
                                 fps: windowOnly ? nil : fps,
                                 bitrateMbps: br,
                                 preferTcpVideo: tcp,
@@ -213,7 +212,7 @@ struct RemoteSessionView: View {
             }
             .onAppear {
                 viewport = geo.size
-                startSession(profile, size: geo.size)
+                startSession(profile, size: geo.size, mode: mode)
             }
             .onChange(of: geo.size) { viewport = $0 }
         }
@@ -231,15 +230,22 @@ struct RemoteSessionView: View {
         }
     }
 
-    private func startSession(_ profile: HostProfile, size: CGSize) {
-        if windowOnly {
-            showControlMenu = false
-            showKeymapMenu = false
-            showNativeKeyboard = false
-            keyboardController.releaseAllKeys()
-            resetTrigger += 1
+    private func switchMode(_ next: RemoteDisplayMode) {
+        if session.state == .connected && mode != .window {
+            returnMode = mode
         }
-        targetFps = windowOnly ? profile.targetFps : profile.streamFps
+        let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
+        mode = next
+        startSession(latest, size: viewport, mode: next)
+    }
+
+    private func startSession(_ profile: HostProfile, size: CGSize, mode: RemoteDisplayMode) {
+        showControlMenu = false
+        showKeymapMenu = false
+        showNativeKeyboard = false
+        keyboardController.releaseAllKeys()
+        resetTrigger += 1
+        targetFps = profile.streamFps(for: mode)
         bitrateMbps = profile.bitrateMbps
         keymapStore.resetForSessionBoundary()
         let currentSession = session
@@ -247,11 +253,11 @@ struct RemoteSessionView: View {
             currentSession?.send(.keyEvent(usbHid: hid, down: down))
         }
         session.setAudioEnabled(audioEnabled)
-        session.setAutoClipboardSync(autoClipboardSync && !windowOnly)
+        session.setAutoClipboardSync(autoClipboardSync && mode != .window)
         // The Metal canvas extends under the home indicator. Safe-area geometry
         // alone would request a shorter display and leave bars on the iPad.
         var pixels = CGSize(width: size.width * displayScale, height: size.height * displayScale)
-        if !windowOnly && profile.useIPadDisplay,
+        if mode == .virtualDisplay,
            let window = ZhichiPointerLockBridge.shared.rootController?.viewIfLoaded?.window,
            let screen = window.windowScene?.screen {
             let bounds = window.bounds.size
@@ -265,7 +271,7 @@ struct RemoteSessionView: View {
                 pixels = CGSize(width: bounds.width * screen.scale, height: bounds.height * screen.scale)
             }
         }
-        session.connect(to: profile, pixels: pixels, windowOnly: windowOnly)
+        session.connect(to: profile, pixels: pixels, mode: mode)
     }
 
     private func dismissNativeKeyboard() {
@@ -281,7 +287,7 @@ struct RemoteSessionView: View {
             case .connecting, .authenticating:
                 ProgressView()
                     .tint(palette.primaryText)
-                Text(session.state == .connecting ? "正在连接" : (windowOnly ? "正在连接窗口" : (useIPadDisplay ? "正在连接扩展屏" : "正在认证")))
+                Text(session.state == .connecting ? "正在连接" : (windowOnly ? "正在连接窗口" : (mode == .virtualDisplay ? "正在连接扩展屏" : "正在认证")))
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundColor(palette.primaryText)
                 if !session.statusDetail.isEmpty {
@@ -324,7 +330,7 @@ struct RemoteSessionView: View {
                     .foregroundColor(palette.primaryText)
                 Button("切换 TCP") {
                     session.setTcpVideoMode(true)
-                    hostStore.updateStreamSettings(id: profile.id, preferTcpVideo: true)
+                    hostStore.updateStreamSettings(id: profile.id, mode: mode, preferTcpVideo: true)
                 }
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundColor(palette.primaryText)
@@ -367,7 +373,10 @@ struct RemoteSessionView: View {
 
     private func statusButtons(primaryTitle: String) -> some View {
         HStack(spacing: 10) {
-            Button("返回") { onExit() }
+            Button(mode == .desktop ? "返回" : "返回\(windowOnly ? returnMode.rawValue : RemoteDisplayMode.desktop.rawValue)") {
+                if mode == .desktop { onExit() }
+                else { switchMode(windowOnly ? returnMode : .desktop) }
+            }
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundColor(palette.primaryText)
                 .padding(.horizontal, 18)
@@ -381,7 +390,7 @@ struct RemoteSessionView: View {
 
             Button(primaryTitle) {
                 let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
-                startSession(latest, size: viewport)
+                startSession(latest, size: viewport, mode: mode)
             }
             .font(.system(size: 13.5, weight: .semibold))
             .foregroundColor(palette.accentForeground)

@@ -1,6 +1,12 @@
 import Foundation
 import SwiftUI
 
+enum RemoteDisplayMode: String, CaseIterable {
+    case desktop = "桌面"
+    case virtualDisplay = "虚拟屏"
+    case window = "单窗口"
+}
+
 struct HostProfile: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var name: String
@@ -12,13 +18,14 @@ struct HostProfile: Identifiable, Codable, Equatable {
     var bitrateMbps: Int = 20
     var preferTcpVideo: Bool = false
     var prefer444: Bool = true
-    var useIPadDisplay: Bool = false
     static let displayRefreshRate = 60
     var displayFps = HostProfile.displayRefreshRate
-    var streamFps: Int { useIPadDisplay ? displayFps : targetFps }
+    func streamFps(for mode: RemoteDisplayMode) -> Int {
+        mode == .virtualDisplay ? displayFps : targetFps
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, host, port, secret, preferCodec, targetFps, bitrateMbps, preferTcpVideo, prefer444, useIPadDisplay, displayFps
+        case id, name, host, port, secret, preferCodec, targetFps, bitrateMbps, preferTcpVideo, prefer444, displayFps
     }
 
     init(
@@ -57,7 +64,6 @@ struct HostProfile: Identifiable, Codable, Equatable {
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 20
         preferTcpVideo = try c.decodeIfPresent(Bool.self, forKey: .preferTcpVideo) ?? false
         displayFps = try c.decodeIfPresent(Int.self, forKey: .displayFps) == 30 ? 30 : Self.displayRefreshRate
-        useIPadDisplay = try c.decodeIfPresent(Bool.self, forKey: .useIPadDisplay) ?? false
         prefer444 = try c.decodeIfPresent(Bool.self, forKey: .prefer444) ?? true
     }
 
@@ -115,6 +121,7 @@ final class HostStore: ObservableObject {
 
     func updateStreamSettings(
         id: UUID,
+        mode: RemoteDisplayMode,
         fps: Int? = nil,
         bitrateMbps: Int? = nil,
         preferTcpVideo: Bool? = nil,
@@ -122,7 +129,7 @@ final class HostStore: ObservableObject {
     ) {
         guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
         if let fps {
-            if hosts[idx].useIPadDisplay {
+            if mode == .virtualDisplay {
                 hosts[idx].displayFps = fps == 30 ? 30 : HostProfile.displayRefreshRate
             } else {
                 hosts[idx].targetFps = fps
