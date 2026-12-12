@@ -6,7 +6,6 @@ struct HostListView: View {
     let onConnect: (HostProfile) -> Void
 
     @State private var editingHost: HostProfile?
-    @State private var showingEditor = false
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
@@ -46,14 +45,14 @@ struct HostListView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingEditor) {
+        .sheet(item: $editingHost) { host in
             HostEditorSheet(
-                initial: editingHost ?? HostProfile(name: "", host: "", port: 21980, secret: ""),
+                initial: host,
                 onSave: { profile in
                     store.upsert(profile)
-                    showingEditor = false
+                    editingHost = nil
                 },
-                onCancel: { showingEditor = false }
+                onCancel: { editingHost = nil }
             )
         }
     }
@@ -78,8 +77,7 @@ struct HostListView: View {
             Spacer()
 
             Button {
-                editingHost = nil
-                showingEditor = true
+                editingHost = HostProfile(name: "", host: "", secret: "")
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus")
@@ -121,8 +119,7 @@ struct HostListView: View {
             }
 
             Button {
-                editingHost = nil
-                showingEditor = true
+                editingHost = HostProfile(name: "", host: "", secret: "")
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "plus")
@@ -162,7 +159,7 @@ struct HostListView: View {
                         .foregroundColor(palette.primaryText)
                         .lineLimit(1)
 
-                    Text("\(host.host):\(host.port)")
+                    Text(verbatim: "\(host.host):\(host.port)")
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundColor(palette.secondaryText)
                         .lineLimit(1)
@@ -173,7 +170,6 @@ struct HostListView: View {
                 Menu {
                     Button {
                         editingHost = host
-                        showingEditor = true
                     } label: {
                         Label("编辑", systemImage: "pencil")
                     }
@@ -242,12 +238,18 @@ struct HostListView: View {
 
 private struct HostEditorSheet: View {
     @Environment(\.colorScheme) private var colorScheme
-    @State var profile: HostProfile
+    @State private var profile: HostProfile
     @State private var portText: String
     let onSave: (HostProfile) -> Void
     let onCancel: () -> Void
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
+
+    private var validPort: UInt16? {
+        guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              port > 0 else { return nil }
+        return port
+    }
 
     init(initial: HostProfile, onSave: @escaping (HostProfile) -> Void, onCancel: @escaping () -> Void) {
         _profile = State(initialValue: initial)
@@ -294,14 +296,15 @@ private struct HostEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        guard let port = validPort else { return }
                         var copy = profile
                         copy.host = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
-                        copy.port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 21980
+                        copy.port = port
                         copy.prefer444 = copy.preferCodec.is444
                         onSave(copy)
                     }
                     .fontWeight(.semibold)
-                    .disabled(profile.host.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(validPort == nil || profile.host.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }
