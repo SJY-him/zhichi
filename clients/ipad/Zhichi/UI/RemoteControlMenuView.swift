@@ -5,6 +5,7 @@ import UIKit
 struct RemoteControlMenuView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var session: ZhichiSession
+    let useIPadDisplay: Bool
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
     @Binding var autoClipboardSync: Bool
@@ -28,7 +29,7 @@ struct RemoteControlMenuView: View {
     }
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
-    private let fpsChoices = [30, 60, 90, 120]
+    private var fpsChoices: [Int] { useIPadDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120] }
     private let bitrateChoices = [10, 20, 35, 50, 80]
     private let sharpnessChoices: [SharpnessOption] = [
         SharpnessOption(id: "关", value: 0.0),
@@ -192,6 +193,13 @@ struct RemoteControlMenuView: View {
                     }
                 }
                 rowDivider
+                if useIPadDisplay {
+                    actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
+                        sendCombo([0xE3, 0xE1, 0x4F]) // Win + Shift + Right
+                        isPresented = false
+                    }
+                    rowDivider
+                }
                 actionRow("任务管理器", icon: "cpu") {
                     sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
                     isPresented = false

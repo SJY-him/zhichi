@@ -21,6 +21,8 @@ struct RemoteSessionView: View {
     @AppStorage("zhichi.pref.reverseScroll") private var reverseScroll = false
     @AppStorage("zhichi.pref.sharpness") private var sharpness: Double = 0.55
 
+    @Environment(\.displayScale) private var displayScale
+    @State private var viewport: CGSize = .zero
     @State private var showToolbar = true
     @State private var showNativeKeyboard = false
     @State private var showControlMenu = false
@@ -168,6 +170,7 @@ struct RemoteSessionView: View {
                 if showControlMenu {
                     RemoteControlMenuView(
                         session: session,
+                        useIPadDisplay: profile.useIPadDisplay,
                         isPresented: $showControlMenu,
                         audioEnabled: $audioEnabled,
                         autoClipboardSync: $autoClipboardSync,
@@ -200,20 +203,13 @@ struct RemoteSessionView: View {
                     )
                 }
             }
+            .onAppear {
+                viewport = geo.size
+                startSession(profile, size: geo.size)
+            }
+            .onChange(of: geo.size) { viewport = $0 }
         }
         .statusBarHidden(true)
-        .onAppear {
-            targetFps = profile.targetFps
-            bitrateMbps = profile.bitrateMbps
-            keymapStore.resetForSessionBoundary()
-            let currentSession = session
-            keyboardController.onKeyEvent = { [weak currentSession] hid, down in
-                currentSession?.send(.keyEvent(usbHid: hid, down: down))
-            }
-            session.setAudioEnabled(audioEnabled)
-            session.setAutoClipboardSync(autoClipboardSync)
-            session.connect(to: profile)
-        }
         .onChange(of: audioEnabled) { enabled in
             session.setAudioEnabled(enabled)
         }
@@ -225,6 +221,36 @@ struct RemoteSessionView: View {
             keymapStore.resetForSessionBoundary()
             session.disconnect()
         }
+    }
+
+    private func startSession(_ profile: HostProfile, size: CGSize) {
+        targetFps = profile.streamFps
+        bitrateMbps = profile.bitrateMbps
+        keymapStore.resetForSessionBoundary()
+        let currentSession = session
+        keyboardController.onKeyEvent = { [weak currentSession] hid, down in
+            currentSession?.send(.keyEvent(usbHid: hid, down: down))
+        }
+        session.setAudioEnabled(audioEnabled)
+        session.setAutoClipboardSync(autoClipboardSync)
+        // The Metal canvas extends under the home indicator. Safe-area geometry
+        // alone would request a shorter display and leave bars on the iPad.
+        var pixels = CGSize(width: size.width * displayScale, height: size.height * displayScale)
+        if profile.useIPadDisplay,
+           let window = ZhichiPointerLockBridge.shared.rootController?.viewIfLoaded?.window,
+           let screen = window.windowScene?.screen {
+            let bounds = window.bounds.size
+            if bounds == screen.bounds.size {
+                let native = screen.nativeBounds.size
+                let long = max(native.width, native.height)
+                let short = min(native.width, native.height)
+                pixels = bounds.width > bounds.height
+                    ? CGSize(width: long, height: short) : CGSize(width: short, height: long)
+            } else {
+                pixels = CGSize(width: bounds.width * screen.scale, height: bounds.height * screen.scale)
+            }
+        }
+        session.connect(to: profile, pixels: pixels)
     }
 
     private func dismissNativeKeyboard() {
@@ -240,7 +266,7 @@ struct RemoteSessionView: View {
             case .connecting, .authenticating:
                 ProgressView()
                     .tint(palette.primaryText)
-                Text(session.state == .connecting ? "正在连接" : "正在认证")
+                Text(session.state == .connecting ? "正在连接" : (profile.useIPadDisplay ? "正在连接扩展屏" : "正在认证"))
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundColor(palette.primaryText)
                 if !session.statusDetail.isEmpty {
@@ -314,7 +340,7 @@ struct RemoteSessionView: View {
 
             Button(primaryTitle) {
                 let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
-                session.connect(to: latest)
+                startSession(latest, size: viewport)
             }
             .font(.system(size: 13.5, weight: .semibold))
             .foregroundColor(palette.accentForeground)

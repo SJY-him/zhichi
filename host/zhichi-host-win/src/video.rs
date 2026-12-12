@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
     DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
 };
-use zhichi_host_core::{EncodedVideoPacket, VideoStreamConfig};
+use zhichi_host_core::{DisplayRegion, EncodedVideoPacket, VideoStreamConfig};
 use zhichi_proto::VideoCodec;
 
 // Exact Windows SDK codecapi.h GUIDs (ICodecAPI)
@@ -588,37 +588,31 @@ struct WgcCapture {
 }
 
 impl WgcCapture {
-    fn new() -> Result<Self> {
+    fn new(display: Option<DisplayRegion>) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-            let mut chosen: Option<(IDXGIAdapter1, HMONITOR, u32, u32, i32, i32)> = None;
-
-            let mut adapter_idx = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
-                adapter_idx += 1;
-                if let Ok(output) = adapter.EnumOutputs(0) {
-                    if let Ok(desc) = output.GetDesc() {
-                        let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left)
-                            .max(0) as u32;
-                        let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top)
-                            .max(0) as u32;
-                        if w > 0 && h > 0 && !desc.Monitor.is_invalid() {
-                            chosen = Some((
-                                adapter,
-                                desc.Monitor,
-                                w,
-                                h,
-                                desc.DesktopCoordinates.left,
-                                desc.DesktopCoordinates.top,
-                            ));
-                            break;
-                        }
+            let (adapter, hmonitor, desktop_left, desktop_top) = if let Some(r) = display {
+                // Indirect displays need not be DXGI outputs. WGC can capture their
+                // HMONITOR onto a separate hardware D3D device (prefer NVENC).
+                let mut hardware = None;
+                let mut index = 0;
+                while let Ok(adapter) = factory.EnumAdapters1(index) {
+                    index += 1;
+                    let desc = adapter.GetDesc1()?;
+                    if desc.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                        continue;
                     }
+                    let nvidia = desc.VendorId == 0x10de;
+                    if hardware.is_none() || nvidia {
+                        hardware = Some(adapter);
+                    }
+                    if nvidia { break; }
                 }
-            }
-
-            let (adapter, hmonitor, _width, _height, desktop_left, desktop_top) =
-                chosen.ok_or_else(|| anyhow!("no active monitor found for WGC"))?;
+                (hardware.context("no hardware adapter for WGC")?, HMONITOR(r.monitor as _), r.x, r.y)
+            } else {
+                let (adapter, _, desc) = capture_output(&factory, None)?;
+                (adapter, desc.Monitor, desc.DesktopCoordinates.left, desc.DesktopCoordinates.top)
+            };
 
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
             let mut device = None;
@@ -656,6 +650,10 @@ impl WgcCapture {
             let item_size = item.Size().context("GraphicsCaptureItem::Size")?;
             if item_size.Width <= 0 || item_size.Height <= 0 {
                 bail!("invalid WGC item size {}x{}", item_size.Width, item_size.Height);
+            }
+            if display.is_some_and(|r| item_size.Width != i32::from(r.width)
+                || item_size.Height != i32::from(r.height)) {
+                bail!("virtual WGC size changed");
             }
             let cap_w = item_size.Width as u32;
             let cap_h = item_size.Height as u32;
@@ -881,40 +879,46 @@ struct DxgiCapture {
     has_frame: bool,
 }
 
+unsafe fn capture_output(
+    factory: &IDXGIFactory1,
+    display: Option<DisplayRegion>,
+) -> Result<(IDXGIAdapter1, IDXGIOutput1, windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC)> {
+    let mut index = 0;
+    while let Ok(adapter) = factory.EnumAdapters1(index) {
+        index += 1;
+        let mut output_index = 0;
+        while let Ok(output) = adapter.EnumOutputs(output_index) {
+            output_index += 1;
+            let Ok(desc) = output.GetDesc() else { continue };
+            let rect = desc.DesktopCoordinates;
+            if desc.Monitor.is_invalid() || !desc.AttachedToDesktop.as_bool()
+                || rect.right <= rect.left || rect.bottom <= rect.top {
+                continue;
+            }
+            let matches = match display {
+                Some(r) => desc.Monitor.0 as usize == r.monitor
+                    && (rect.left, rect.top) == (r.x, r.y)
+                    && rect.right - rect.left == i32::from(r.width)
+                    && rect.bottom - rect.top == i32::from(r.height),
+                None => rect.left == 0 && rect.top == 0,
+            };
+            if matches {
+                return Ok((adapter, output.cast()?, desc));
+            }
+        }
+    }
+    bail!("requested monitor has no matching DXGI output")
+}
+
 impl DxgiCapture {
-    fn new() -> Result<Self> {
+    fn new(display: Option<DisplayRegion>) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-            let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput1, u32, u32, i32, i32)> = None;
-
-            let mut adapter_idx = 0u32;
-            while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
-                adapter_idx += 1;
-                if let Ok(output) = adapter.EnumOutputs(0) {
-                    if let Ok(desc) = output.GetDesc() {
-                        let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left)
-                            .max(0) as u32;
-                        let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top)
-                            .max(0) as u32;
-                        if w > 0 && h > 0 {
-                            if let Ok(out1) = output.cast::<IDXGIOutput1>() {
-                                chosen = Some((
-                                    adapter,
-                                    out1,
-                                    w,
-                                    h,
-                                    desc.DesktopCoordinates.left,
-                                    desc.DesktopCoordinates.top,
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let (adapter, output1, width, height, desktop_left, desktop_top) =
-                chosen.ok_or_else(|| anyhow!("no active DXGI desktop output found"))?;
+            let (adapter, output1, desc) = capture_output(&factory, display)?;
+            let rect = desc.DesktopCoordinates;
+            let (desktop_left, desktop_top) = (rect.left, rect.top);
+            let width = (rect.right - rect.left) as u32;
+            let height = (rect.bottom - rect.top) as u32;
 
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
             let mut device = None;
@@ -1770,6 +1774,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                 width,
                 height,
                 VideoStreamConfig {
+                    display: None,
                     codec: VideoCodec::H265,
                     fps: 60,
                     bitrate_kbps: 20_000,
@@ -2122,9 +2127,13 @@ pub fn run_win_video_pipeline(
             let mut encoder_opt: Option<VideoEncoder> = None;
 
             while !stop.load(Ordering::Relaxed) {
+                if initial.display.is_some() && frame_id == 0 && started.elapsed() > Duration::from_secs(10) {
+                    bail!("timed out waiting for first virtual display frame");
+                }
                 let req_codec = VideoCodec::try_from(target_codec.load(Ordering::Relaxed))
                     .unwrap_or(last_requested_codec);
-                let fps = target_fps.load(Ordering::Relaxed).clamp(15, 120);
+                let fps_limit = if initial.display.is_some() { initial.fps } else { 120 };
+                let fps = target_fps.load(Ordering::Relaxed).clamp(15, fps_limit);
                 let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
                 let cur_bitrate = target_bitrate_kbps
                     .load(Ordering::Relaxed)
@@ -2134,6 +2143,9 @@ pub fn run_win_video_pipeline(
                 // cleanly to DXGI on `Winlogon` and resumes on `Default`.
                 if capture_opt.is_some() && last_desktop_check.elapsed() >= Duration::from_millis(300) {
                     last_desktop_check = Instant::now();
+                    if let Some(region) = initial.display {
+                        crate::virtual_display::check_region(region)?;
+                    }
                     let on_default = crate::service::active_input_desktop_is_default();
                     let using_wgc = capture_opt.as_ref().is_some_and(|c| c.is_wgc());
                     if using_wgc && !on_default {
@@ -2152,17 +2164,20 @@ pub fn run_win_video_pipeline(
                     encoder_opt = None;
                     crate::service::sync_thread_to_input_desktop();
                     let on_default = crate::service::active_input_desktop_is_default();
+                    if let Some(region) = initial.display {
+                        crate::virtual_display::check_region(region)?;
+                    }
                     let cap_res = if on_default && !wgc_unavailable {
-                        match WgcCapture::new() {
+                        match WgcCapture::new(initial.display) {
                             Ok(wgc) => Ok(CaptureBackend::Wgc(wgc)),
                             Err(e) => {
                                 log::warn!("WgcCapture init failed ({e:#}), falling back to DXGI...");
                                 wgc_unavailable = true;
-                                DxgiCapture::new().map(CaptureBackend::Dxgi)
+                                DxgiCapture::new(initial.display).map(CaptureBackend::Dxgi)
                             }
                         }
                     } else {
-                        DxgiCapture::new().map(CaptureBackend::Dxgi)
+                        DxgiCapture::new(initial.display).map(CaptureBackend::Dxgi)
                     };
                     match cap_res {
                         Ok(cap) => {
@@ -2170,6 +2185,9 @@ pub fn run_win_video_pipeline(
                             last_wake_nudge = Instant::now() - Duration::from_millis(120);
                         }
                         Err(e) => {
+                            if initial.display.is_some() {
+                                return Err(e.context("cannot capture iPad display"));
+                            }
                             log::warn!("Capture init failed ({e:#}), retrying in 250ms...");
                             if last_wake_nudge.elapsed() >= Duration::from_millis(900) {
                                 wake_display_nudge();
@@ -2189,6 +2207,7 @@ pub fn run_win_video_pipeline(
                         cap.width(),
                         cap.height(),
                         VideoStreamConfig {
+                            display: initial.display,
                             codec: req_codec,
                             fps,
                             bitrate_kbps: cur_bitrate,

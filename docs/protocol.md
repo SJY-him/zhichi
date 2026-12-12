@@ -1,4 +1,4 @@
-# 咫尺 (Zhichi) 协议规范 v1
+# 咫尺 (Zhichi) 协议规范 v2
 
 本协议作为 Windows 11 / iPadOS / 未来 macOS 之间的统一二进制契约，采用大端序（Big-Endian）。
 
@@ -17,10 +17,11 @@
 | 值 | 方向 | 名称 | 说明 |
 | --- | --- | --- | --- |
 | `0x01` | S -> C | `AuthChallenge` | `[version:u16][nonce:32B][host_os:u8][width:u16][height:u16]` |
-| `0x02` | C -> S | `AuthResponse` | `[hmac_sha256:32B][client_udp_port:u16][prefer_codec:u8][target_fps:u8][bitrate_kbps:u32]` |
+| `0x02` | C -> S | `AuthResponse` | `[hmac_sha256:32B][client_udp_port:u16][prefer_codec:u8][target_fps:u8][bitrate_kbps:u32]`，扩展屏请求追加 `[width:u16][height:u16]` |
 | `0x03` | S -> C | `AuthResult` | `[ok:u8][server_udp_port:u16][codec:u8][width:u16][height:u16][session_token:u64]` |
 | `0x04` | 双向 | `Ping` | `[client_ts_us:u64]` |
 | `0x05` | 双向 | `Pong` | `[client_ts_us:u64][server_ts_us:u64]` |
+| `0x06` | S -> C | `DisplayUnavailable` | 无负载，扩展屏不可用，会话结束 |
 | `0x10` | C -> S | `VideoControl` | `[action:u8][codec:u8][fps:u8][bitrate_kbps:u32]`（`action=1` 请求 IDR 关键帧，`action=2` 调整参数，`action=3` 切换 TCP/UDP 视频传输） |
 | `0x11` | S -> C | `VideoFrameTcp` | `[frame_id:u32][codec:u8][flags:u8][pts_us:u64][annexb_bytes...]`（TCP 视频兜底/直传模式） |
 | `0x20` | C -> S | `MouseMoveRelative` | `[dx:i16][dy:i16]` |
@@ -37,9 +38,17 @@
 | `0x41` | C -> S | `SetPrivacyMode` | `[enabled:u8]` |
 | `0x42` | S -> C | `PrivacyModeState` | `[enabled:u8][code:u8]` |
 
+### iPad 独立扩展屏
+
+普通连接沿用 v1 的 40 字节认证负载和 HMAC。仅当 Windows 主机声明版本至少为 2 且用户打开扩展屏时，客户端发送 44 字节认证负载。两种长度都不含消息类型。扩展屏请求的 HMAC-SHA256 输入依次是 UTF-8 字符串 `zhichi-display-v2`、32 字节 nonce、宽和高（各 u16 大端）、帧率（u8）。
+
+宽高必须为 480 至 4096 的偶数，总像素不超过 8,388,608，帧率为 30 至 120。认证通过后，服务端先创建并检查扩展屏，再发送 `AuthResult`，其中宽高是扩展屏实际像素。认证错误返回原有失败响应，扩展屏创建失败返回 `0x06`，不自动切换到主屏。
+
+扩展屏会话中的绝对位置、触控、笔、光标与文本插入点均以该屏左上角为原点。Windows 端负责和虚拟桌面坐标互转。旋转或改变窗口大小后重新连接才更新显示模式。
+
 ### 常量定义
 
-- `PROTOCOL_VERSION = 1`
+- `PROTOCOL_VERSION = 2`
 - `HostOs`: `1 = Windows`, `2 = macOS`
 - `VideoCodec`: `1 = H265 (HEVC)`, `2 = H264 (AVC)`, `3 = H265_444 (HEVC 4:4:4)`
 - `VideoFlags`: `bit0 = KeyFrame (IDR)`

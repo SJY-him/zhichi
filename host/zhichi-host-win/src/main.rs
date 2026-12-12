@@ -11,6 +11,7 @@ mod privacy;
 mod service;
 mod sysinfo;
 mod video;
+mod virtual_display;
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -54,6 +55,10 @@ impl HostPlatform for WindowsPlatform {
 
     fn display_size(&self) -> (u16, u16) {
         video::primary_display_size()
+    }
+
+    fn attach_display(&self, width: u16, height: u16, fps: u8) -> Result<zhichi_host_core::DisplayLease> {
+        virtual_display::attach(width, height, fps)
     }
 
     fn run_video_pipeline(
@@ -243,6 +248,7 @@ fn run_video_self_test() -> Result<()> {
 
     video::run_win_video_pipeline(
         VideoStreamConfig {
+            display: None,
             codec: VideoCodec::H265_444,
             fps: 60,
             bitrate_kbps: 20_000,

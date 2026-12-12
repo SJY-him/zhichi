@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const UDP_MAGIC_BIND: u8 = 0xF0;
 pub const UDP_MAGIC_VIDEO_CHUNK: u8 = 0xF1;
@@ -155,7 +155,9 @@ pub enum ControlMessage {
         prefer_codec: VideoCodec,
         target_fps: u8,
         bitrate_kbps: u32,
+        display: Option<(u16, u16)>,
     },
+    DisplayUnavailable,
     AuthResult {
         ok: bool,
         server_udp_port: u16,
@@ -271,6 +273,20 @@ pub fn verify_auth_hmac(secret: &str, nonce: &[u8; 32], provided: &[u8; 32]) -> 
     mac.verify_slice(provided).is_ok()
 }
 
+/// Bind the requested display mode to this handshake. A legacy response cannot
+/// be turned into a request to attach a monitor (or vice versa).
+pub fn verify_display_hmac(
+    secret: &str, nonce: &[u8; 32], provided: &[u8; 32], width: u16, height: u16, fps: u8,
+) -> bool {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("valid HMAC key");
+    mac.update(b"zhichi-display-v2");
+    mac.update(nonce);
+    mac.update(&width.to_be_bytes());
+    mac.update(&height.to_be_bytes());
+    mac.update(&[fps]);
+    mac.verify_slice(provided).is_ok()
+}
+
 impl ControlMessage {
     pub fn encode(&self) -> Bytes {
         let mut body = BytesMut::with_capacity(64);
@@ -295,6 +311,7 @@ impl ControlMessage {
                 prefer_codec,
                 target_fps,
                 bitrate_kbps,
+                display,
             } => {
                 body.put_u8(0x02);
                 body.put_slice(hmac);
@@ -302,7 +319,12 @@ impl ControlMessage {
                 body.put_u8(*prefer_codec as u8);
                 body.put_u8(*target_fps);
                 body.put_u32(*bitrate_kbps);
+                if let Some((width, height)) = display {
+                    body.put_u16(*width);
+                    body.put_u16(*height);
+                }
             }
+            Self::DisplayUnavailable => body.put_u8(0x06),
             Self::AuthResult {
                 ok,
                 server_udp_port,
@@ -492,7 +514,7 @@ impl ControlMessage {
                 })
             }
             0x02 => {
-                ensure!(buf.remaining() == 40, "invalid AuthResponse length");
+                ensure!(matches!(buf.remaining(), 40 | 44), "invalid AuthResponse length");
                 let mut hmac = [0u8; 32];
                 buf.copy_to_slice(&mut hmac);
                 let client_udp_port = buf.get_u16();
@@ -505,8 +527,10 @@ impl ControlMessage {
                     prefer_codec,
                     target_fps,
                     bitrate_kbps,
+                    display: (buf.remaining() == 4).then(|| (buf.get_u16(), buf.get_u16())),
                 })
             }
+            0x06 if buf.is_empty() => Ok(Self::DisplayUnavailable),
             0x03 => {
                 ensure!(buf.remaining() == 16, "invalid AuthResult length");
                 let ok = buf.get_u8() != 0;
@@ -765,6 +789,15 @@ mod tests {
     }
 
     #[test]
+    fn display_signature_binds_size_and_rate() {
+        let sig = [212, 101, 144, 96, 90, 62, 250, 64, 93, 9, 217, 56, 219, 91, 2, 120, 253, 123, 41, 92, 37, 165, 85, 11, 237, 175, 3, 146, 110, 59, 27, 222];
+        assert!(verify_display_hmac("test", &[0; 32], &sig, 2732, 2048, 120));
+        assert!(!verify_display_hmac("test", &[0; 32], &sig, 2048, 2732, 120));
+        assert!(!verify_display_hmac("test", &[0; 32], &sig, 2732, 2048, 60));
+        assert!(!verify_auth_hmac("test", &[0; 32], &sig));
+    }
+
+    #[test]
     fn control_messages_roundtrip() {
         let samples = vec![
             ControlMessage::AuthChallenge {
@@ -780,6 +813,16 @@ mod tests {
                 prefer_codec: VideoCodec::H265,
                 target_fps: 60,
                 bitrate_kbps: 20_000,
+                display: None,
+            },
+            ControlMessage::DisplayUnavailable,
+            ControlMessage::AuthResponse {
+                hmac: [1; 32],
+                client_udp_port: 0,
+                prefer_codec: VideoCodec::H265,
+                target_fps: 120,
+                bitrate_kbps: 30_000,
+                display: Some((2732, 2048)),
             },
             ControlMessage::AuthResult {
                 ok: true,

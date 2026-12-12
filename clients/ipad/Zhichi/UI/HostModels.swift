@@ -12,9 +12,13 @@ struct HostProfile: Identifiable, Codable, Equatable {
     var bitrateMbps: Int = 20
     var preferTcpVideo: Bool = false
     var prefer444: Bool = true
+    var useIPadDisplay: Bool = false
+    static let displayRefreshRate = 60
+    var displayFps = HostProfile.displayRefreshRate
+    var streamFps: Int { useIPadDisplay ? displayFps : targetFps }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, host, port, secret, preferCodec, targetFps, bitrateMbps, preferTcpVideo, prefer444
+        case id, name, host, port, secret, preferCodec, targetFps, bitrateMbps, preferTcpVideo, prefer444, useIPadDisplay, displayFps
     }
 
     init(
@@ -52,6 +56,8 @@ struct HostProfile: Identifiable, Codable, Equatable {
         targetFps = try c.decodeIfPresent(Int.self, forKey: .targetFps) ?? 60
         bitrateMbps = try c.decodeIfPresent(Int.self, forKey: .bitrateMbps) ?? 20
         preferTcpVideo = try c.decodeIfPresent(Bool.self, forKey: .preferTcpVideo) ?? false
+        displayFps = try c.decodeIfPresent(Int.self, forKey: .displayFps) == 30 ? 30 : Self.displayRefreshRate
+        useIPadDisplay = try c.decodeIfPresent(Bool.self, forKey: .useIPadDisplay) ?? false
         prefer444 = try c.decodeIfPresent(Bool.self, forKey: .prefer444) ?? true
     }
 
@@ -115,7 +121,13 @@ final class HostStore: ObservableObject {
         prefer444: Bool? = nil
     ) {
         guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
-        if let fps { hosts[idx].targetFps = fps }
+        if let fps {
+            if hosts[idx].useIPadDisplay {
+                hosts[idx].displayFps = fps == 30 ? 30 : HostProfile.displayRefreshRate
+            } else {
+                hosts[idx].targetFps = fps
+            }
+        }
         if let bitrateMbps { hosts[idx].bitrateMbps = bitrateMbps }
         if let preferTcpVideo { hosts[idx].preferTcpVideo = preferTcpVideo }
         if let prefer444 {

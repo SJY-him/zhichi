@@ -151,7 +151,7 @@ struct HostListView: View {
                             RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .stroke(palette.border, lineWidth: 0.6)
                         )
-                    Image(systemName: "desktopcomputer")
+                    Image(systemName: host.useIPadDisplay ? "ipad.landscape" : "desktopcomputer")
                         .font(.system(size: 17, weight: .medium))
                         .foregroundColor(palette.primaryText)
                 }
@@ -195,7 +195,7 @@ struct HostListView: View {
             // Compact spec badges
             HStack(spacing: 6) {
                 specPill(host.effectiveCodec.label)
-                specPill("\(host.targetFps) FPS")
+                specPill("\(host.streamFps) FPS")
                 specPill("\(host.bitrateMbps)M")
                 specPill(host.preferTcpVideo ? "TCP" : "UDP")
                 Spacer()
@@ -270,12 +270,18 @@ private struct HostEditorSheet: View {
                 }
 
                 Section {
+                    Toggle("iPad 独立扩展屏", isOn: $profile.useIPadDisplay)
                     Picker("编码", selection: $profile.preferCodec) {
                         ForEach(ZhichiProto.VideoCodec.allCases) { codec in
                             Text(codec.label).tag(codec)
                         }
                     }
-                    Stepper("帧率 \(profile.targetFps) FPS", value: $profile.targetFps, in: 30...120, step: 15)
+                    if profile.useIPadDisplay {
+                        Stepper("帧率 \(profile.displayFps) FPS", value: $profile.displayFps,
+                                in: 30...HostProfile.displayRefreshRate, step: 30)
+                    } else {
+                        Stepper("帧率 \(profile.targetFps) FPS", value: $profile.targetFps, in: 30...120, step: 15)
+                    }
                     Stepper("码率 \(profile.bitrateMbps) Mbps", value: $profile.bitrateMbps, in: 4...100, step: 2)
                 }
             }

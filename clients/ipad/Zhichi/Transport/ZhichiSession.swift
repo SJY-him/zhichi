@@ -47,6 +47,7 @@ final class ZhichiSession: ObservableObject {
     private var sessionToken: UInt64 = 0
     private var serverUdpPort: UInt16 = 21981
     private var hostProfile: HostProfile?
+    private var displayRequest: ZhichiProto.DisplayRequest?
     private let udpAssembler = UdpVideoAssembler()
 
     private var pingTimer: DispatchSourceTimer?
@@ -141,7 +142,12 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
-    func connect(to profile: HostProfile) {
+    func connect(to profile: HostProfile, pixels: CGSize) {
+        let display = profile.useIPadDisplay ? ZhichiProto.DisplayRequest(pixels: pixels) : nil
+        guard !profile.useIPadDisplay || display != nil else {
+            DispatchQueue.main.async { self.state = .failed("请放大窗口后重试") }
+            return
+        }
         let trimmedHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
             DispatchQueue.main.async { self.state = .failed("主机地址为空") }
@@ -154,6 +160,7 @@ final class ZhichiSession: ObservableObject {
 
         var cleanProfile = profile
         cleanProfile.host = trimmedHost
+        cleanProfile.targetFps = profile.streamFps
 
         DispatchQueue.main.async {
             self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
@@ -167,6 +174,7 @@ final class ZhichiSession: ObservableObject {
             self.cleanupConnections()
 
             self.hostProfile = cleanProfile
+            self.displayRequest = display
             self.negotiatedCodec = cleanProfile.effectiveCodec
             self.totalFramesReceived = 0
             self.udpFramesReceived = 0
@@ -298,10 +306,11 @@ final class ZhichiSession: ObservableObject {
     }
 
     func updateVideoConfig(fps: Int, bitrateMbps: Int) {
-        let clampedFps = UInt8(max(15, min(120, fps)))
         let clampedBr = UInt32(max(2, min(100, bitrateMbps))) * 1000
         queue.async { [weak self] in
             guard let self else { return }
+            let cap = self.displayRequest == nil ? 120 : HostProfile.displayRefreshRate
+            let clampedFps = UInt8(max(15, min(cap, fps)))
             self.hostProfile?.targetFps = Int(clampedFps)
             self.hostProfile?.bitrateMbps = Int(clampedBr / 1000)
             let codec = self.negotiatedCodec
@@ -419,10 +428,18 @@ final class ZhichiSession: ObservableObject {
 
     private func handleControlMessage(_ msg: ControlMessage, gen: UInt64) {
         switch msg {
-        case let .authChallenge(_, nonce, os, w, h):
+        case let .authChallenge(version, nonce, os, w, h):
             guard let profile = hostProfile else { return }
-            let hmac = ZhichiProto.computeAuthHMAC(secret: profile.secret, nonce: nonce)
-            let fpsVal = UInt8(max(15, min(120, profile.targetFps)))
+            if displayRequest != nil && (version < ZhichiProto.version || os != .windows) {
+                DispatchQueue.main.async { self.state = .failed("扩展屏需要新版 Windows 被控端") }
+                cleanupConnections()
+                return
+            }
+            // The handshake selects the monitor refresh rate. Lower video rates
+            // are applied separately without changing Windows display topology.
+            let fpsVal = UInt8(displayRequest == nil ? max(15, min(120, profile.targetFps)) : HostProfile.displayRefreshRate)
+            let hmac = ZhichiProto.computeAuthHMAC(secret: profile.secret, nonce: nonce,
+                                                   display: displayRequest, fps: fpsVal)
             let brVal = UInt32(max(2, min(100, profile.bitrateMbps))) * 1000
             DispatchQueue.main.async {
                 self.hostOs = os
@@ -433,12 +450,24 @@ final class ZhichiSession: ObservableObject {
                 clientUdpPort: 0,
                 preferCodec: profile.effectiveCodec,
                 targetFps: fpsVal,
-                bitrateKbps: brVal
+                bitrateKbps: brVal,
+                display: displayRequest
             ))
+
+        case .displayUnavailable:
+            DispatchQueue.main.async {
+                self.state = .failed("扩展屏不可用，请检查 virtual-display-rs 0.3.1 驱动和 Windows 扩展模式")
+            }
+            cleanupConnections()
 
         case let .authResult(ok, serverUdpPort, codec, w, h, token):
             guard ok else {
                 DispatchQueue.main.async { self.state = .failed("口令认证失败") }
+                cleanupConnections()
+                return
+            }
+            if let requested = displayRequest, requested.width != w || requested.height != h {
+                DispatchQueue.main.async { self.state = .failed("扩展屏尺寸不匹配") }
                 cleanupConnections()
                 return
             }
@@ -459,6 +488,10 @@ final class ZhichiSession: ObservableObject {
                 send(.videoControl(action: .setTransportTcp, codec: codec, fps: 0, bitrateKbps: 0))
             } else {
                 startUdpMediaChannel(serverUdpPort: serverUdpPort, token: token, gen: gen)
+            }
+            if displayRequest != nil, let profile = hostProfile, profile.streamFps < HostProfile.displayRefreshRate {
+                send(.videoControl(action: .updateConfig, codec: codec, fps: UInt8(profile.streamFps),
+                                   bitrateKbps: UInt32(max(2, min(100, profile.bitrateMbps))) * 1000))
             }
             audioPlayer.setEnabled(desiredAudioEnabled)
             audioPlayer.start()

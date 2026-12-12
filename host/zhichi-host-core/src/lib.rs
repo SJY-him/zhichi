@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use zhichi_proto::{
-    parse_udp_bind_packet, read_control_message, verify_auth_hmac, write_control_message,
+    parse_udp_bind_packet, read_control_message, verify_auth_hmac, verify_display_hmac, write_control_message,
     AudioCodec, ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec,
     VideoControlAction, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
 };
@@ -218,6 +218,7 @@ impl HostRuntimeState {
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoStreamConfig {
+    pub display: Option<DisplayRegion>,
     pub codec: VideoCodec,
     pub fps: u8,
     pub bitrate_kbps: u32,
@@ -257,11 +258,41 @@ pub struct CaretRect {
     pub bottom: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRegion {
+    pub monitor: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl DisplayRegion {
+    fn desktop(self, x: i32, y: i32) -> (i32, i32) {
+        (self.x + x.clamp(0, i32::from(self.width) - 1),
+         self.y + y.clamp(0, i32::from(self.height) - 1))
+    }
+
+    fn contains(self, x: i32, y: i32) -> bool {
+        (0..i32::from(self.width)).contains(&x.saturating_sub(self.x))
+            && (0..i32::from(self.height)).contains(&y.saturating_sub(self.y))
+    }
+}
+
+// Keep the platform's removal guard alive through video shutdown, including error exits.
+pub struct DisplayLease {
+    pub region: DisplayRegion,
+    pub guard: Box<dyn Send + Sync>,
+}
+
 /// Platform-agnostic backend implemented by Windows 11 (`zhichi-host-win`)
 /// and reserved for future macOS (`zhichi-host-macos`).
 pub trait HostPlatform: Send + Sync + 'static {
     fn host_os(&self) -> HostOs;
     fn display_size(&self) -> (u16, u16);
+    fn attach_display(&self, _width: u16, _height: u16, _fps: u8) -> Result<DisplayLease> {
+        anyhow::bail!("virtual displays unsupported")
+    }
 
     /// Runs the capture + hardware encode loop until `stop` becomes true.
     #[allow(clippy::too_many_arguments)]
@@ -536,6 +567,7 @@ async fn handle_session<P: HostPlatform>(
         prefer_codec,
         target_fps,
         bitrate_kbps,
+        display,
     }) = tokio::time::timeout(Duration::from_secs(10), read_control_message(&mut reader))
         .await
         .context("auth response timeout")??
@@ -543,7 +575,11 @@ async fn handle_session<P: HostPlatform>(
         return Ok(());
     };
 
-    if !verify_auth_hmac(&config.secret, &nonce, &hmac) {
+    let authenticated = match display {
+        Some((w, h)) => verify_display_hmac(&config.secret, &nonce, &hmac, w, h, target_fps),
+        None => verify_auth_hmac(&config.secret, &nonce, &hmac),
+    };
+    if !authenticated {
         log::warn!("Auth failed from {peer_addr}");
         let _ = write_control_message(
             &mut writer,
@@ -560,6 +596,15 @@ async fn handle_session<P: HostPlatform>(
         return Ok(());
     }
 
+    if let Some((w, h)) = display {
+        if ![w, h].iter().all(|d| (480..=4096).contains(d) && d % 2 == 0)
+            || u32::from(w) * u32::from(h) > 8_388_608 || !(30..=120).contains(&target_fps)
+        {
+            write_control_message(&mut writer, &ControlMessage::DisplayUnavailable).await?;
+            return Ok(());
+        }
+    }
+
     // Preempt any previous active or zombie session and wait for it to finish
     // releasing DXGI Desktop Duplication before starting our own capture pipeline.
     if let Some((prev_stop, prev_notify)) = active_session_cancel.lock().unwrap().take() {
@@ -568,6 +613,23 @@ async fn handle_session<P: HostPlatform>(
         prev_notify.notify_waiters();
     }
     let _session_guard = active_session_lock.lock().await;
+
+    let lease = if let Some((w, h)) = display {
+        let plat = platform.clone();
+        match tokio::task::spawn_blocking(move || plat.attach_display(w, h, target_fps)).await? {
+            Ok(lease) => Some(lease),
+            Err(e) => {
+                log::warn!("Virtual display unavailable: {e:#}");
+                write_control_message(&mut writer, &ControlMessage::DisplayUnavailable).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let region = lease.as_ref().map(|l| l.region);
+    let (disp_w, disp_h) = display.unwrap_or((disp_w, disp_h));
+    let desktop = |x, y| region.map_or((x, y), |r| r.desktop(x, y));
 
     let mut token_bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut token_bytes);
@@ -767,7 +829,12 @@ async fn handle_session<P: HostPlatform>(
                     }
                 }
 
-                if let Some(snap) = plat.cursor_snapshot() {
+                if let Some(mut snap) = plat.cursor_snapshot() {
+                    if let Some(r) = region {
+                        snap.visible &= r.contains(snap.x, snap.y);
+                        snap.x -= r.x;
+                        snap.y -= r.y;
+                    }
                     if last != Some(snap) {
                         last = Some(snap);
                         let _ = tx.try_send(ControlMessage::CursorState {
@@ -801,6 +868,7 @@ async fn handle_session<P: HostPlatform>(
             .name("zhichi-video".into())
             .spawn(move || {
                 let initial = VideoStreamConfig {
+                    display: region,
                     codec: prefer_codec,
                     fps,
                     bitrate_kbps: bitrate,
@@ -979,21 +1047,43 @@ async fn handle_session<P: HostPlatform>(
                 audio_enabled.store(enabled, Ordering::Relaxed);
             }
             ControlMessage::MouseMoveRelative { dx, dy } => {
-                platform.mouse_move_relative(dx, dy);
+                if let Some(r) = region {
+                    if let Some(pos) = platform.cursor_snapshot() {
+                        let (x, y) = if r.contains(pos.x, pos.y) {
+                            (pos.x - r.x, pos.y - r.y)
+                        } else {
+                            (i32::from(r.width) / 2, i32::from(r.height) / 2)
+                        };
+                        let (x, y) = r.desktop(x + i32::from(dx), y + i32::from(dy));
+                        platform.mouse_move_absolute(x, y);
+                    }
+                } else {
+                    platform.mouse_move_relative(dx, dy);
+                }
             }
             ControlMessage::MouseMoveAbsolute { x, y } => {
+                let (x, y) = desktop(x, y);
                 platform.mouse_move_absolute(x, y);
             }
             ControlMessage::MouseButton { button, down } => {
+                if down && region.is_some_and(|r| !platform.cursor_snapshot()
+                    .is_some_and(|p| r.contains(p.x, p.y))) {
+                    continue;
+                }
                 platform.mouse_button(button, down);
             }
             ControlMessage::MouseWheel { dx, dy } => {
+                if region.is_some_and(|r| !platform.cursor_snapshot()
+                    .is_some_and(|p| r.contains(p.x, p.y))) {
+                    continue;
+                }
                 platform.mouse_wheel(dx, dy);
             }
             ControlMessage::KeyEvent { usb_hid, down } => {
                 platform.key_event(usb_hid, down);
             }
             ControlMessage::TouchEvent { slot, phase, x, y } => {
+                let (x, y) = desktop(x, y);
                 platform.touch_event(slot, phase, x, y);
             }
             ControlMessage::PenEvent {
@@ -1003,6 +1093,7 @@ async fn handle_session<P: HostPlatform>(
                 y,
                 pressure,
             } => {
+                let (x, y) = desktop(x, y);
                 platform.pen_event(phase, flags, x, y, pressure);
             }
             ControlMessage::QueryTextCaret => {
@@ -1013,6 +1104,16 @@ async fn handle_session<P: HostPlatform>(
                         .await
                         .ok()
                         .flatten();
+                    let rect = rect.and_then(|mut caret| {
+                        if let Some(r) = region {
+                            if !r.contains(caret.left, caret.top) { return None; }
+                            caret.left -= r.x;
+                            caret.right -= r.x;
+                            caret.top -= r.y;
+                            caret.bottom -= r.y;
+                        }
+                        Some(caret)
+                    });
                     let reply = match rect {
                         Some(r) => ControlMessage::TextCaretRect {
                             valid: true,
@@ -1076,6 +1177,8 @@ async fn handle_session<P: HostPlatform>(
     drop(tx_audio);
     drop(tx_tcp_video);
     drop(tx_udp);
+    // A stalled TCP peer must not hold a virtual display open after disconnect.
+    if lease.is_some() { writer_task.abort(); }
     let _ = writer_task.await;
     let _ = udp_sender_task.await;
     if let Ok(handle) = audio_handle {
@@ -1091,4 +1194,17 @@ async fn handle_session<P: HostPlatform>(
         .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    #[test]
+    fn maps_negative_origin_and_clamps_to_last_pixel() {
+        let r = DisplayRegion { monitor: 1, x: -2048, y: -100, width: 2048, height: 1536 };
+        assert_eq!(r.desktop(i32::MIN, -1), (-2048, -100));
+        assert_eq!(r.desktop(2048, i32::MAX), (-1, 1435));
+        assert!(r.contains(-1, 1435));
+        assert!(!r.contains(0, 0));
+    }
 }

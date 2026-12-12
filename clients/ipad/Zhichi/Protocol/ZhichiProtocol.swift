@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 enum ZhichiProto {
-    static let version: UInt16 = 1
+    static let version: UInt16 = 2
     static let maxFrameLen: Int = 16 * 1024 * 1024
     static let udpMagicBind: UInt8 = 0xF0
     static let udpMagicVideoChunk: UInt8 = 0xF1
@@ -58,11 +58,33 @@ enum ZhichiProto {
         case setTransportUdp = 4
     }
 
-    static func computeAuthHMAC(secret: String, nonce: Data) -> Data {
+    struct DisplayRequest {
+        let width: UInt16
+        let height: UInt16
+
+        init?(pixels: CGSize) {
+            guard pixels.width.isFinite, pixels.height.isFinite,
+                  pixels.width >= 480, pixels.height >= 480 else { return nil }
+            let factor = min(1, 4096 / max(pixels.width, pixels.height),
+                             (8_388_608 / (pixels.width * pixels.height)).squareRoot())
+            width = UInt16((pixels.width * factor / 2).rounded(.down)) * 2
+            height = UInt16((pixels.height * factor / 2).rounded(.down)) * 2
+            guard width >= 480, height >= 480 else { return nil }
+        }
+    }
+
+    static func computeAuthHMAC(secret: String, nonce: Data, display: DisplayRequest?, fps: UInt8) -> Data {
         let key = SymmetricKey(data: Data(secret.utf8))
         var hmac = HMAC<SHA256>(key: key)
-        hmac.update(data: Data("zhichi-v1".utf8))
+        hmac.update(data: Data((display == nil ? "zhichi-v1" : "zhichi-display-v2").utf8))
         hmac.update(data: nonce)
+        if let display {
+            var mode = Data()
+            mode.appendBE(display.width)
+            mode.appendBE(display.height)
+            mode.append(fps)
+            hmac.update(data: mode)
+        }
         return Data(hmac.finalize())
     }
 
@@ -76,7 +98,8 @@ enum ZhichiProto {
 
 enum ControlMessage {
     case authChallenge(version: UInt16, nonce: Data, hostOs: ZhichiProto.HostOs, width: UInt16, height: UInt16)
-    case authResponse(hmac: Data, clientUdpPort: UInt16, preferCodec: ZhichiProto.VideoCodec, targetFps: UInt8, bitrateKbps: UInt32)
+    case authResponse(hmac: Data, clientUdpPort: UInt16, preferCodec: ZhichiProto.VideoCodec, targetFps: UInt8, bitrateKbps: UInt32, display: ZhichiProto.DisplayRequest?)
+    case displayUnavailable
     case authResult(ok: Bool, serverUdpPort: UInt16, codec: ZhichiProto.VideoCodec, width: UInt16, height: UInt16, sessionToken: UInt64)
     case ping(clientTsUs: UInt64)
     case pong(clientTsUs: UInt64, serverTsUs: UInt64)
@@ -101,13 +124,17 @@ enum ControlMessage {
     func encodeFramed() -> Data {
         var body = Data()
         switch self {
-        case let .authResponse(hmac, clientUdpPort, preferCodec, targetFps, bitrateKbps):
+        case let .authResponse(hmac, clientUdpPort, preferCodec, targetFps, bitrateKbps, display):
             body.append(0x02)
             body.append(hmac)
             body.appendBE(clientUdpPort)
             body.append(preferCodec.rawValue)
             body.append(targetFps)
             body.appendBE(bitrateKbps)
+            if let display {
+                body.appendBE(display.width)
+                body.appendBE(display.height)
+            }
         case let .ping(clientTsUs):
             body.append(0x04)
             body.appendBE(clientTsUs)
@@ -192,6 +219,8 @@ enum ControlMessage {
                   let h = r.readU16(),
                   let tok = r.readU64() else { return nil }
             return .authResult(ok: ok != 0, serverUdpPort: udpPort, codec: codec, width: w, height: h, sessionToken: tok)
+        case 0x06 where payload.count == 1:
+            return .displayUnavailable
         case 0x05:
             guard let c = r.readU64(), let s = r.readU64() else { return nil }
             return .pong(clientTsUs: c, serverTsUs: s)
