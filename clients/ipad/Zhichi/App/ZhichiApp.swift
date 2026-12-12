@@ -175,18 +175,19 @@ final class ZhichiRootHostingController: UIHostingController<ZhichiRootView> {
 
 struct ZhichiRootView: View {
     @StateObject private var store = HostStore()
-    @State private var activeHost: HostProfile?
+    @State private var activeConnection: (host: HostProfile, windowOnly: Bool)?
 
     var body: some View {
         Group {
-            if let host = activeHost {
+            if let connection = activeConnection {
+                let host = connection.host
                 let latest = store.hosts.first(where: { $0.id == host.id }) ?? host
-                RemoteSessionView(profile: latest, hostStore: store) {
-                    activeHost = nil
+                RemoteSessionView(profile: latest, hostStore: store, windowOnly: connection.windowOnly) {
+                    activeConnection = nil
                 }
             } else {
-                HostListView(store: store) { selected in
-                    activeHost = selected
+                HostListView(store: store) { selected, windowOnly in
+                    activeConnection = (selected, windowOnly)
                 }
             }
         }

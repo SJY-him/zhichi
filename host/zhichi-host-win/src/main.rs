@@ -3,6 +3,7 @@
 mod audio;
 mod caret;
 mod gui;
+mod driver;
 mod hid;
 mod input;
 mod ipc;
@@ -11,6 +12,7 @@ mod privacy;
 mod service;
 mod sysinfo;
 mod video;
+mod window_capture;
 mod virtual_display;
 
 use anyhow::Result;
@@ -59,6 +61,30 @@ impl HostPlatform for WindowsPlatform {
 
     fn attach_display(&self, width: u16, height: u16, fps: u8) -> Result<zhichi_host_core::DisplayLease> {
         virtual_display::attach(width, height, fps)
+    }
+
+    fn list_windows(&self) -> Result<Vec<(usize, u32, String)>> {
+        window_capture::list()
+    }
+
+    fn prepare_window(&self, handle: usize, pid: u32) -> Result<zhichi_host_core::WindowTarget> {
+        window_capture::prepare(handle, pid)
+    }
+
+    fn activate_window(&self, window: zhichi_host_core::WindowTarget) {
+        window_capture::activate(window);
+    }
+
+    fn window_region(&self, window: zhichi_host_core::WindowTarget) -> Option<zhichi_host_core::DisplayRegion> {
+        window_capture::region(window)
+    }
+
+    fn window_focused(&self, window: zhichi_host_core::WindowTarget) -> bool {
+        window_capture::focused(window)
+    }
+
+    fn window_contains_point(&self, window: zhichi_host_core::WindowTarget, x: i32, y: i32) -> bool {
+        window_capture::contains_point(window, x, y)
     }
 
     fn run_video_pipeline(
@@ -249,6 +275,7 @@ fn run_video_self_test() -> Result<()> {
     video::run_win_video_pipeline(
         VideoStreamConfig {
             display: None,
+            window: None,
             codec: VideoCodec::H265_444,
             fps: 60,
             bitrate_kbps: 20_000,
@@ -379,6 +406,14 @@ fn main() -> Result<()> {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    if args.len() == 2 && matches!(args[1].as_str(), "--install-display" | "--remove-display") {
+        init_logging(Some("zhichi-driver.log"));
+        return driver::manage(args[1] == "--install-display").map_err(|e| {
+            log::error!("{e:#}");
+            e
+        });
     }
 
     if is_service {

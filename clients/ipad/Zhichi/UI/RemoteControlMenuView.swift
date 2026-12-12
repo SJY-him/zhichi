@@ -6,6 +6,8 @@ struct RemoteControlMenuView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var session: ZhichiSession
     let useIPadDisplay: Bool
+    let windowOnly: Bool
+    let onChooseWindow: () -> Void
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
     @Binding var autoClipboardSync: Bool
@@ -120,18 +122,20 @@ struct RemoteControlMenuView: View {
     private var controlTab: some View {
         VStack(spacing: 12) {
             cardGroup {
-                toggleRow(
-                    "隐私屏",
-                    isOn: Binding(
-                        get: { session.privacyModeEnabled },
-                        set: { session.setPrivacyMode($0) }
+                if !windowOnly {
+                    toggleRow(
+                        "隐私屏",
+                        isOn: Binding(
+                            get: { session.privacyModeEnabled },
+                            set: { session.setPrivacyMode($0) }
+                        )
                     )
-                )
-                rowDivider
-                toggleRow("远程音频", isOn: $audioEnabled)
-                rowDivider
-                toggleRow("自动剪贴板", isOn: $autoClipboardSync)
-                rowDivider
+                    rowDivider
+                    toggleRow("远程音频", isOn: $audioEnabled)
+                    rowDivider
+                    toggleRow("自动剪贴板", isOn: $autoClipboardSync)
+                    rowDivider
+                }
                 toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
                 rowDivider
                 toggleRow("锁定画布", isOn: $canvasLocked)
@@ -183,33 +187,38 @@ struct RemoteControlMenuView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             cardGroup {
-                actionRow(clipboardSentHint ? "已发送剪贴板" : "发送剪贴板", icon: "doc.on.clipboard") {
-                    if let text = UIPasteboard.general.string, !text.isEmpty {
-                        session.sendClipboardText(text)
-                        clipboardSentHint = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                            clipboardSentHint = false
+                if windowOnly {
+                    actionRow("选择其他窗口", icon: "macwindow", action: onChooseWindow)
+                    rowDivider
+                } else {
+                    actionRow(clipboardSentHint ? "已发送剪贴板" : "发送剪贴板", icon: "doc.on.clipboard") {
+                        if let text = UIPasteboard.general.string, !text.isEmpty {
+                            session.sendClipboardText(text)
+                            clipboardSentHint = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                clipboardSentHint = false
+                            }
                         }
                     }
-                }
-                rowDivider
-                if useIPadDisplay {
-                    actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
-                        sendCombo([0xE3, 0xE1, 0x4F]) // Win + Shift + Right
+                    rowDivider
+                    if useIPadDisplay {
+                        actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
+                            sendCombo([0xE3, 0xE1, 0x4F]) // Win + Shift + Right
+                            isPresented = false
+                        }
+                        rowDivider
+                    }
+                    actionRow("任务管理器", icon: "cpu") {
+                        sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
+                        isPresented = false
+                    }
+                    rowDivider
+                    actionRow("锁定远程电脑", icon: "lock") {
+                        sendCombo([0xE3, 0x0F]) // Win + L
                         isPresented = false
                     }
                     rowDivider
                 }
-                actionRow("任务管理器", icon: "cpu") {
-                    sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
-                    isPresented = false
-                }
-                rowDivider
-                actionRow("锁定远程电脑", icon: "lock") {
-                    sendCombo([0xE3, 0x0F]) // Win + L
-                    isPresented = false
-                }
-                rowDivider
                 actionRow("重置画布缩放", icon: "arrow.up.left.and.arrow.down.right") {
                     onResetCanvas()
                     isPresented = false

@@ -4,6 +4,7 @@ struct RemoteSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
     let profile: HostProfile
     @ObservedObject var hostStore: HostStore
+    let windowOnly: Bool
     let onExit: () -> Void
 
     @StateObject private var session = ZhichiSession()
@@ -34,8 +35,10 @@ struct RemoteSessionView: View {
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
 
+    private var useIPadDisplay: Bool { !windowOnly && profile.useIPadDisplay }
+
     private var pointerLockAllowed: Bool {
-        !showControlMenu && !showKeymapMenu && !keymapStore.editing && !showNativeKeyboard
+        session.state == .connected && !showControlMenu && !showKeymapMenu && !keymapStore.editing && !showNativeKeyboard
     }
 
     var body: some View {
@@ -121,7 +124,7 @@ struct RemoteSessionView: View {
                 }
 
                 // 6. Native full-function virtual keyboard OR sleek floating dock toolbar
-                if !keymapStore.editing {
+                if !keymapStore.editing && session.state == .connected {
                     VStack(spacing: 0) {
                         Spacer()
                         if showNativeKeyboard {
@@ -167,10 +170,15 @@ struct RemoteSessionView: View {
                 }
 
                 // 8. Unified monochrome frosted-glass control center
-                if showControlMenu {
+                if showControlMenu && session.state == .connected {
                     RemoteControlMenuView(
                         session: session,
-                        useIPadDisplay: profile.useIPadDisplay,
+                        useIPadDisplay: useIPadDisplay,
+                        windowOnly: windowOnly,
+                        onChooseWindow: {
+                            showControlMenu = false
+                            startSession(profile, size: viewport)
+                        },
                         isPresented: $showControlMenu,
                         audioEnabled: $audioEnabled,
                         autoClipboardSync: $autoClipboardSync,
@@ -186,7 +194,7 @@ struct RemoteSessionView: View {
                         onPersistStreamConfig: { fps, br, tcp, chroma444 in
                             hostStore.updateStreamSettings(
                                 id: profile.id,
-                                fps: fps,
+                                fps: windowOnly ? nil : fps,
                                 bitrateMbps: br,
                                 preferTcpVideo: tcp,
                                 prefer444: chroma444
@@ -196,7 +204,7 @@ struct RemoteSessionView: View {
                 }
 
                 // 9. Game Keymap scheme manager overlay
-                if showKeymapMenu {
+                if showKeymapMenu && session.state == .connected {
                     GameKeymapMenuOverlay(
                         store: keymapStore,
                         isPresented: $showKeymapMenu
@@ -214,7 +222,7 @@ struct RemoteSessionView: View {
             session.setAudioEnabled(enabled)
         }
         .onChange(of: autoClipboardSync) { enabled in
-            session.setAutoClipboardSync(enabled)
+            session.setAutoClipboardSync(enabled && !windowOnly)
         }
         .onDisappear {
             keyboardController.releaseAllKeys()
@@ -224,7 +232,14 @@ struct RemoteSessionView: View {
     }
 
     private func startSession(_ profile: HostProfile, size: CGSize) {
-        targetFps = profile.streamFps
+        if windowOnly {
+            showControlMenu = false
+            showKeymapMenu = false
+            showNativeKeyboard = false
+            keyboardController.releaseAllKeys()
+            resetTrigger += 1
+        }
+        targetFps = windowOnly ? profile.targetFps : profile.streamFps
         bitrateMbps = profile.bitrateMbps
         keymapStore.resetForSessionBoundary()
         let currentSession = session
@@ -232,11 +247,11 @@ struct RemoteSessionView: View {
             currentSession?.send(.keyEvent(usbHid: hid, down: down))
         }
         session.setAudioEnabled(audioEnabled)
-        session.setAutoClipboardSync(autoClipboardSync)
+        session.setAutoClipboardSync(autoClipboardSync && !windowOnly)
         // The Metal canvas extends under the home indicator. Safe-area geometry
         // alone would request a shorter display and leave bars on the iPad.
         var pixels = CGSize(width: size.width * displayScale, height: size.height * displayScale)
-        if profile.useIPadDisplay,
+        if !windowOnly && profile.useIPadDisplay,
            let window = ZhichiPointerLockBridge.shared.rootController?.viewIfLoaded?.window,
            let screen = window.windowScene?.screen {
             let bounds = window.bounds.size
@@ -250,7 +265,7 @@ struct RemoteSessionView: View {
                 pixels = CGSize(width: bounds.width * screen.scale, height: bounds.height * screen.scale)
             }
         }
-        session.connect(to: profile, pixels: pixels)
+        session.connect(to: profile, pixels: pixels, windowOnly: windowOnly)
     }
 
     private func dismissNativeKeyboard() {
@@ -266,7 +281,7 @@ struct RemoteSessionView: View {
             case .connecting, .authenticating:
                 ProgressView()
                     .tint(palette.primaryText)
-                Text(session.state == .connecting ? "正在连接" : (profile.useIPadDisplay ? "正在连接扩展屏" : "正在认证"))
+                Text(session.state == .connecting ? "正在连接" : (windowOnly ? "正在连接窗口" : (useIPadDisplay ? "正在连接扩展屏" : "正在认证")))
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundColor(palette.primaryText)
                 if !session.statusDetail.isEmpty {
@@ -275,6 +290,32 @@ struct RemoteSessionView: View {
                         .foregroundColor(palette.secondaryText)
                         .multilineTextAlignment(.center)
                 }
+            case .choosingWindow(let titles):
+                Text(titles.isEmpty ? "没有可用窗口" : "选择 Windows 窗口")
+                    .font(.headline)
+                    .foregroundColor(palette.primaryText)
+                if !titles.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(titles.indices, id: \.self) { index in
+                                Button {
+                                    session.selectWindow(at: index)
+                                } label: {
+                                    Label(titles[index], systemImage: "macwindow")
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(palette.primaryText)
+                                .background(palette.controlFill, in: RoundedRectangle(cornerRadius: 9))
+                            }
+                        }
+                    }
+                    .frame(width: 300, height: CGFloat(min(titles.count, 6)) * 48)
+                }
+                statusButtons(primaryTitle: "刷新")
             case .connected:
                 ProgressView()
                     .tint(palette.primaryText)

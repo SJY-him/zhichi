@@ -366,6 +366,14 @@ pub fn launch_elevated_self(arg: &str) -> Result<()> {
         };
         ShellExecuteExW(&mut sei).context("ShellExecuteExW(runas) cancelled or failed")?;
         if !sei.hProcess.0.is_null() {
+            if arg.ends_with("-display") {
+                let mut code = 1;
+                let done = WaitForSingleObject(sei.hProcess, 120_000) == WAIT_OBJECT_0;
+                let read = windows::Win32::System::Threading::GetExitCodeProcess(sei.hProcess, &mut code);
+                let _ = CloseHandle(sei.hProcess);
+                anyhow::ensure!(done && read.is_ok() && code == 0, "driver operation failed: {code}");
+                return Ok(());
+            }
             let _ = WaitForSingleObject(sei.hProcess, 15_000);
             let _ = CloseHandle(sei.hProcess);
         }

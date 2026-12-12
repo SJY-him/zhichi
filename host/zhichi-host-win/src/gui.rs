@@ -78,7 +78,7 @@ const WINDOW_CLASS_NAME: PCWSTR = w!("ZhichiHostWindowClass");
 const WINDOW_TITLE: PCWSTR = w!("咫尺");
 
 const LOGICAL_WIDTH: f32 = 420.0;
-const LOGICAL_HEIGHT: f32 = 582.0;
+const LOGICAL_HEIGHT: f32 = 634.0;
 
 const WM_APP_TRAY: u32 = WM_APP + 10;
 const WM_APP_SHOW: u32 = WM_APP + 11;
@@ -114,6 +114,7 @@ enum HitId {
     Fps(u8),
     Bitrate(u32),
     ServiceToggle,
+    DisplayDriver,
     AutostartToggle,
     PrivacyToggle,
     QuitApp,
@@ -383,6 +384,8 @@ struct AppState {
     runtime: Arc<HostRuntimeState>,
     privacy: Arc<PrivacyController>,
     embedded: Arc<EmbeddedServerController>,
+    driver_state: crate::driver::State,
+    driver_task: Option<crate::driver::Pending>,
     service_running: bool,
     service_busy: Arc<std::sync::atomic::AtomicBool>,
     remote_worker: Option<WorkerRemoteSnapshot>,
@@ -641,6 +644,15 @@ impl AppState {
                     }
                     self.invalidate();
                 }
+            }
+            HitId::DisplayDriver => {
+                if self.driver_task.is_some() { return; }
+                if snap.connected_peer.is_some() {
+                    self.show_toast("请先断开远程连接");
+                } else {
+                    self.driver_task = Some(crate::driver::start(Some(self.driver_state)));
+                }
+                self.invalidate();
             }
             HitId::ServiceToggle => {
                 if self.service_busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -1190,7 +1202,7 @@ impl AppState {
 
         // --- 6. Bottom Controls Card (Row 1: Service Mode + Privacy Screen; Row 2: Autostart + Quit) ---
         y += 138.0;
-        let footer_r = rect(pad, y, content_w, 102.0);
+        let footer_r = rect(pad, y, content_w, 154.0);
         rt.FillRoundedRectangle(&rrect(footer_r, 14.0), &b_card);
         rt.DrawRoundedRectangle(&rrect(footer_r, 14.0), &b_border, 1.0, None);
 
@@ -1283,6 +1295,26 @@ impl AppState {
             &b_sec,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
+
+        let top = footer_r.top + 104.0;
+        rt.DrawLine(pt2(footer_r.left + 14.0, top - 1.0),
+            pt2(footer_r.right - 14.0, top - 1.0), &b_border, 0.8, None);
+        let (label, action) = if self.driver_task.is_some() {
+            ("虚拟显示驱动", "处理中…")
+        } else {
+            self.driver_state.labels()
+        };
+        draw_text(rt, label, &self.gfx.fmt_body,
+            rect(footer_r.left + 16.0, top, 238.0, 50.0), &b_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let button = rect(footer_r.right - 116.0, top + 9.0, 102.0, 32.0);
+        if self.driver_task.is_none() {
+            self.push_hit(HitId::DisplayDriver, button, false);
+            if self.hover == Some(HitId::DisplayDriver) {
+                rt.FillRoundedRectangle(&rrect(button, 9.0), &b_hover);
+            }
+        }
+        rt.DrawRoundedRectangle(&rrect(button, 9.0), &b_border, 1.0, None);
+        draw_text(rt, action, &self.gfx.fmt_pill, button, &b_text, DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Subtle outer border for crisp glass edge
         rt.DrawRoundedRectangle(
@@ -1558,6 +1590,8 @@ unsafe fn run_gui_inner(
         runtime,
         privacy,
         embedded,
+        driver_state: crate::driver::State::Error,
+        driver_task: Some(crate::driver::start(None)),
         service_running: initial_svc || initial_remote.is_some(),
         service_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         remote_worker: initial_remote,
@@ -1759,6 +1793,11 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if let Some(st) = get_state(hwnd) {
                 st.tick_counter = st.tick_counter.wrapping_add(1);
+                if let Some((state, notice)) = st.driver_task.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    st.driver_task = None;
+                    st.driver_state = state;
+                    if let Some(text) = notice { st.show_toast(text); }
+                }
                 if st.editing_secret {
                     st.caret_visible = !st.caret_visible;
                 }

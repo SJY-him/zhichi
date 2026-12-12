@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorEnumerator1,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
     DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
 };
-use zhichi_host_core::{DisplayRegion, EncodedVideoPacket, VideoStreamConfig};
+use zhichi_host_core::{DisplayRegion, EncodedVideoPacket, VideoStreamConfig, WindowTarget};
 use zhichi_proto::VideoCodec;
 
 // Exact Windows SDK codecapi.h GUIDs (ICodecAPI)
@@ -153,6 +153,8 @@ struct GpuBgraToNv12 {
     raw_desktop_bgra: ID3D11Texture2D,
     gdi_cursor_tex: Option<ID3D11Texture2D>,
     bgra_copy: ID3D11Texture2D,
+    width: u32,
+    height: u32,
     bgra_input_view: ID3D11VideoProcessorInputView,
     nv12_ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     nv12_index: usize,
@@ -440,6 +442,8 @@ impl GpuBgraToNv12 {
             raw_desktop_bgra,
             gdi_cursor_tex,
             bgra_copy,
+            width,
+            height,
             bgra_input_view,
             nv12_ring,
             nv12_index: 0,
@@ -546,7 +550,16 @@ impl GpuBgraToNv12 {
         src_bgra: &ID3D11Texture2D,
         need_nv12: bool,
     ) -> Result<()> {
-        context.CopyResource(&self.bgra_copy, src_bgra);
+        let mut source = D3D11_TEXTURE2D_DESC::default();
+        src_bgra.GetDesc(&mut source);
+        if (source.Width, source.Height) == (self.width, self.height) {
+            context.CopyResource(&self.bgra_copy, src_bgra);
+        } else {
+            anyhow::ensure!(source.Width >= self.width && source.Height >= self.height,
+                "capture texture is smaller than the encode dimensions");
+            let crop = D3D11_BOX { right: self.width, bottom: self.height, back: 1, ..Default::default() };
+            context.CopySubresourceRegion(&self.bgra_copy, 0, 0, 0, 0, src_bgra, 0, Some(&crop));
+        }
         if need_nv12 {
             self.nv12_index = (self.nv12_index + 1) % self.nv12_ring.len();
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -583,15 +596,16 @@ struct WgcCapture {
     closed: Arc<AtomicBool>,
     width: u32,
     height: u32,
+    capture_size: windows::Graphics::SizeInt32,
     converter: GpuBgraToNv12,
     has_frame: bool,
 }
 
 impl WgcCapture {
-    fn new(display: Option<DisplayRegion>) -> Result<Self> {
+    fn new(display: Option<DisplayRegion>, window: Option<WindowTarget>) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-            let (adapter, hmonitor, desktop_left, desktop_top) = if let Some(r) = display {
+            let (adapter, hmonitor, desktop_left, desktop_top) = if display.is_some() || window.is_some() {
                 // Indirect displays need not be DXGI outputs. WGC can capture their
                 // HMONITOR onto a separate hardware D3D device (prefer NVENC).
                 let mut hardware = None;
@@ -608,7 +622,8 @@ impl WgcCapture {
                     }
                     if nvidia { break; }
                 }
-                (hardware.context("no hardware adapter for WGC")?, HMONITOR(r.monitor as _), r.x, r.y)
+                let (monitor, x, y) = display.map_or((0, 0, 0), |r| (r.monitor, r.x, r.y));
+                (hardware.context("no hardware adapter for WGC")?, HMONITOR(monitor as _), x, y)
             } else {
                 let (adapter, _, desc) = capture_output(&factory, None)?;
                 (adapter, desc.Monitor, desc.DesktopCoordinates.left, desc.DesktopCoordinates.top)
@@ -643,9 +658,11 @@ impl WgcCapture {
 
             let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .context("GraphicsCaptureItem factory")?;
-            let item: GraphicsCaptureItem = interop
-                .CreateForMonitor(hmonitor)
-                .context("CreateForMonitor")?;
+            let item: GraphicsCaptureItem = if let Some(window) = window {
+                crate::window_capture::capture_item(window.handle)?
+            } else {
+                interop.CreateForMonitor(hmonitor).context("CreateForMonitor")?
+            };
 
             let item_size = item.Size().context("GraphicsCaptureItem::Size")?;
             if item_size.Width <= 0 || item_size.Height <= 0 {
@@ -655,8 +672,13 @@ impl WgcCapture {
                 || item_size.Height != i32::from(r.height)) {
                 bail!("virtual WGC size changed");
             }
-            let cap_w = item_size.Width as u32;
-            let cap_h = item_size.Height as u32;
+            let (cap_w, cap_h) = if let Some(w) = window {
+                anyhow::ensure!((item_size.Width, item_size.Height) == (w.raw_width.into(), w.raw_height.into()),
+                    "window size changed during connection");
+                (u32::from(w.width()), u32::from(w.height()))
+            } else {
+                (item_size.Width as u32, item_size.Height as u32)
+            };
 
             let converter =
                 GpuBgraToNv12::new(&device, &context, cap_w, cap_h, desktop_left, desktop_top)?;
@@ -704,7 +726,7 @@ impl WgcCapture {
             let session = pool
                 .CreateCaptureSession(&item)
                 .context("CreateCaptureSession")?;
-            let _ = session.SetIsBorderRequired(false);
+            if window.is_none() { let _ = session.SetIsBorderRequired(false); }
             let _ = session.SetIsCursorCaptureEnabled(true);
             let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
             session.StartCapture().context("StartCapture")?;
@@ -723,6 +745,7 @@ impl WgcCapture {
                 closed,
                 width: cap_w,
                 height: cap_h,
+                capture_size: item_size,
                 converter,
                 has_frame: false,
             })
@@ -767,9 +790,9 @@ impl WgcCapture {
 
         unsafe {
             let sz = frame.ContentSize().context("frame.ContentSize")?;
-            if sz.Width as u32 != self.width || sz.Height as u32 != self.height {
+            if sz.Width != self.capture_size.Width || sz.Height != self.capture_size.Height {
                 bail!(
-                    "WGC monitor resolution changed: {}x{} -> {}x{}",
+                    "WGC capture size changed: {}x{} -> {}x{}",
                     self.width,
                     self.height,
                     sz.Width,
@@ -1775,6 +1798,7 @@ pub fn run_encoder_only_self_test() -> Result<()> {
                 height,
                 VideoStreamConfig {
                     display: None,
+                    window: None,
                     codec: VideoCodec::H265,
                     fps: 60,
                     bitrate_kbps: 20_000,
@@ -2127,8 +2151,8 @@ pub fn run_win_video_pipeline(
             let mut encoder_opt: Option<VideoEncoder> = None;
 
             while !stop.load(Ordering::Relaxed) {
-                if initial.display.is_some() && frame_id == 0 && started.elapsed() > Duration::from_secs(10) {
-                    bail!("timed out waiting for first virtual display frame");
+                if (initial.display.is_some() || initial.window.is_some()) && frame_id == 0 && started.elapsed() > Duration::from_secs(10) {
+                    bail!("timed out waiting for first capture frame");
                 }
                 let req_codec = VideoCodec::try_from(target_codec.load(Ordering::Relaxed))
                     .unwrap_or(last_requested_codec);
@@ -2148,7 +2172,10 @@ pub fn run_win_video_pipeline(
                     }
                     let on_default = crate::service::active_input_desktop_is_default();
                     let using_wgc = capture_opt.as_ref().is_some_and(|c| c.is_wgc());
-                    if using_wgc && !on_default {
+                    if let Some(window) = initial.window {
+                        anyhow::ensure!(on_default && crate::window_capture::region(window).is_some(),
+                            "window closed, minimized, resized, or desktop locked");
+                    } else if using_wgc && !on_default {
                         log::info!("Active desktop left Default (Lock/UAC), switching WGC -> DXGI");
                         encoder_opt = None;
                         capture_opt = None;
@@ -2167,8 +2194,12 @@ pub fn run_win_video_pipeline(
                     if let Some(region) = initial.display {
                         crate::virtual_display::check_region(region)?;
                     }
-                    let cap_res = if on_default && !wgc_unavailable {
-                        match WgcCapture::new(initial.display) {
+                    let cap_res = if let Some(window) = initial.window {
+                        anyhow::ensure!(on_default && crate::window_capture::region(window).is_some(),
+                            "window is no longer available");
+                        WgcCapture::new(None, Some(window)).map(CaptureBackend::Wgc)
+                    } else if on_default && !wgc_unavailable {
+                        match WgcCapture::new(initial.display, None) {
                             Ok(wgc) => Ok(CaptureBackend::Wgc(wgc)),
                             Err(e) => {
                                 log::warn!("WgcCapture init failed ({e:#}), falling back to DXGI...");
@@ -2185,6 +2216,9 @@ pub fn run_win_video_pipeline(
                             last_wake_nudge = Instant::now() - Duration::from_millis(120);
                         }
                         Err(e) => {
+                            if initial.window.is_some() {
+                                return Err(e.context("cannot capture selected window"));
+                            }
                             if initial.display.is_some() {
                                 return Err(e.context("cannot capture iPad display"));
                             }
@@ -2208,6 +2242,7 @@ pub fn run_win_video_pipeline(
                         cap.height(),
                         VideoStreamConfig {
                             display: initial.display,
+                            window: initial.window,
                             codec: req_codec,
                             fps,
                             bitrate_kbps: cur_bitrate,
@@ -2222,6 +2257,7 @@ pub fn run_win_video_pipeline(
                             force_keyframe.store(true, Ordering::Relaxed);
                         }
                         Err(e) => {
+                            if initial.window.is_some() { return Err(e.context("window encoder initialization failed")); }
                             log::warn!("VideoEncoder init failed ({e:#}), retrying in 250ms...");
                             std::thread::sleep(Duration::from_millis(250));
                             continue;
@@ -2267,6 +2303,9 @@ pub fn run_win_video_pipeline(
                 let updated = match capture.capture_frame(wait_ms, encoder.needs_nv12()) {
                     Ok(u) => u,
                     Err(e) => {
+                        if initial.window.is_some() {
+                            return Err(e.context("window capture ended"));
+                        }
                         log::warn!("Capture lost ({e:#}), rebuilding capture+encoder...");
                         encoder_opt = None;
                         capture_opt = None;
@@ -2300,6 +2339,7 @@ pub fn run_win_video_pipeline(
                 ) {
                     Ok(list) => list,
                     Err(e) => {
+                        if initial.window.is_some() { return Err(e.context("window encoding failed")); }
                         log::warn!("Hardware encode error ({e:#}), rebuilding encoder...");
                         encoder_opt = None;
                         capture_opt = None;

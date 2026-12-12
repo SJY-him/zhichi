@@ -1,4 +1,4 @@
-# 咫尺 (Zhichi) 协议规范 v2
+# 咫尺 (Zhichi) 协议规范 v3
 
 本协议作为 Windows 11 / iPadOS / 未来 macOS 之间的统一二进制契约，采用大端序（Big-Endian）。
 
@@ -22,6 +22,9 @@
 | `0x04` | 双向 | `Ping` | `[client_ts_us:u64]` |
 | `0x05` | 双向 | `Pong` | `[client_ts_us:u64][server_ts_us:u64]` |
 | `0x06` | S -> C | `DisplayUnavailable` | 无负载，扩展屏不可用，会话结束 |
+| `0x07` | S -> C | `WindowList` | `[count:u16]`，随后逐项 `[len:u16][title:UTF-8]` |
+| `0x08` | C -> S | `WindowSelect` | `[index:u16]`，列表中的零基索引 |
+| `0x09` | S -> C | `WindowUnavailable` | 无负载，无法启动或维持窗口串流 |
 | `0x10` | C -> S | `VideoControl` | `[action:u8][codec:u8][fps:u8][bitrate_kbps:u32]`（`action=1` 请求 IDR 关键帧，`action=2` 调整参数，`action=3` 切换 TCP/UDP 视频传输） |
 | `0x11` | S -> C | `VideoFrameTcp` | `[frame_id:u32][codec:u8][flags:u8][pts_us:u64][annexb_bytes...]`（TCP 视频兜底/直传模式） |
 | `0x20` | C -> S | `MouseMoveRelative` | `[dx:i16][dy:i16]` |
@@ -46,9 +49,15 @@
 
 扩展屏会话中的绝对位置、触控、笔、光标与文本插入点均以该屏左上角为原点。Windows 端负责和虚拟桌面坐标互转。旋转或改变窗口大小后重新连接才更新显示模式。
 
+### 远程单窗口
+
+Windows 主机声明 v3 或更新版本且用户选择单窗口模式时，认证响应在 v1 的 40 字节字段后追加单字节 `0x01`。HMAC-SHA256 输入为 UTF-8 字符串 `zhichi-window-v3` 和 32 字节 nonce。普通连接及 v2 扩展屏沿用各自原有的认证格式。
+
+认证通过后，服务端先发送 `WindowList`（最多 64 项，每个标题最多 1024 字节），等待客户端最多 120 秒发送 `WindowSelect`。窗口索引只对当前列表和当前连接有效。服务端确认目标后发送原有 `AuthResult`，并以其中的宽高开始串流。绝对输入和插入点均使用窗口左上角坐标。窗口不可用时发送 `WindowUnavailable` 并结束会话。
+
 ### 常量定义
 
-- `PROTOCOL_VERSION = 2`
+- `PROTOCOL_VERSION = 3`
 - `HostOs`: `1 = Windows`, `2 = macOS`
 - `VideoCodec`: `1 = H265 (HEVC)`, `2 = H264 (AVC)`, `3 = H265_444 (HEVC 4:4:4)`
 - `VideoFlags`: `bit0 = KeyFrame (IDR)`

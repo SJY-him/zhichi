@@ -12,6 +12,7 @@ final class ZhichiSession: ObservableObject {
         case disconnected
         case connecting
         case authenticating
+        case choosingWindow([String])
         case connected
         case failed(String)
     }
@@ -48,6 +49,8 @@ final class ZhichiSession: ObservableObject {
     private var serverUdpPort: UInt16 = 21981
     private var hostProfile: HostProfile?
     private var displayRequest: ZhichiProto.DisplayRequest?
+    private var windowOnly = false
+    private var windowChoiceCount: Int?
     private let udpAssembler = UdpVideoAssembler()
 
     private var pingTimer: DispatchSourceTimer?
@@ -142,9 +145,9 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
-    func connect(to profile: HostProfile, pixels: CGSize) {
-        let display = profile.useIPadDisplay ? ZhichiProto.DisplayRequest(pixels: pixels) : nil
-        guard !profile.useIPadDisplay || display != nil else {
+    func connect(to profile: HostProfile, pixels: CGSize, windowOnly: Bool) {
+        let display = !windowOnly && profile.useIPadDisplay ? ZhichiProto.DisplayRequest(pixels: pixels) : nil
+        guard windowOnly || !profile.useIPadDisplay || display != nil else {
             DispatchQueue.main.async { self.state = .failed("请放大窗口后重试") }
             return
         }
@@ -160,7 +163,7 @@ final class ZhichiSession: ObservableObject {
 
         var cleanProfile = profile
         cleanProfile.host = trimmedHost
-        cleanProfile.targetFps = profile.streamFps
+        cleanProfile.targetFps = windowOnly ? profile.targetFps : profile.streamFps
 
         DispatchQueue.main.async {
             self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
@@ -175,6 +178,7 @@ final class ZhichiSession: ObservableObject {
 
             self.hostProfile = cleanProfile
             self.displayRequest = display
+            self.windowOnly = windowOnly
             self.negotiatedCodec = cleanProfile.effectiveCodec
             self.totalFramesReceived = 0
             self.udpFramesReceived = 0
@@ -272,6 +276,7 @@ final class ZhichiSession: ObservableObject {
         udpConn?.cancel()
         udpConn = nil
         sessionToken = 0
+        windowChoiceCount = nil
         readBuffer.removeAll(keepingCapacity: false)
         udpAssembler.reset()
         decoder.invalidate()
@@ -281,7 +286,21 @@ final class ZhichiSession: ObservableObject {
     func send(_ message: ControlMessage) {
         let data = message.encodeFramed()
         queue.async { [weak self] in
-            self?.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
+            guard let self else { return }
+            if self.windowOnly && self.sessionToken == 0 {
+                guard case .authResponse = message else { return }
+            }
+            self.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
+        }
+    }
+
+    func selectWindow(at index: Int) {
+        queue.async { [weak self] in
+            guard let self, let count = self.windowChoiceCount, (0..<count).contains(index) else { return }
+            self.windowChoiceCount = nil
+            DispatchQueue.main.async { self.state = .authenticating }
+            let data = ControlMessage.windowSelect(UInt16(index)).encodeFramed()
+            self.tcpConn?.send(content: data, completion: .contentProcessed { _ in })
         }
     }
 
@@ -395,8 +414,13 @@ final class ZhichiSession: ObservableObject {
             }
             if isComplete || error != nil {
                 DispatchQueue.main.async {
-                    if self.state == .connected || self.state == .authenticating || self.state == .connecting {
+                    switch self.state {
+                    case .choosingWindow:
+                        self.state = .failed("窗口列表已过期，请重新连接")
+                    case .connected, .authenticating, .connecting:
                         self.state = .failed(error?.localizedDescription ?? "连接已断开")
+                    default:
+                        break
                     }
                 }
                 self.cleanupConnections()
@@ -430,7 +454,12 @@ final class ZhichiSession: ObservableObject {
         switch msg {
         case let .authChallenge(version, nonce, os, w, h):
             guard let profile = hostProfile else { return }
-            if displayRequest != nil && (version < ZhichiProto.version || os != .windows) {
+            if windowOnly && (version < ZhichiProto.windowVersion || os != .windows) {
+                DispatchQueue.main.async { self.state = .failed("单窗口模式需要新版 Windows 被控端") }
+                cleanupConnections()
+                return
+            }
+            if displayRequest != nil && (version < ZhichiProto.displayVersion || os != .windows) {
                 DispatchQueue.main.async { self.state = .failed("扩展屏需要新版 Windows 被控端") }
                 cleanupConnections()
                 return
@@ -439,7 +468,7 @@ final class ZhichiSession: ObservableObject {
             // are applied separately without changing Windows display topology.
             let fpsVal = UInt8(displayRequest == nil ? max(15, min(120, profile.targetFps)) : HostProfile.displayRefreshRate)
             let hmac = ZhichiProto.computeAuthHMAC(secret: profile.secret, nonce: nonce,
-                                                   display: displayRequest, fps: fpsVal)
+                                                   display: displayRequest, fps: fpsVal, windowOnly: windowOnly)
             let brVal = UInt32(max(2, min(100, profile.bitrateMbps))) * 1000
             DispatchQueue.main.async {
                 self.hostOs = os
@@ -451,12 +480,24 @@ final class ZhichiSession: ObservableObject {
                 preferCodec: profile.effectiveCodec,
                 targetFps: fpsVal,
                 bitrateKbps: brVal,
-                display: displayRequest
+                display: displayRequest, windowOnly: windowOnly
             ))
+
+        case let .windowList(titles):
+            guard windowOnly, sessionToken == 0 else { return }
+            windowChoiceCount = titles.count
+            DispatchQueue.main.async { self.state = .choosingWindow(titles) }
+
+        case .windowUnavailable:
+            guard windowOnly else { return }
+            DispatchQueue.main.async {
+                self.state = .failed("所选窗口无法继续串流，可能已关闭、最小化或改变尺寸")
+            }
+            cleanupConnections()
 
         case .displayUnavailable:
             DispatchQueue.main.async {
-                self.state = .failed("扩展屏不可用，请检查 virtual-display-rs 0.3.1 驱动和 Windows 扩展模式")
+                self.state = .failed("扩展屏不可用，请检查主机端虚拟显示驱动配置和 Windows 扩展模式")
             }
             cleanupConnections()
 
@@ -493,9 +534,11 @@ final class ZhichiSession: ObservableObject {
                 send(.videoControl(action: .updateConfig, codec: codec, fps: UInt8(profile.streamFps),
                                    bitrateKbps: UInt32(max(2, min(100, profile.bitrateMbps))) * 1000))
             }
-            audioPlayer.setEnabled(desiredAudioEnabled)
-            audioPlayer.start()
-            send(.audioControl(enabled: desiredAudioEnabled))
+            if !windowOnly {
+                audioPlayer.setEnabled(desiredAudioEnabled)
+                audioPlayer.start()
+                send(.audioControl(enabled: desiredAudioEnabled))
+            }
             startTimers(gen: gen)
             scheduleFirstFrameWatchdogs(gen: gen)
 

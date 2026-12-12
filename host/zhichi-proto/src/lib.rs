@@ -4,7 +4,8 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
+pub const MAX_WINDOW_CHOICES: usize = 64;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const UDP_MAGIC_BIND: u8 = 0xF0;
 pub const UDP_MAGIC_VIDEO_CHUNK: u8 = 0xF1;
@@ -156,8 +157,12 @@ pub enum ControlMessage {
         target_fps: u8,
         bitrate_kbps: u32,
         display: Option<(u16, u16)>,
+        window_mode: bool,
     },
     DisplayUnavailable,
+    WindowList(Vec<String>),
+    WindowSelect(u16),
+    WindowUnavailable,
     AuthResult {
         ok: bool,
         server_udp_port: u16,
@@ -287,6 +292,13 @@ pub fn verify_display_hmac(
     mac.verify_slice(provided).is_ok()
 }
 
+pub fn verify_window_hmac(secret: &str, nonce: &[u8; 32], provided: &[u8; 32]) -> bool {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("valid HMAC key");
+    mac.update(b"zhichi-window-v3");
+    mac.update(nonce);
+    mac.verify_slice(provided).is_ok()
+}
+
 impl ControlMessage {
     pub fn encode(&self) -> Bytes {
         let mut body = BytesMut::with_capacity(64);
@@ -312,6 +324,7 @@ impl ControlMessage {
                 target_fps,
                 bitrate_kbps,
                 display,
+                window_mode,
             } => {
                 body.put_u8(0x02);
                 body.put_slice(hmac);
@@ -319,12 +332,29 @@ impl ControlMessage {
                 body.put_u8(*prefer_codec as u8);
                 body.put_u8(*target_fps);
                 body.put_u32(*bitrate_kbps);
-                if let Some((width, height)) = display {
+                if *window_mode {
+                    body.put_u8(1);
+                } else if let Some((width, height)) = display {
                     body.put_u16(*width);
                     body.put_u16(*height);
                 }
             }
             Self::DisplayUnavailable => body.put_u8(0x06),
+            Self::WindowList(titles) => {
+                body.put_u8(0x07);
+                body.put_u16(titles.len().min(MAX_WINDOW_CHOICES) as u16);
+                for title in titles.iter().take(MAX_WINDOW_CHOICES) {
+                    let len = title.char_indices().take_while(|(i, c)| i + c.len_utf8() <= 1024)
+                        .last().map_or(0, |(i, c)| i + c.len_utf8());
+                    body.put_u16(len as u16);
+                    body.put_slice(&title.as_bytes()[..len]);
+                }
+            }
+            Self::WindowSelect(index) => {
+                body.put_u8(0x08);
+                body.put_u16(*index);
+            }
+            Self::WindowUnavailable => body.put_u8(0x09),
             Self::AuthResult {
                 ok,
                 server_udp_port,
@@ -514,23 +544,44 @@ impl ControlMessage {
                 })
             }
             0x02 => {
-                ensure!(matches!(buf.remaining(), 40 | 44), "invalid AuthResponse length");
+                ensure!(matches!(buf.remaining(), 40 | 41 | 44), "invalid AuthResponse length");
                 let mut hmac = [0u8; 32];
                 buf.copy_to_slice(&mut hmac);
                 let client_udp_port = buf.get_u16();
                 let prefer_codec = VideoCodec::try_from(buf.get_u8())?;
                 let target_fps = buf.get_u8();
                 let bitrate_kbps = buf.get_u32();
+                let window_mode = buf.remaining() == 1;
+                if window_mode {
+                    ensure!(buf.get_u8() == 1, "invalid window mode");
+                }
                 Ok(Self::AuthResponse {
                     hmac,
                     client_udp_port,
                     prefer_codec,
                     target_fps,
                     bitrate_kbps,
+                    window_mode,
                     display: (buf.remaining() == 4).then(|| (buf.get_u16(), buf.get_u16())),
                 })
             }
             0x06 if buf.is_empty() => Ok(Self::DisplayUnavailable),
+            0x07 => {
+                ensure!(buf.remaining() >= 2, "missing window count");
+                let count = buf.get_u16() as usize;
+                ensure!(count <= MAX_WINDOW_CHOICES, "too many windows");
+                let mut titles = Vec::with_capacity(count);
+                for _ in 0..count {
+                    ensure!(buf.remaining() >= 2, "missing title length");
+                    let len = buf.get_u16() as usize;
+                    ensure!(len <= 1024 && len <= buf.remaining(), "invalid title length");
+                    titles.push(String::from_utf8(buf.split_to(len).to_vec())?);
+                }
+                ensure!(buf.is_empty(), "unexpected window list data");
+                Ok(Self::WindowList(titles))
+            }
+            0x08 if buf.remaining() == 2 => Ok(Self::WindowSelect(buf.get_u16())),
+            0x09 if buf.is_empty() => Ok(Self::WindowUnavailable),
             0x03 => {
                 ensure!(buf.remaining() == 16, "invalid AuthResult length");
                 let ok = buf.get_u8() != 0;
@@ -814,8 +865,21 @@ mod tests {
                 target_fps: 60,
                 bitrate_kbps: 20_000,
                 display: None,
+                window_mode: false,
             },
             ControlMessage::DisplayUnavailable,
+            ControlMessage::WindowList(vec!["记事本".into(), "Browser".into()]),
+            ControlMessage::WindowSelect(1),
+            ControlMessage::WindowUnavailable,
+            ControlMessage::AuthResponse {
+                hmac: [2; 32],
+                client_udp_port: 0,
+                prefer_codec: VideoCodec::H264,
+                target_fps: 60,
+                bitrate_kbps: 10_000,
+                display: None,
+                window_mode: true,
+            },
             ControlMessage::AuthResponse {
                 hmac: [1; 32],
                 client_udp_port: 0,
@@ -823,6 +887,7 @@ mod tests {
                 target_fps: 120,
                 bitrate_kbps: 30_000,
                 display: Some((2732, 2048)),
+                window_mode: false,
             },
             ControlMessage::AuthResult {
                 ok: true,

@@ -862,6 +862,7 @@ dependencies = [
  "bytes",
  "env_logger",
  "log",
+ "sha2",
  "tokio",
  "windows",
  "windows-numerics",

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use zhichi_proto::{
-    parse_udp_bind_packet, read_control_message, verify_auth_hmac, verify_display_hmac, write_control_message,
+    parse_udp_bind_packet, read_control_message, verify_auth_hmac, verify_display_hmac, verify_window_hmac, write_control_message,
     AudioCodec, ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec,
     VideoControlAction, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
 };
@@ -219,6 +219,7 @@ impl HostRuntimeState {
 #[derive(Debug, Clone, Copy)]
 pub struct VideoStreamConfig {
     pub display: Option<DisplayRegion>,
+    pub window: Option<WindowTarget>,
     pub codec: VideoCodec,
     pub fps: u8,
     pub bitrate_kbps: u32,
@@ -267,6 +268,20 @@ pub struct DisplayRegion {
     pub height: u16,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct WindowTarget {
+    pub handle: usize,
+    pub process_id: u32,
+    pub raw_width: u16,
+    pub raw_height: u16,
+    pub use_frame_bounds: bool,
+}
+
+impl WindowTarget {
+    pub fn width(self) -> u16 { self.raw_width & !1 }
+    pub fn height(self) -> u16 { self.raw_height & !1 }
+}
+
 impl DisplayRegion {
     fn desktop(self, x: i32, y: i32) -> (i32, i32) {
         (self.x + x.clamp(0, i32::from(self.width) - 1),
@@ -293,6 +308,15 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn attach_display(&self, _width: u16, _height: u16, _fps: u8) -> Result<DisplayLease> {
         anyhow::bail!("virtual displays unsupported")
     }
+
+    fn list_windows(&self) -> Result<Vec<(usize, u32, String)>> { Ok(Vec::new()) }
+    fn prepare_window(&self, _handle: usize, _pid: u32) -> Result<WindowTarget> {
+        anyhow::bail!("window capture unsupported")
+    }
+    fn activate_window(&self, _window: WindowTarget) {}
+    fn window_region(&self, _window: WindowTarget) -> Option<DisplayRegion> { None }
+    fn window_contains_point(&self, _window: WindowTarget, _x: i32, _y: i32) -> bool { false }
+    fn window_focused(&self, _window: WindowTarget) -> bool { false }
 
     /// Runs the capture + hardware encode loop until `stop` becomes true.
     #[allow(clippy::too_many_arguments)]
@@ -568,6 +592,7 @@ async fn handle_session<P: HostPlatform>(
         target_fps,
         bitrate_kbps,
         display,
+        window_mode,
     }) = tokio::time::timeout(Duration::from_secs(10), read_control_message(&mut reader))
         .await
         .context("auth response timeout")??
@@ -577,6 +602,7 @@ async fn handle_session<P: HostPlatform>(
 
     let authenticated = match display {
         Some((w, h)) => verify_display_hmac(&config.secret, &nonce, &hmac, w, h, target_fps),
+        None if window_mode => verify_window_hmac(&config.secret, &nonce, &hmac),
         None => verify_auth_hmac(&config.secret, &nonce, &hmac),
     };
     if !authenticated {
@@ -605,6 +631,32 @@ async fn handle_session<P: HostPlatform>(
         }
     }
 
+    let window = if window_mode {
+        let plat = platform.clone();
+        let mut choices = tokio::task::spawn_blocking(move || plat.list_windows()).await??;
+        choices.truncate(zhichi_proto::MAX_WINDOW_CHOICES);
+        let titles = choices.iter().map(|(_, _, title)| title.clone()).collect();
+        write_control_message(&mut writer, &ControlMessage::WindowList(titles)).await?;
+        let Ok(Ok(Some(ControlMessage::WindowSelect(index)))) =
+            tokio::time::timeout(Duration::from_secs(120), read_control_message(&mut reader)).await
+        else { return Ok(()); };
+        let Some(&(handle, pid, _)) = choices.get(usize::from(index)) else {
+            write_control_message(&mut writer, &ControlMessage::WindowUnavailable).await?;
+            return Ok(());
+        };
+        let plat = platform.clone();
+        match tokio::task::spawn_blocking(move || plat.prepare_window(handle, pid)).await? {
+            Ok(window) => Some(window),
+            Err(e) => {
+                log::warn!("Window unavailable: {e:#}");
+                write_control_message(&mut writer, &ControlMessage::WindowUnavailable).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     // Preempt any previous active or zombie session and wait for it to finish
     // releasing DXGI Desktop Duplication before starting our own capture pipeline.
     if let Some((prev_stop, prev_notify)) = active_session_cancel.lock().unwrap().take() {
@@ -628,8 +680,12 @@ async fn handle_session<P: HostPlatform>(
         None
     };
     let region = lease.as_ref().map(|l| l.region);
-    let (disp_w, disp_h) = display.unwrap_or((disp_w, disp_h));
-    let desktop = |x, y| region.map_or((x, y), |r| r.desktop(x, y));
+    let (disp_w, disp_h) = window.map(|w| (w.width(), w.height()))
+        .or(display).unwrap_or((disp_w, disp_h));
+    if let Some(window) = window {
+        let plat = platform.clone();
+        tokio::task::spawn_blocking(move || plat.activate_window(window)).await?;
+    }
 
     let mut token_bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut token_bytes);
@@ -673,7 +729,7 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
-    if config.auto_privacy {
+    if !window_mode && config.auto_privacy {
         let (actual, code) = platform.set_privacy_mode(true);
         let _ = tx_ctrl.try_send(ControlMessage::PrivacyModeState {
             enabled: actual,
@@ -744,7 +800,13 @@ async fn handle_session<P: HostPlatform>(
                     None => break,
                 },
             };
-            if let Err(e) = write_control_message(&mut writer, &next_msg).await {
+            let sent = if window_mode {
+                tokio::time::timeout(Duration::from_secs(4), write_control_message(&mut writer, &next_msg))
+                    .await.context("TCP writer timed out").and_then(|result| result)
+            } else {
+                write_control_message(&mut writer, &next_msg).await
+            };
+            if let Err(e) = sent {
                 log::debug!("TCP write stopped: {e}");
                 writer_stop.store(true, Ordering::Relaxed);
                 writer_notify.notify_waiters();
@@ -772,6 +834,7 @@ async fn handle_session<P: HostPlatform>(
                         data: pkt.data,
                     });
                 });
+                if window_mode { return; }
                 if let Err(e) = plat.run_audio_pipeline(stop, enabled, cb) {
                     log::warn!("Audio pipeline exited: {e:#}");
                 }
@@ -789,13 +852,13 @@ async fn handle_session<P: HostPlatform>(
         tokio::spawn(async move {
             let mut last: Option<CursorSnapshot> = None;
             let mut last_privacy: Option<bool> = None;
-            let mut last_clip_seq: u32 = plat.clipboard_sequence_number();
+            let mut last_clip_seq = if window_mode { 0 } else { plat.clipboard_sequence_number() };
             let mut clip_tick: u32 = 0;
             let mut ticker = tokio::time::interval(Duration::from_millis(16));
             while !stop.load(Ordering::Relaxed) {
                 ticker.tick().await;
                 let cur_priv = plat.is_privacy_mode_active();
-                if last_privacy != Some(cur_priv) {
+                if !window_mode && last_privacy != Some(cur_priv) {
                     last_privacy = Some(cur_priv);
                     let _ = tx.try_send(ControlMessage::PrivacyModeState {
                         enabled: cur_priv,
@@ -804,7 +867,7 @@ async fn handle_session<P: HostPlatform>(
                 }
 
                 clip_tick = clip_tick.wrapping_add(1);
-                if clip_tick % 12 == 0 {
+                if !window_mode && clip_tick % 12 == 0 {
                     let cur_seq = plat.clipboard_sequence_number();
                     if cur_seq != 0 && cur_seq != last_clip_seq {
                         last_clip_seq = cur_seq;
@@ -830,7 +893,9 @@ async fn handle_session<P: HostPlatform>(
                 }
 
                 if let Some(mut snap) = plat.cursor_snapshot() {
-                    if let Some(r) = region {
+                    let r = window.and_then(|w| plat.window_region(w)).or(region);
+                    if window_mode && r.is_none() { continue; }
+                    if let Some(r) = r {
                         snap.visible &= r.contains(snap.x, snap.y);
                         snap.x -= r.x;
                         snap.y -= r.y;
@@ -863,12 +928,14 @@ async fn handle_session<P: HostPlatform>(
         let fps_ref = atomic_fps.clone();
         let br_ref = atomic_bitrate.clone();
         let st_video = state.clone();
+        let video_notice = tx_ctrl.clone();
 
         std::thread::Builder::new()
             .name("zhichi-video".into())
             .spawn(move || {
                 let initial = VideoStreamConfig {
                     display: region,
+                    window,
                     codec: prefer_codec,
                     fps,
                     bitrate_kbps: bitrate,
@@ -973,6 +1040,9 @@ async fn handle_session<P: HostPlatform>(
                 ) {
                     log::error!("Video pipeline exited with error: {e:#}");
                     st_video.set_error(Some(format!("{e:#}")));
+                    if window_mode {
+                        let _ = video_notice.try_send(ControlMessage::WindowUnavailable);
+                    }
                     stop.store(true, Ordering::Relaxed);
                     stop_notify.notify_waiters();
                 }
@@ -1001,6 +1071,16 @@ async fn handle_session<P: HostPlatform>(
             }
         };
 
+        // Resolve the current position per input event. Moving a window keeps the
+        // session valid, while closing or resizing invalidates its input geometry.
+        let input_region = window.and_then(|w| platform.window_region(w)).or(region);
+        let desktop = |x, y| input_region.map_or((x, y), |r| r.desktop(x, y));
+        let target_at = |x, y| window.map_or(true, |w| {
+            input_region.is_some_and(|r| r.contains(x, y)) && platform.window_contains_point(w, x, y)
+        });
+        let cursor_on_target = || platform.cursor_snapshot().is_some_and(|p| {
+            input_region.is_some_and(|r| r.contains(p.x, p.y)) && target_at(p.x, p.y)
+        });
         match msg {
             ControlMessage::Ping { client_ts_us } => {
                 let server_ts_us = SystemTime::now()
@@ -1047,7 +1127,8 @@ async fn handle_session<P: HostPlatform>(
                 audio_enabled.store(enabled, Ordering::Relaxed);
             }
             ControlMessage::MouseMoveRelative { dx, dy } => {
-                if let Some(r) = region {
+                if window_mode && input_region.is_none() { continue; }
+                if let Some(r) = input_region {
                     if let Some(pos) = platform.cursor_snapshot() {
                         let (x, y) = if r.contains(pos.x, pos.y) {
                             (pos.x - r.x, pos.y - r.y)
@@ -1062,28 +1143,35 @@ async fn handle_session<P: HostPlatform>(
                 }
             }
             ControlMessage::MouseMoveAbsolute { x, y } => {
+                if window_mode && input_region.is_none() { continue; }
                 let (x, y) = desktop(x, y);
                 platform.mouse_move_absolute(x, y);
             }
             ControlMessage::MouseButton { button, down } => {
-                if down && region.is_some_and(|r| !platform.cursor_snapshot()
-                    .is_some_and(|p| r.contains(p.x, p.y))) {
+                if down && (window_mode || region.is_some()) && !cursor_on_target() {
                     continue;
                 }
                 platform.mouse_button(button, down);
             }
             ControlMessage::MouseWheel { dx, dy } => {
-                if region.is_some_and(|r| !platform.cursor_snapshot()
-                    .is_some_and(|p| r.contains(p.x, p.y))) {
+                if (window_mode || region.is_some()) && !cursor_on_target() {
                     continue;
                 }
                 platform.mouse_wheel(dx, dy);
             }
             ControlMessage::KeyEvent { usb_hid, down } => {
+                if down && window.is_some_and(|w| input_region.is_none()
+                    || !platform.window_focused(w) || matches!(usb_hid, 0xe3 | 0xe7)) {
+                    continue;
+                }
                 platform.key_event(usb_hid, down);
             }
             ControlMessage::TouchEvent { slot, phase, x, y } => {
                 let (x, y) = desktop(x, y);
+                if !target_at(x, y) {
+                    if phase != TouchPhase::Down { platform.release_all_inputs(); }
+                    continue;
+                }
                 platform.touch_event(slot, phase, x, y);
             }
             ControlMessage::PenEvent {
@@ -1094,18 +1182,26 @@ async fn handle_session<P: HostPlatform>(
                 pressure,
             } => {
                 let (x, y) = desktop(x, y);
+                if !target_at(x, y) {
+                    if phase != TouchPhase::Down { platform.release_all_inputs(); }
+                    continue;
+                }
                 platform.pen_event(phase, flags, x, y, pressure);
             }
             ControlMessage::QueryTextCaret => {
                 let plat = platform.clone();
                 let tx = tx_ctrl.clone();
                 tokio::spawn(async move {
-                    let rect = tokio::task::spawn_blocking(move || plat.focused_text_caret_rect())
+                    let rect = tokio::task::spawn_blocking(move || {
+                        if window.is_some_and(|w| !plat.window_focused(w)) { return None; }
+                        plat.focused_text_caret_rect()
+                    })
                         .await
                         .ok()
                         .flatten();
                     let rect = rect.and_then(|mut caret| {
-                        if let Some(r) = region {
+                        if window_mode && input_region.is_none() { return None; }
+                        if let Some(r) = input_region {
                             if !r.contains(caret.left, caret.top) { return None; }
                             caret.left -= r.x;
                             caret.right -= r.x;
@@ -1133,12 +1229,12 @@ async fn handle_session<P: HostPlatform>(
                     let _ = tx.send(reply).await;
                 });
             }
-            ControlMessage::ClipboardText(text) => {
+            ControlMessage::ClipboardText(text) if !window_mode => {
                 platform.set_clipboard_text(&text);
                 let seq = platform.clipboard_sequence_number();
                 *last_clipboard_state.lock().unwrap() = Some((seq, text));
             }
-            ControlMessage::SetPrivacyMode { enabled } => {
+            ControlMessage::SetPrivacyMode { enabled } if !window_mode => {
                 let (actual, code) = platform.set_privacy_mode(enabled);
                 let _ = tx_ctrl.try_send(ControlMessage::PrivacyModeState {
                     enabled: actual,
@@ -1159,7 +1255,7 @@ async fn handle_session<P: HostPlatform>(
         }
     }
     if active_token.load(Ordering::Relaxed) == session_token {
-        if platform.is_privacy_mode_active() {
+        if !window_mode && platform.is_privacy_mode_active() {
             let _ = platform.set_privacy_mode(false);
         }
         active_token.store(0, Ordering::Relaxed);
@@ -1179,7 +1275,16 @@ async fn handle_session<P: HostPlatform>(
     drop(tx_udp);
     // A stalled TCP peer must not hold a virtual display open after disconnect.
     if lease.is_some() { writer_task.abort(); }
-    let _ = writer_task.await;
+    if window_mode {
+        // Stop queueing data before draining the writer, while preserving the
+        // window error message already enqueued by the video thread.
+        let mut writer_task = writer_task;
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer_task).await.is_err() {
+            writer_task.abort();
+        }
+    } else {
+        let _ = writer_task.await;
+    }
     let _ = udp_sender_task.await;
     if let Ok(handle) = audio_handle {
         let _ = tokio::task::spawn_blocking(move || {

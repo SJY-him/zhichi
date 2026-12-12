@@ -3,7 +3,7 @@ import SwiftUI
 struct HostListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: HostStore
-    let onConnect: (HostProfile) -> Void
+    let onConnect: (HostProfile, Bool) -> Void
 
     @State private var editingHost: HostProfile?
 
@@ -169,6 +169,11 @@ struct HostListView: View {
 
                 Menu {
                     Button {
+                        onConnect(host, true)
+                    } label: {
+                        Label("连接单窗口", systemImage: "macwindow")
+                    }
+                    Button {
                         editingHost = host
                     } label: {
                         Label("编辑", systemImage: "pencil")
@@ -198,7 +203,7 @@ struct HostListView: View {
             }
 
             Button {
-                onConnect(host)
+                onConnect(host, false)
             } label: {
                 HStack(spacing: 6) {
                     Spacer()
