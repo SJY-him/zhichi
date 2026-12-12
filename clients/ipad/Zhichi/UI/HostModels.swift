@@ -3,8 +3,36 @@ import SwiftUI
 
 enum RemoteDisplayMode: String, CaseIterable {
     case desktop = "桌面"
-    case virtualDisplay = "虚拟屏"
+    case virtualPrimary = "虚拟主屏"
+    case virtualDisplay = "扩展屏"
     case window = "单窗口"
+
+    var isVirtualDisplay: Bool {
+        self == .virtualPrimary || self == .virtualDisplay
+    }
+}
+
+enum VirtualDisplayResolutionPreset: String, CaseIterable, Identifiable {
+    case native = "原生"
+    case fhd = "1080p"
+    case wuxga = "1200p"
+    case qhd = "2K"
+    case wqxga = "1600p"
+    case uhd = "4K"
+    case custom = "自定义"
+
+    var id: String { rawValue }
+
+    var fixedSize: (Int, Int)? {
+        switch self {
+        case .native, .custom: return nil
+        case .fhd: return (1920, 1080)
+        case .wuxga: return (1920, 1200)
+        case .qhd: return (2560, 1440)
+        case .wqxga: return (2560, 1600)
+        case .uhd: return (3840, 2160)
+        }
+    }
 }
 
 struct HostProfile: Identifiable, Codable, Equatable {
@@ -21,7 +49,7 @@ struct HostProfile: Identifiable, Codable, Equatable {
     static let displayRefreshRate = 60
     var displayFps = HostProfile.displayRefreshRate
     func streamFps(for mode: RemoteDisplayMode) -> Int {
-        mode == .virtualDisplay ? displayFps : targetFps
+        mode.isVirtualDisplay ? displayFps : targetFps
     }
 
     enum CodingKeys: String, CodingKey {
@@ -129,7 +157,7 @@ final class HostStore: ObservableObject {
     ) {
         guard let idx = hosts.firstIndex(where: { $0.id == id }) else { return }
         if let fps {
-            if mode == .virtualDisplay {
+            if mode.isVirtualDisplay {
                 hosts[idx].displayFps = fps == 30 ? 30 : HostProfile.displayRefreshRate
             } else {
                 hosts[idx].targetFps = fps

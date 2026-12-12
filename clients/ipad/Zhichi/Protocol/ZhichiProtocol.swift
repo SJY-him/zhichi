@@ -4,6 +4,7 @@ import Foundation
 enum ZhichiProto {
     static let displayVersion: UInt16 = 2
     static let windowVersion: UInt16 = 3
+    static let primaryDisplayVersion: UInt16 = 4
     static let maxFrameLen: Int = 16 * 1024 * 1024
     static let udpMagicBind: UInt8 = 0xF0
     static let udpMagicVideoChunk: UInt8 = 0xF1
@@ -62,14 +63,16 @@ enum ZhichiProto {
     struct DisplayRequest {
         let width: UInt16
         let height: UInt16
+        let primary: Bool
 
-        init?(pixels: CGSize) {
+        init?(pixels: CGSize, primary: Bool = false) {
             guard pixels.width.isFinite, pixels.height.isFinite,
                   pixels.width >= 480, pixels.height >= 480 else { return nil }
             let factor = min(1, 4096 / max(pixels.width, pixels.height),
                              (8_388_608 / (pixels.width * pixels.height)).squareRoot())
             width = UInt16((pixels.width * factor / 2).rounded(.down)) * 2
             height = UInt16((pixels.height * factor / 2).rounded(.down)) * 2
+            self.primary = primary
             guard width >= 480, height >= 480 else { return nil }
         }
     }
@@ -77,7 +80,14 @@ enum ZhichiProto {
     static func computeAuthHMAC(secret: String, nonce: Data, display: DisplayRequest?, fps: UInt8, windowOnly: Bool) -> Data {
         let key = SymmetricKey(data: Data(secret.utf8))
         var hmac = HMAC<SHA256>(key: key)
-        let domain = windowOnly ? "zhichi-window-v3" : (display == nil ? "zhichi-v1" : "zhichi-display-v2")
+        let domain: String
+        if windowOnly {
+            domain = "zhichi-window-v3"
+        } else if let display {
+            domain = display.primary ? "zhichi-primary-display-v4" : "zhichi-display-v2"
+        } else {
+            domain = "zhichi-v1"
+        }
         hmac.update(data: Data(domain.utf8))
         hmac.update(data: nonce)
         if let display {
@@ -142,6 +152,9 @@ enum ControlMessage {
             } else if let display {
                 body.appendBE(display.width)
                 body.appendBE(display.height)
+                if display.primary {
+                    body.append(1)
+                }
             }
         case let .windowSelect(index):
             body.append(0x08)

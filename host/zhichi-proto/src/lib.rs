@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MAX_WINDOW_CHOICES: usize = 64;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const UDP_MAGIC_BIND: u8 = 0xF0;
@@ -157,6 +157,7 @@ pub enum ControlMessage {
         target_fps: u8,
         bitrate_kbps: u32,
         display: Option<(u16, u16)>,
+        display_primary: bool,
         window_mode: bool,
     },
     DisplayUnavailable,
@@ -282,10 +283,46 @@ pub fn verify_auth_hmac(secret: &str, nonce: &[u8; 32], provided: &[u8; 32]) -> 
 /// Bind the requested display mode to this handshake. A legacy response cannot
 /// be turned into a request to attach a monitor (or vice versa).
 pub fn verify_display_hmac(
-    secret: &str, nonce: &[u8; 32], provided: &[u8; 32], width: u16, height: u16, fps: u8,
+    secret: &str,
+    nonce: &[u8; 32],
+    provided: &[u8; 32],
+    width: u16,
+    height: u16,
+    fps: u8,
+) -> bool {
+    verify_display_hmac_domain(secret, b"zhichi-display-v2", nonce, provided, width, height, fps)
+}
+
+pub fn verify_primary_display_hmac(
+    secret: &str,
+    nonce: &[u8; 32],
+    provided: &[u8; 32],
+    width: u16,
+    height: u16,
+    fps: u8,
+) -> bool {
+    verify_display_hmac_domain(
+        secret,
+        b"zhichi-primary-display-v4",
+        nonce,
+        provided,
+        width,
+        height,
+        fps,
+    )
+}
+
+fn verify_display_hmac_domain(
+    secret: &str,
+    domain: &[u8],
+    nonce: &[u8; 32],
+    provided: &[u8; 32],
+    width: u16,
+    height: u16,
+    fps: u8,
 ) -> bool {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("valid HMAC key");
-    mac.update(b"zhichi-display-v2");
+    mac.update(domain);
     mac.update(nonce);
     mac.update(&width.to_be_bytes());
     mac.update(&height.to_be_bytes());
@@ -325,6 +362,7 @@ impl ControlMessage {
                 target_fps,
                 bitrate_kbps,
                 display,
+                display_primary,
                 window_mode,
             } => {
                 body.put_u8(0x02);
@@ -338,6 +376,9 @@ impl ControlMessage {
                 } else if let Some((width, height)) = display {
                     body.put_u16(*width);
                     body.put_u16(*height);
+                    if *display_primary {
+                        body.put_u8(1);
+                    }
                 }
             }
             Self::DisplayUnavailable => body.put_u8(0x06),
@@ -546,7 +587,10 @@ impl ControlMessage {
                 })
             }
             0x02 => {
-                ensure!(matches!(buf.remaining(), 40 | 41 | 44), "invalid AuthResponse length");
+                ensure!(
+                    matches!(buf.remaining(), 40 | 41 | 44 | 45),
+                    "invalid AuthResponse length"
+                );
                 let mut hmac = [0u8; 32];
                 buf.copy_to_slice(&mut hmac);
                 let client_udp_port = buf.get_u16();
@@ -557,6 +601,16 @@ impl ControlMessage {
                 if window_mode {
                     ensure!(buf.get_u8() == 1, "invalid window mode");
                 }
+                let (display, display_primary) = match buf.remaining() {
+                    4 => (Some((buf.get_u16(), buf.get_u16())), false),
+                    5 => {
+                        let w = buf.get_u16();
+                        let h = buf.get_u16();
+                        ensure!(buf.get_u8() == 1, "invalid display flags");
+                        (Some((w, h)), true)
+                    }
+                    _ => (None, false),
+                };
                 Ok(Self::AuthResponse {
                     hmac,
                     client_udp_port,
@@ -564,7 +618,8 @@ impl ControlMessage {
                     target_fps,
                     bitrate_kbps,
                     window_mode,
-                    display: (buf.remaining() == 4).then(|| (buf.get_u16(), buf.get_u16())),
+                    display,
+                    display_primary,
                 })
             }
             0x06 if buf.is_empty() => Ok(Self::DisplayUnavailable),
@@ -848,7 +903,18 @@ mod tests {
         assert!(verify_display_hmac("test", &[0; 32], &sig, 2732, 2048, 120));
         assert!(!verify_display_hmac("test", &[0; 32], &sig, 2048, 2732, 120));
         assert!(!verify_display_hmac("test", &[0; 32], &sig, 2732, 2048, 60));
+        assert!(!verify_primary_display_hmac("test", &[0; 32], &sig, 2732, 2048, 120));
         assert!(!verify_auth_hmac("test", &[0; 32], &sig));
+
+        let mut mac = HmacSha256::new_from_slice(b"test").unwrap();
+        mac.update(b"zhichi-primary-display-v4");
+        mac.update(&[0; 32]);
+        mac.update(&2560u16.to_be_bytes());
+        mac.update(&1600u16.to_be_bytes());
+        mac.update(&[60]);
+        let psig: [u8; 32] = mac.finalize().into_bytes().into();
+        assert!(verify_primary_display_hmac("test", &[0; 32], &psig, 2560, 1600, 60));
+        assert!(!verify_display_hmac("test", &[0; 32], &psig, 2560, 1600, 60));
     }
 
     #[test]
@@ -868,6 +934,7 @@ mod tests {
                 target_fps: 60,
                 bitrate_kbps: 20_000,
                 display: None,
+                display_primary: false,
                 window_mode: false,
             },
             ControlMessage::DisplayUnavailable,
@@ -882,6 +949,7 @@ mod tests {
                 target_fps: 60,
                 bitrate_kbps: 10_000,
                 display: None,
+                display_primary: false,
                 window_mode: true,
             },
             ControlMessage::AuthResponse {
@@ -891,6 +959,17 @@ mod tests {
                 target_fps: 120,
                 bitrate_kbps: 30_000,
                 display: Some((2732, 2048)),
+                display_primary: false,
+                window_mode: false,
+            },
+            ControlMessage::AuthResponse {
+                hmac: [3; 32],
+                client_udp_port: 0,
+                prefer_codec: VideoCodec::H265_444,
+                target_fps: 60,
+                bitrate_kbps: 20_000,
+                display: Some((2560, 1600)),
+                display_primary: true,
                 window_mode: false,
             },
             ControlMessage::AuthResult {

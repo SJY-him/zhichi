@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use zhichi_proto::{
-    parse_udp_bind_packet, read_control_message, verify_auth_hmac, verify_display_hmac, verify_window_hmac, write_control_message,
-    AudioCodec, ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec,
-    VideoControlAction, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
+    parse_udp_bind_packet, read_control_message, verify_auth_hmac, verify_display_hmac,
+    verify_primary_display_hmac, verify_window_hmac, write_control_message, AudioCodec,
+    ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec, VideoControlAction,
+    PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +267,7 @@ pub struct DisplayRegion {
     pub y: i32,
     pub width: u16,
     pub height: u16,
+    pub primary: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,7 +307,16 @@ pub struct DisplayLease {
 pub trait HostPlatform: Send + Sync + 'static {
     fn host_os(&self) -> HostOs;
     fn display_size(&self) -> (u16, u16);
-    fn attach_display(&self, _width: u16, _height: u16, _fps: u8) -> Result<DisplayLease> {
+    fn has_active_display(&self) -> bool {
+        true
+    }
+    fn attach_display(
+        &self,
+        _width: u16,
+        _height: u16,
+        _fps: u8,
+        _primary: bool,
+    ) -> Result<DisplayLease> {
         anyhow::bail!("virtual displays unsupported")
     }
 
@@ -595,6 +606,7 @@ async fn handle_session<P: HostPlatform>(
         target_fps,
         bitrate_kbps,
         display,
+        display_primary,
         window_mode,
     }) = tokio::time::timeout(Duration::from_secs(10), read_control_message(&mut reader))
         .await
@@ -604,6 +616,9 @@ async fn handle_session<P: HostPlatform>(
     };
 
     let authenticated = match display {
+        Some((w, h)) if display_primary => {
+            verify_primary_display_hmac(&config.secret, &nonce, &hmac, w, h, target_fps)
+        }
         Some((w, h)) => verify_display_hmac(&config.secret, &nonce, &hmac, w, h, target_fps),
         None if window_mode => verify_window_hmac(&config.secret, &nonce, &hmac),
         None => verify_auth_hmac(&config.secret, &nonce, &hmac),
@@ -671,7 +686,9 @@ async fn handle_session<P: HostPlatform>(
 
     let lease = if let Some((w, h)) = display {
         let plat = platform.clone();
-        match tokio::task::spawn_blocking(move || plat.attach_display(w, h, target_fps)).await? {
+        match tokio::task::spawn_blocking(move || plat.attach_display(w, h, target_fps, display_primary))
+            .await?
+        {
             Ok(lease) => Some(lease),
             Err(e) => {
                 log::warn!("Virtual display unavailable: {e:#}");
@@ -679,12 +696,41 @@ async fn handle_session<P: HostPlatform>(
                 return Ok(());
             }
         }
+    } else if !window_mode {
+        // Automatic lid-closed / headless rescue: if no physical display is currently active,
+        // attach a virtual primary display automatically so desktop sessions never black-screen.
+        let plat = platform.clone();
+        let has_display = tokio::task::spawn_blocking(move || plat.has_active_display()).await?;
+        if !has_display {
+            let fallback_w = (disp_w.clamp(1280, 2560)) & !1;
+            let fallback_h = (disp_h.clamp(720, 1600)) & !1;
+            log::info!(
+                "No active physical display detected (lid closed / monitor off); auto-attaching virtual primary {fallback_w}x{fallback_h}@60"
+            );
+            let plat = platform.clone();
+            match tokio::task::spawn_blocking(move || {
+                plat.attach_display(fallback_w, fallback_h, 60, true)
+            })
+            .await?
+            {
+                Ok(lease) => Some(lease),
+                Err(e) => {
+                    log::warn!("Auto virtual primary fallback failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
     let region = lease.as_ref().map(|l| l.region);
-    let (disp_w, disp_h) = window.map(|w| (w.width(), w.height()))
-        .or(display).unwrap_or((disp_w, disp_h));
+    let (disp_w, disp_h) = window
+        .map(|w| (w.width(), w.height()))
+        .or_else(|| region.map(|r| (r.width, r.height)))
+        .or(display)
+        .unwrap_or((disp_w, disp_h));
     if let Some(window) = window {
         let plat = platform.clone();
         tokio::task::spawn_blocking(move || plat.activate_window(window)).await?;
@@ -1082,7 +1128,10 @@ async fn handle_session<P: HostPlatform>(
 
         // Resolve the current position per input event. Moving a window keeps the
         // session valid, while closing or resizing invalidates its input geometry.
-        let input_region = window.and_then(|w| platform.window_region(w)).or(region);
+        // Virtual primary display runs at (0,0) as the sole/primary screen, so let raw
+        // relative mouse pass through natively (essential for 3D games and desktop feel).
+        let clamp_region = region.filter(|r| !r.primary);
+        let input_region = window.and_then(|w| platform.window_region(w)).or(clamp_region);
         let desktop = |x, y| input_region.map_or((x, y), |r| r.desktop(x, y));
         let target_at = |x, y| window.map_or(true, |w| {
             input_region.is_some_and(|r| r.contains(x, y)) && platform.window_contains_point(w, x, y)
@@ -1315,7 +1364,7 @@ mod display_tests {
     use super::*;
     #[test]
     fn maps_negative_origin_and_clamps_to_last_pixel() {
-        let r = DisplayRegion { monitor: 1, x: -2048, y: -100, width: 2048, height: 1536 };
+        let r = DisplayRegion { monitor: 1, x: -2048, y: -100, width: 2048, height: 1536, primary: false };
         assert_eq!(r.desktop(i32::MIN, -1), (-2048, -100));
         assert_eq!(r.desktop(2048, i32::MAX), (-1, 1435));
         assert!(r.contains(-1, 1435));

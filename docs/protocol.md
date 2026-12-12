@@ -1,4 +1,4 @@
-# 咫尺 (Zhichi) 协议规范 v3
+# 咫尺 (Zhichi) 协议规范 v4
 
 本协议作为 Windows 11 / iPadOS / 未来 macOS 之间的统一二进制契约，采用大端序（Big-Endian）。
 
@@ -17,7 +17,7 @@
 | 值 | 方向 | 名称 | 说明 |
 | --- | --- | --- | --- |
 | `0x01` | S -> C | `AuthChallenge` | `[version:u16][nonce:32B][host_os:u8][width:u16][height:u16]` |
-| `0x02` | C -> S | `AuthResponse` | `[hmac_sha256:32B][client_udp_port:u16][prefer_codec:u8][target_fps:u8][bitrate_kbps:u32]`，扩展屏请求追加 `[width:u16][height:u16]` |
+| `0x02` | C -> S | `AuthResponse` | `[hmac_sha256:32B][client_udp_port:u16][prefer_codec:u8][target_fps:u8][bitrate_kbps:u32]`，扩展屏追加 `[width:u16][height:u16]`，虚拟主屏追加 `[width:u16][height:u16][0x01]`，单窗口追加 `[0x01]` |
 | `0x03` | S -> C | `AuthResult` | `[ok:u8][server_udp_port:u16][codec:u8][width:u16][height:u16][session_token:u64]` |
 | `0x04` | 双向 | `Ping` | `[client_ts_us:u64]` |
 | `0x05` | 双向 | `Pong` | `[client_ts_us:u64][server_ts_us:u64]` |
@@ -55,9 +55,13 @@ Windows 主机声明 v3 或更新版本且用户选择单窗口模式时，认�
 
 认证通过后，服务端先发送 `WindowList`（最多 64 项，每个标题最多 1024 字节），等待客户端最多 120 秒发送 `WindowSelect`。窗口索引只对当前列表和当前连接有效。服务端确认目标后发送原有 `AuthResult`，并以其中的宽高开始串流。绝对输入和插入点均使用窗口左上角坐标。窗口不可用时发送 `WindowUnavailable` 并结束会话。Windows 采集或编码失败时返回独立消息 `0x0A`（无负载）。
 
+### 虚拟主屏（v4）
+
+Windows 主机声明 v4 或更新版本且用户选择「虚拟主屏」时，认证响应在 v1 的 40 字节字段后追加 `[width:u16][height:u16][0x01]`（总长 45 字节，不含消息类型）。HMAC-SHA256 输入依次为 UTF-8 字符串 `zhichi-primary-display-v4`、32 字节 nonce、宽和高（各 u16 大端）、帧率（u8）。服务端挂载虚拟屏并设为 Windows 主屏（合盖或无物理屏时也可直接挂载），支持任意合法自定义分辨率（通过 Amyuni 模式槽位临时注册并在断开时自动还原）。
+
 ### 常量定义
 
-- `PROTOCOL_VERSION = 3`
+- `PROTOCOL_VERSION = 4`
 - `HostOs`: `1 = Windows`, `2 = macOS`
 - `VideoCodec`: `1 = H265 (HEVC)`, `2 = H264 (AVC)`, `3 = H265_444 (HEVC 4:4:4)`
 - `VideoFlags`: `bit0 = KeyFrame (IDR)`

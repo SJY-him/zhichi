@@ -7,6 +7,10 @@ struct RemoteControlMenuView: View {
     @ObservedObject var session: ZhichiSession
     let mode: RemoteDisplayMode
     let onSwitchMode: (RemoteDisplayMode) -> Void
+    @Binding var vdispPreset: VirtualDisplayResolutionPreset
+    @Binding var vdispCustomW: Int
+    @Binding var vdispCustomH: Int
+    let onApplyVirtualResolution: () -> Void
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
     @Binding var autoClipboardSync: Bool
@@ -23,6 +27,8 @@ struct RemoteControlMenuView: View {
 
     @State private var selectedTab: Int = 0
     @State private var clipboardSentHint = false
+    @State private var customWText: String = ""
+    @State private var customHText: String = ""
 
     private struct SharpnessOption: Identifiable {
         let id: String
@@ -30,7 +36,9 @@ struct RemoteControlMenuView: View {
     }
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
-    private var fpsChoices: [Int] { mode == .virtualDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120] }
+    private var fpsChoices: [Int] { mode.isVirtualDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120] }
+    private let vdispRow1: [VirtualDisplayResolutionPreset] = [.native, .fhd, .wuxga, .qhd]
+    private let vdispRow2: [VirtualDisplayResolutionPreset] = [.wqxga, .uhd, .custom]
     private let bitrateChoices = [10, 20, 35, 50, 80]
     private let sharpnessChoices: [SharpnessOption] = [
         SharpnessOption(id: "关", value: 0.0),
@@ -74,6 +82,124 @@ struct RemoteControlMenuView: View {
             .shadow(color: palette.shadowColor, radius: 26, y: 10)
             .padding(20)
         }
+        .onAppear {
+            customWText = "\(vdispCustomW)"
+            customHText = "\(vdispCustomH)"
+        }
+    }
+
+    private var virtualResolutionCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("虚拟屏分辨率")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
+                Spacer()
+                if session.remoteSize.width > 0 && session.remoteSize.height > 0 {
+                    Text("\(Int(session.remoteSize.width)) × \(Int(session.remoteSize.height))")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.secondaryText)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(vdispRow1) { preset in
+                    vdispPresetButton(preset)
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach(vdispRow2) { preset in
+                    vdispPresetButton(preset)
+                }
+            }
+
+            if vdispPreset == .custom {
+                HStack(spacing: 8) {
+                    TextField("宽", text: $customWText)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.primaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(.vertical, 7)
+                        .background(palette.controlFill)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    Text("×")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(palette.secondaryText)
+
+                    TextField("高", text: $customHText)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundColor(palette.primaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(.vertical, 7)
+                        .background(palette.controlFill)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    Button {
+                        applyCustomResolution()
+                    } label: {
+                        Text("应用")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(palette.accentForeground)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(palette.accentFill)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(palette.groupSurface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.border.opacity(0.6), lineWidth: 0.6)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func vdispPresetButton(_ preset: VirtualDisplayResolutionPreset) -> some View {
+        let selected = vdispPreset == preset
+        return Button {
+            vdispPreset = preset
+            if preset != .custom {
+                onApplyVirtualResolution()
+            } else {
+                customWText = "\(vdispCustomW)"
+                customHText = "\(vdispCustomH)"
+            }
+        } label: {
+            Text(preset.rawValue)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(selected ? palette.accentForeground : palette.primaryText)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(selected ? palette.accentFill : palette.controlFill)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+    }
+
+    private func applyCustomResolution() {
+        let rawW = Int(customWText.trimmingCharacters(in: .whitespaces)) ?? vdispCustomW
+        let rawH = Int(customHText.trimmingCharacters(in: .whitespaces)) ?? vdispCustomH
+        var w = max(640, min(4096, rawW))
+        var h = max(480, min(4096, rawH))
+        let pixels = Double(w) * Double(h)
+        if pixels > 8_388_608 {
+            let scale = (8_388_608 / pixels).squareRoot()
+            w = Int((Double(w) * scale).rounded(.down))
+            h = Int((Double(h) * scale).rounded(.down))
+        }
+        w &= ~1
+        h &= ~1
+        vdispCustomW = max(640, w)
+        vdispCustomH = max(480, h)
+        customWText = "\(vdispCustomW)"
+        customHText = "\(vdispCustomH)"
+        vdispPreset = .custom
+        onApplyVirtualResolution()
     }
 
     private var header: some View {
@@ -239,6 +365,9 @@ struct RemoteControlMenuView: View {
                         isPresented = false
                     }
                 }
+            }
+            if mode.isVirtualDisplay {
+                virtualResolutionCard
             }
             cardGroup {
                 toggleRow(

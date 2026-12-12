@@ -20,6 +20,9 @@ struct RemoteSessionView: View {
     @AppStorage("zhichi.pref.scrollSpeed") private var scrollSpeed: Double = 2.5
     @AppStorage("zhichi.pref.reverseScroll") private var reverseScroll = false
     @AppStorage("zhichi.pref.sharpness") private var sharpness: Double = 0.55
+    @AppStorage("zhichi.pref.vdispPreset") private var vdispPresetRaw: String = VirtualDisplayResolutionPreset.native.rawValue
+    @AppStorage("zhichi.pref.vdispCustomW") private var vdispCustomW: Int = 2560
+    @AppStorage("zhichi.pref.vdispCustomH") private var vdispCustomH: Int = 1600
 
     @Environment(\.displayScale) private var displayScale
     @State private var viewport: CGSize = .zero
@@ -177,6 +180,18 @@ struct RemoteSessionView: View {
                         session: session,
                         mode: mode,
                         onSwitchMode: switchMode,
+                        vdispPreset: Binding(
+                            get: { VirtualDisplayResolutionPreset(rawValue: vdispPresetRaw) ?? .native },
+                            set: { vdispPresetRaw = $0.rawValue }
+                        ),
+                        vdispCustomW: $vdispCustomW,
+                        vdispCustomH: $vdispCustomH,
+                        onApplyVirtualResolution: {
+                            if mode.isVirtualDisplay {
+                                let latest = hostStore.hosts.first(where: { $0.id == profile.id }) ?? profile
+                                startSession(latest, size: viewport, mode: mode)
+                            }
+                        },
                         isPresented: $showControlMenu,
                         audioEnabled: $audioEnabled,
                         autoClipboardSync: $autoClipboardSync,
@@ -256,9 +271,24 @@ struct RemoteSessionView: View {
         session.setAutoClipboardSync(autoClipboardSync && mode != .window)
         // The Metal canvas extends under the home indicator. Safe-area geometry
         // alone would request a shorter display and leave bars on the iPad.
+        let pixels = resolvedVirtualPixels(size: size, mode: mode)
+        session.connect(to: profile, pixels: pixels, mode: mode)
+    }
+
+    private func resolvedVirtualPixels(size: CGSize, mode: RemoteDisplayMode) -> CGSize {
         var pixels = CGSize(width: size.width * displayScale, height: size.height * displayScale)
-        if mode == .virtualDisplay,
-           let window = ZhichiPointerLockBridge.shared.rootController?.viewIfLoaded?.window,
+        guard mode.isVirtualDisplay else { return pixels }
+
+        let preset = VirtualDisplayResolutionPreset(rawValue: vdispPresetRaw) ?? .native
+        if let fixed = preset.fixedSize {
+            return CGSize(width: fixed.0, height: fixed.1)
+        }
+        if preset == .custom {
+            let w = max(640, min(4096, vdispCustomW)) & ~1
+            let h = max(480, min(4096, vdispCustomH)) & ~1
+            return CGSize(width: w, height: h)
+        }
+        if let window = ZhichiPointerLockBridge.shared.rootController?.viewIfLoaded?.window,
            let screen = window.windowScene?.screen {
             let bounds = window.bounds.size
             if bounds == screen.bounds.size {
@@ -271,7 +301,7 @@ struct RemoteSessionView: View {
                 pixels = CGSize(width: bounds.width * screen.scale, height: bounds.height * screen.scale)
             }
         }
-        session.connect(to: profile, pixels: pixels, mode: mode)
+        return pixels
     }
 
     private func dismissNativeKeyboard() {
@@ -287,7 +317,7 @@ struct RemoteSessionView: View {
             case .connecting, .authenticating:
                 ProgressView()
                     .tint(palette.primaryText)
-                Text(session.state == .connecting ? "正在连接" : (windowOnly ? "正在连接窗口" : (mode == .virtualDisplay ? "正在连接扩展屏" : "正在认证")))
+                Text(session.state == .connecting ? "正在连接" : (windowOnly ? "正在连接窗口" : (mode == .virtualPrimary ? "正在连接虚拟主屏" : (mode == .virtualDisplay ? "正在连接扩展屏" : "正在认证"))))
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundColor(palette.primaryText)
                 if !session.statusDetail.isEmpty {

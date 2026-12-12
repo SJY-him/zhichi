@@ -162,6 +162,7 @@ pub fn region(window: WindowTarget) -> Option<DisplayRegion> {
         y: r.top,
         width: window.width(),
         height: window.height(),
+        primary: false,
     })
 }
 

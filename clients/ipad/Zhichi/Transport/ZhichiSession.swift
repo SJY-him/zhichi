@@ -147,12 +147,14 @@ final class ZhichiSession: ObservableObject {
 
     func connect(to profile: HostProfile, pixels: CGSize, mode: RemoteDisplayMode) {
         let windowOnly = mode == .window
-        let display = mode == .virtualDisplay ? ZhichiProto.DisplayRequest(pixels: pixels) : nil
-        guard mode != .virtualDisplay || display != nil else {
+        let display = mode.isVirtualDisplay
+            ? ZhichiProto.DisplayRequest(pixels: pixels, primary: mode == .virtualPrimary)
+            : nil
+        guard !mode.isVirtualDisplay || display != nil else {
             queue.async {
                 self.connectionGen &+= 1
                 self.cleanupConnections()
-                DispatchQueue.main.async { self.state = .failed("请放大窗口后重试") }
+                DispatchQueue.main.async { self.state = .failed("分辨率无效，请重新设置") }
             }
             return
         }
@@ -465,10 +467,14 @@ final class ZhichiSession: ObservableObject {
                 cleanupConnections()
                 return
             }
-            if displayRequest != nil && (version < ZhichiProto.displayVersion || os != .windows) {
-                DispatchQueue.main.async { self.state = .failed("扩展屏需要新版 Windows 被控端") }
-                cleanupConnections()
-                return
+            if let d = displayRequest {
+                let minVer = d.primary ? ZhichiProto.primaryDisplayVersion : ZhichiProto.displayVersion
+                if version < minVer || os != .windows {
+                    let label = d.primary ? "虚拟主屏" : "扩展屏"
+                    DispatchQueue.main.async { self.state = .failed("\(label)需要新版 Windows 被控端") }
+                    cleanupConnections()
+                    return
+                }
             }
             // The handshake selects the monitor refresh rate. Lower video rates
             // are applied separately without changing Windows display topology.
@@ -510,7 +516,8 @@ final class ZhichiSession: ObservableObject {
 
         case .displayUnavailable:
             DispatchQueue.main.async {
-                self.state = .failed("扩展屏不可用，请检查主机端虚拟显示驱动配置和 Windows 扩展模式")
+                let label = self.displayRequest?.primary == true ? "虚拟主屏" : "扩展屏"
+                self.state = .failed("\(label)不可用，请检查主机端虚拟显示驱动配置")
             }
             cleanupConnections()
 

@@ -61,8 +61,18 @@ impl HostPlatform for WindowsPlatform {
         video::primary_display_size()
     }
 
-    fn attach_display(&self, width: u16, height: u16, fps: u8) -> Result<zhichi_host_core::DisplayLease> {
-        virtual_display::attach(width, height, fps)
+    fn has_active_display(&self) -> bool {
+        virtual_display::has_active_display()
+    }
+
+    fn attach_display(
+        &self,
+        width: u16,
+        height: u16,
+        fps: u8,
+        primary: bool,
+    ) -> Result<zhichi_host_core::DisplayLease> {
+        virtual_display::attach(width, height, fps, primary)
     }
 
     fn list_windows(&self) -> Result<Vec<(usize, u32, String)>> {
