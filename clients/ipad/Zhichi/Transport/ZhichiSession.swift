@@ -554,11 +554,9 @@ final class ZhichiSession: ObservableObject {
                 send(.videoControl(action: .updateConfig, codec: codec, fps: UInt8(profile.displayFps),
                                    bitrateKbps: UInt32(max(2, min(100, profile.bitrateMbps))) * 1000))
             }
-            if !windowOnly {
-                audioPlayer.setEnabled(desiredAudioEnabled)
-                audioPlayer.start()
-                send(.audioControl(enabled: desiredAudioEnabled))
-            }
+            audioPlayer.setEnabled(desiredAudioEnabled)
+            audioPlayer.start()
+            send(.audioControl(enabled: desiredAudioEnabled))
             startTimers(gen: gen)
             scheduleFirstFrameWatchdogs(gen: gen)
 

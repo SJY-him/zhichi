@@ -883,7 +883,6 @@ async fn handle_session<P: HostPlatform>(
                         data: pkt.data,
                     });
                 });
-                if window_mode { return; }
                 if let Err(e) = plat.run_audio_pipeline(stop, enabled, cb) {
                     log::warn!("Audio pipeline exited: {e:#}");
                 }

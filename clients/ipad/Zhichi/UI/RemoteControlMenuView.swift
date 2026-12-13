@@ -256,8 +256,10 @@ struct RemoteControlMenuView: View {
                         )
                     )
                     rowDivider
-                    toggleRow("远程音频", isOn: $audioEnabled)
-                    rowDivider
+                }
+                toggleRow("远程音频", isOn: $audioEnabled)
+                rowDivider
+                if mode != .window {
                     toggleRow("自动剪贴板", isOn: $autoClipboardSync)
                     rowDivider
                 }
