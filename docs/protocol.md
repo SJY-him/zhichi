@@ -27,6 +27,11 @@
 | `0x09` | S -> C | `WindowUnavailable` | 无负载，无法启动或维持窗口串流 |
 | `0x10` | C -> S | `VideoControl` | `[action:u8][codec:u8][fps:u8][bitrate_kbps:u32]`（`action=1` 请求 IDR 关键帧，`action=2` 调整参数，`action=3` 切换 TCP/UDP 视频传输） |
 | `0x11` | S -> C | `VideoFrameTcp` | `[frame_id:u32][codec:u8][flags:u8][pts_us:u64][annexb_bytes...]`（TCP 视频兜底/直传模式） |
+| `0x12` | S -> C | `AudioFrame` | `[seq:u32][codec:u8][sample_rate:u32][channels:u8][pts_us:u64][data...]` |
+| `0x13` | C -> S | `AudioControl` | `[enabled:u8]` |
+| `0x14` | C -> S | `MicAudioFrame` | `[seq:u32][codec:u8][sample_rate:u32][channels:u8][pts_us:u64][data...]` |
+| `0x15` | C -> S | `MicControl` | `[enabled:u8]`，0 关闭，1 开启 |
+| `0x16` | S -> C | `MicState` | `[enabled:u8][code:u8]`，实际开关状态（0/1），结果码 0 成功、1 无虚拟麦克风驱动、2 音频设备错误 |
 | `0x20` | C -> S | `MouseMoveRelative` | `[dx:i16][dy:i16]` |
 | `0x21` | C -> S | `MouseMoveAbsolute` | `[x:i32][y:i32]` |
 | `0x22` | C -> S | `MouseButton` | `[button:u8][down:u8]`（`1=L, 2=R, 3=M, 4=Back, 5=Fwd`） |
@@ -40,6 +45,10 @@
 | `0x40` | 双向 | `ClipboardText` | `[utf8_bytes...]` |
 | `0x41` | C -> S | `SetPrivacyMode` | `[enabled:u8]` |
 | `0x42` | S -> C | `PrivacyModeState` | `[enabled:u8][code:u8]` |
+
+### 远程麦克风
+
+v4 新增可选消息，默认关闭，与远程音频播放独立。客户端取得录音权限并收到 `MicState(1, 0)` 后才开始采集。每 20 ms 发送一帧，`codec=1` 表示 PCM16LE，48,000 Hz 单声道，每帧 960 个采样（1,920 字节），只有 PCM 数据使用小端序。关闭时立即停止采集并发送 `MicControl(0)`。主机关闭或会话结束时停止写入虚拟声卡并恢复原默认录音设备。
 
 ### iPad 独立扩展屏
 

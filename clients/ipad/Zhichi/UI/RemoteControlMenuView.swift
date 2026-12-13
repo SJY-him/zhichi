@@ -259,6 +259,19 @@ struct RemoteControlMenuView: View {
                 }
                 toggleRow("远程音频", isOn: $audioEnabled)
                 rowDivider
+                toggleRow("远程麦克风", isOn: Binding(
+                    get: { session.micEnabled },
+                    set: { session.setMicEnabled($0) }
+                ))
+                if let notice = session.micStatusNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundColor(palette.secondaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                }
+                rowDivider
                 if mode != .window {
                     toggleRow("自动剪贴板", isOn: $autoClipboardSync)
                     rowDivider

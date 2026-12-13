@@ -204,6 +204,21 @@ pub enum ControlMessage {
     AudioControl {
         enabled: bool,
     },
+    MicAudioFrame {
+        seq: u32,
+        codec: AudioCodec,
+        sample_rate: u32,
+        channels: u8,
+        pts_us: u64,
+        data: Bytes,
+    },
+    MicControl {
+        enabled: bool,
+    },
+    MicState {
+        enabled: bool,
+        code: u8,
+    },
     MouseMoveRelative {
         dx: i16,
         dy: i16,
@@ -454,6 +469,9 @@ impl ControlMessage {
                 body.put_slice(data);
             }
             Self::AudioFrame {
+                seq, codec, sample_rate, channels, pts_us, data,
+            }
+            | Self::MicAudioFrame {
                 seq,
                 codec,
                 sample_rate,
@@ -462,7 +480,7 @@ impl ControlMessage {
                 data,
             } => {
                 body.reserve(19 + data.len());
-                body.put_u8(0x12);
+                body.put_u8(if matches!(self, Self::MicAudioFrame { .. }) { 0x14 } else { 0x12 });
                 body.put_u32(*seq);
                 body.put_u8(*codec as u8);
                 body.put_u32(*sample_rate);
@@ -473,6 +491,15 @@ impl ControlMessage {
             Self::AudioControl { enabled } => {
                 body.put_u8(0x13);
                 body.put_u8(if *enabled { 1 } else { 0 });
+            }
+            Self::MicControl { enabled } => {
+                body.put_u8(0x15);
+                body.put_u8(u8::from(*enabled));
+            }
+            Self::MicState { enabled, code } => {
+                body.put_u8(0x16);
+                body.put_u8(u8::from(*enabled));
+                body.put_u8(*code);
             }
             Self::MouseMoveRelative { dx, dy } => {
                 body.put_u8(0x20);
@@ -697,13 +724,18 @@ impl ControlMessage {
                     data: buf,
                 })
             }
-            0x12 => {
+            0x12 | 0x14 => {
                 ensure!(buf.remaining() >= 18, "invalid AudioFrame length");
                 let seq = buf.get_u32();
                 let codec = AudioCodec::try_from(buf.get_u8())?;
                 let sample_rate = buf.get_u32();
                 let channels = buf.get_u8();
                 let pts_us = buf.get_u64();
+                if msg_type == 0x14 {
+                    return Ok(Self::MicAudioFrame {
+                        seq, codec, sample_rate, channels, pts_us, data: buf,
+                    });
+                }
                 Ok(Self::AudioFrame {
                     seq,
                     codec,
@@ -718,6 +750,18 @@ impl ControlMessage {
                 Ok(Self::AudioControl {
                     enabled: buf.get_u8() != 0,
                 })
+            }
+            0x15 | 0x16 => {
+                let state = msg_type == 0x16;
+                ensure!(buf.remaining() == 1 + usize::from(state), "invalid mic control length");
+                let flag = buf.get_u8();
+                ensure!(flag <= 1, "invalid mic enabled flag");
+                let enabled = flag == 1;
+                if state {
+                    Ok(Self::MicState { enabled, code: buf.get_u8() })
+                } else {
+                    Ok(Self::MicControl { enabled })
+                }
             }
             0x20 => {
                 ensure!(buf.remaining() == 4, "invalid MouseMoveRelative length");
@@ -1014,6 +1058,39 @@ mod tests {
             assert_eq!(len, wire.len() - 4);
             let decoded = ControlMessage::decode(wire.slice(4..)).unwrap();
             assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn mic_messages_wire_format_and_roundtrip() {
+        let cases = [
+            (ControlMessage::MicAudioFrame {
+                seq: 0x01020304,
+                codec: AudioCodec::Pcm16Le,
+                sample_rate: 48_000,
+                channels: 1,
+                pts_us: 20_000,
+                data: Bytes::from_static(&[0x34, 0x12]),
+            }, vec![0x14, 1, 2, 3, 4, 1, 0, 0, 0xbb, 0x80, 1,
+                    0, 0, 0, 0, 0, 0, 0x4e, 0x20, 0x34, 0x12]),
+            (ControlMessage::MicControl { enabled: true }, vec![0x15, 1]),
+            (ControlMessage::MicControl { enabled: false }, vec![0x15, 0]),
+            (ControlMessage::MicState { enabled: true, code: 0 }, vec![0x16, 1, 0]),
+            (ControlMessage::MicState { enabled: false, code: 1 }, vec![0x16, 0, 1]),
+            (ControlMessage::MicState { enabled: false, code: 2 }, vec![0x16, 0, 2]),
+        ];
+        for (message, payload) in cases {
+            let wire = message.encode();
+            assert_eq!(&wire[..4], &(payload.len() as u32).to_be_bytes());
+            assert_eq!(&wire[4..], payload.as_slice());
+            assert_eq!(ControlMessage::decode(wire.slice(4..)).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_mic_messages() {
+        for payload in [vec![0x14; 18], vec![0x15], vec![0x15, 2], vec![0x16, 0], vec![0x16, 2, 0]] {
+            assert!(ControlMessage::decode(payload.into()).is_err());
         }
     }
 

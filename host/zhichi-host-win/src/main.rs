@@ -7,6 +7,7 @@ mod driver;
 mod hid;
 mod input;
 mod ipc;
+mod mic;
 mod nvenc;
 mod privacy;
 mod service;
@@ -30,7 +31,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use zhichi_host_core::{
     run_server_with_shutdown, run_server_with_state, CaretRect, CursorSnapshot, EncodedAudioPacket,
-    EncodedVideoPacket, HostConfig, HostPlatform, HostRuntimeState, VideoStreamConfig,
+    EncodedVideoPacket, HostConfig, HostPlatform, HostRuntimeState, MicAudioPacket, VideoStreamConfig,
 };
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
 
@@ -39,6 +40,7 @@ use crate::privacy::PrivacyController;
 
 struct WindowsPlatform {
     input: WinInputEngine,
+    mic: mic::WinMicController,
     privacy: Arc<PrivacyController>,
 }
 
@@ -46,6 +48,7 @@ impl WindowsPlatform {
     fn new(privacy: Arc<PrivacyController>) -> Self {
         Self {
             input: WinInputEngine::new(),
+            mic: mic::WinMicController::default(),
             privacy,
         }
     }
@@ -135,6 +138,14 @@ impl HostPlatform for WindowsPlatform {
         on_packet: Box<dyn FnMut(EncodedAudioPacket) + Send>,
     ) -> Result<()> {
         audio::run_win_audio_pipeline(stop, enabled, on_packet)
+    }
+
+    fn set_mic_enabled(&self, enabled: bool) -> (bool, u8) {
+        self.mic.set_enabled(enabled)
+    }
+
+    fn push_mic_audio(&self, packet: MicAudioPacket) {
+        self.mic.push(packet);
     }
 
     fn mouse_move_relative(&self, dx: i16, dy: i16) {

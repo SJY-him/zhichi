@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import CoreVideo
 import Foundation
@@ -30,9 +31,17 @@ final class ZhichiSession: ObservableObject {
     @Published private(set) var cursorPosition: CGPoint = .zero
     @Published private(set) var hostOs: ZhichiProto.HostOs = .windows
     @Published private(set) var privacyModeEnabled: Bool = false
+    @Published private(set) var micEnabled: Bool = false
+    @Published private(set) var micStatusNotice: String? = nil
 
     let decoder = VideoDecoder()
     let audioPlayer = ZhichiAudioPlayer()
+    private let micCapture: ZhichiMicCapture
+    // Only the network queue owns requests, acknowledgements and TCP backpressure.
+    private var micGeneration: UInt64 = 0
+    private var micRequested = false
+    private var micReplies: [UInt64] = []
+    private var micInFlight = 0
     var onTextCaretRect: ((CGRect?) -> Void)?
     private var desiredAudioEnabled: Bool = true
     private var autoClipboardSync: Bool = true
@@ -69,6 +78,7 @@ final class ZhichiSession: ObservableObject {
     private var lastKeyframeRequestAt: Date = .distantPast
 
     init() {
+        micCapture = ZhichiMicCapture(player: audioPlayer)
         decoder.onDecodeError = { [weak self] _ in
             self?.requestKeyFrame()
         }
@@ -79,6 +89,7 @@ final class ZhichiSession: ObservableObject {
     }
 
     deinit {
+        micCapture.stop()
         for obs in clipboardObservers {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -145,26 +156,30 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
+    private func failConnection(_ message: String) {
+        queue.async {
+            self.connectionGen &+= 1
+            self.cleanupConnections()
+            DispatchQueue.main.async { self.state = .failed(message) }
+        }
+    }
+
     func connect(to profile: HostProfile, pixels: CGSize, mode: RemoteDisplayMode) {
         let windowOnly = mode == .window
         let display = mode.isVirtualDisplay
             ? ZhichiProto.DisplayRequest(pixels: pixels, primary: mode == .virtualPrimary)
             : nil
         guard !mode.isVirtualDisplay || display != nil else {
-            queue.async {
-                self.connectionGen &+= 1
-                self.cleanupConnections()
-                DispatchQueue.main.async { self.state = .failed("分辨率无效，请重新设置") }
-            }
+            failConnection("分辨率无效，请重新设置")
             return
         }
         let trimmedHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
-            DispatchQueue.main.async { self.state = .failed("主机地址为空") }
+            failConnection("主机地址为空")
             return
         }
         guard let port = NWEndpoint.Port(rawValue: profile.port) else {
-            DispatchQueue.main.async { self.state = .failed("端口无效") }
+            failConnection("端口无效")
             return
         }
 
@@ -269,6 +284,8 @@ final class ZhichiSession: ObservableObject {
     }
 
     private func cleanupConnections() {
+        resetMic()
+        micReplies.removeAll()
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         tcpFallbackWatchdog?.cancel()
@@ -411,6 +428,122 @@ final class ZhichiSession: ObservableObject {
         desiredAudioEnabled = enabled
         audioPlayer.setEnabled(enabled)
         send(.audioControl(enabled: enabled))
+    }
+
+    @MainActor
+    func setMicEnabled(_ enabled: Bool) {
+        micStatusNotice = nil
+        if !enabled { micEnabled = false }
+        queue.async { [weak self] in
+            guard let self, self.sessionToken != 0 else { return }
+            if !enabled {
+                self.resetMic()
+                self.sendMicControl(false)
+                return
+            }
+            guard !self.micRequested else { return }
+            self.micRequested = true
+            self.micGeneration &+= 1
+            let request = self.micGeneration
+            DispatchQueue.main.async { [weak self] in
+                let audio = AVAudioSession.sharedInstance()
+                switch audio.recordPermission {
+                case .granted:
+                    self?.micPermission(granted: true, request: request)
+                case .undetermined:
+                    audio.requestRecordPermission { [weak self] granted in
+                        self?.micPermission(granted: granted, request: request)
+                    }
+                default:
+                    self?.micPermission(granted: false, request: request)
+                }
+            }
+        }
+    }
+
+    private func micPermission(granted: Bool, request: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.micGeneration == request, self.micRequested else { return }
+            if granted {
+                self.sendMicControl(true)
+            } else {
+                self.resetMic(notice: "请在系统设置中允许麦克风权限")
+            }
+        }
+    }
+
+    // MicControl and its replies are ordered on TCP. Ignore stale acknowledgements after a toggle.
+    private func sendMicControl(_ enabled: Bool) {
+        guard sessionToken != 0, let tcpConn else { return }
+        micReplies.append(micGeneration)
+        let data = ControlMessage.micControl(enabled: enabled).encodeFramed()
+        tcpConn.send(content: data, completion: .contentProcessed { _ in })
+    }
+
+    private func handleMicState(enabled: Bool, code: UInt8) {
+        if micReplies.isEmpty {
+            // A host may report a later device failure, but it cannot initiate recording.
+            guard !enabled, micRequested else { return }
+        } else {
+            guard micReplies.removeFirst() == micGeneration else { return }
+        }
+        guard enabled && code == 0 else {
+            let notice: String?
+            switch code {
+            case 0: notice = nil
+            case 1: notice = "未检测到虚拟麦克风驱动 (VB-Cable)"
+            default: notice = "远程麦克风启动失败"
+            }
+            resetMic(notice: notice)
+            return
+        }
+        guard micRequested else { return }
+        let request = micGeneration
+        do {
+            try micCapture.start(onFrame: { [weak self] seq, ptsUs, data in
+                self?.queue.async { [weak self] in
+                    self?.sendMicFrame(seq: seq, ptsUs: ptsUs, data: data, request: request)
+                }
+            }, onFailure: { [weak self] in
+                self?.queue.async { [weak self] in
+                    guard let self, self.micGeneration == request else { return }
+                    self.micCaptureFailed()
+                }
+            })
+            DispatchQueue.main.async {
+                self.micEnabled = true
+                self.micStatusNotice = nil
+            }
+        } catch {
+            micCaptureFailed()
+        }
+    }
+
+    private func sendMicFrame(seq: UInt32, ptsUs: UInt64, data: Data, request: UInt64) {
+        guard micGeneration == request, micRequested, let tcpConn, micInFlight < 4 else { return }
+        let message = ControlMessage.micAudioFrame(seq: seq, codec: .pcm16Le, sampleRate: 48_000,
+                                                   channels: 1, ptsUs: ptsUs, data: data)
+        micInFlight += 1
+        tcpConn.send(content: message.encodeFramed(), completion: .contentProcessed { [weak self] _ in
+            guard let self, self.micGeneration == request else { return }
+            self.micInFlight -= 1
+        })
+    }
+
+    private func micCaptureFailed() {
+        sendMicControl(false)
+        resetMic(notice: "远程麦克风启动失败")
+    }
+
+    private func resetMic(notice: String? = nil) {
+        micGeneration &+= 1
+        micRequested = false
+        micInFlight = 0
+        micCapture.stop()
+        DispatchQueue.main.async {
+            self.micEnabled = false
+            self.micStatusNotice = notice
+        }
     }
 
     private func startTcpReceiveLoop(gen: UInt64) {
@@ -580,6 +713,9 @@ final class ZhichiSession: ObservableObject {
                 }
             }
             decoder.decode(annexB: data, codec: codec)
+
+        case let .micState(enabled, code):
+            handleMicState(enabled: enabled, code: code)
 
         case let .audioFrame(_, codec, sampleRate, channels, _, data):
             if codec == .pcm16Le {

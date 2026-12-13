@@ -32,9 +32,62 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 #[derive(Debug, Clone, Copy)]
-enum SampleFormat {
+pub(crate) enum SampleFormat {
     Float32,
     Int16,
+}
+
+pub(crate) unsafe fn initialize_shared(
+    audio_client: &IAudioClient,
+    flags: u32,
+    duration: i64,
+) -> Result<(u32, usize, SampleFormat)> {
+    let mix_ptr: *mut WAVEFORMATEX = audio_client.GetMixFormat().context("GetMixFormat")?;
+    if mix_ptr.is_null() {
+        bail!("WASAPI GetMixFormat returned null");
+    }
+    let wf = std::ptr::read_unaligned(mix_ptr);
+    let sample_rate = wf.nSamplesPerSec;
+    let channels = wf.nChannels as usize;
+    let bits = { wf.wBitsPerSample };
+    let fmt_tag = { wf.wFormatTag };
+
+    let sample_format = match fmt_tag {
+        WAVE_FORMAT_IEEE_FLOAT_TAG if bits == 32 => SampleFormat::Float32,
+        WAVE_FORMAT_PCM_TAG if bits == 16 => SampleFormat::Int16,
+        WAVE_FORMAT_EXTENSIBLE_TAG if wf.cbSize >= 22 => {
+            let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+            let sub = { ext.SubFormat };
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+                SampleFormat::Float32
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
+                SampleFormat::Int16
+            } else {
+                CoTaskMemFree(Some(mix_ptr as *const _));
+                bail!("unsupported WASAPI extensible format bits={bits}");
+            }
+        }
+        tag => {
+            CoTaskMemFree(Some(mix_ptr as *const _));
+            bail!("unsupported WASAPI format tag={tag} bits={bits}");
+        }
+    };
+
+    if sample_rate == 0 || channels == 0 || wf.nBlockAlign as usize != channels * (bits as usize / 8) {
+        CoTaskMemFree(Some(mix_ptr as *const _));
+        bail!("invalid WASAPI mix format");
+    }
+    let init_res = audio_client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        flags,
+        duration,
+        0,
+        mix_ptr,
+        None,
+    );
+    CoTaskMemFree(Some(mix_ptr as *const _));
+    init_res.context("IAudioClient::Initialize")?;
+    Ok((sample_rate, channels, sample_format))
 }
 
 struct WasapiLoopback {
@@ -57,50 +110,9 @@ impl WasapiLoopback {
             .Activate(CLSCTX_ALL, None)
             .context("IMMDevice::Activate IAudioClient")?;
 
-        let mix_ptr: *mut WAVEFORMATEX = audio_client.GetMixFormat().context("GetMixFormat")?;
-        if mix_ptr.is_null() {
-            bail!("WASAPI GetMixFormat returned null");
-        }
-        let wf = std::ptr::read_unaligned(mix_ptr);
-        let sample_rate = { wf.nSamplesPerSec }.max(8_000);
-        let channels = ({ wf.nChannels } as usize).max(1);
-        let bits = { wf.wBitsPerSample };
-        let fmt_tag = { wf.wFormatTag };
-
-        let sample_format = match fmt_tag {
-            WAVE_FORMAT_IEEE_FLOAT_TAG if bits == 32 => SampleFormat::Float32,
-            WAVE_FORMAT_PCM_TAG if bits == 16 => SampleFormat::Int16,
-            WAVE_FORMAT_EXTENSIBLE_TAG => {
-                let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
-                let sub = { ext.SubFormat };
-                if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
-                    SampleFormat::Float32
-                } else if sub == KSDATAFORMAT_SUBTYPE_PCM && bits == 16 {
-                    SampleFormat::Int16
-                } else {
-                    CoTaskMemFree(Some(mix_ptr as *const _));
-                    bail!("unsupported WASAPI extensible format bits={bits}");
-                }
-            }
-            tag => {
-                CoTaskMemFree(Some(mix_ptr as *const _));
-                bail!("unsupported WASAPI format tag={tag} bits={bits}");
-            }
-        };
-
-        // Use a generous 120 ms shared-mode loopback ring buffer (1,200,000 * 100ns).
-        // Shared-mode WASAPI still delivers each 10 ms device period immediately, so this adds
-        // ZERO capture latency while completely preventing 15.6 ms Windows timer-tick overflows!
-        let init_res = audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            1_200_000,
-            0,
-            mix_ptr,
-            None,
-        );
-        CoTaskMemFree(Some(mix_ptr as *const _));
-        init_res.context("IAudioClient::Initialize(LOOPBACK)")?;
+        // Keep the 120 ms loopback ring independent of the mic render buffer.
+        let (sample_rate, channels, sample_format) =
+            initialize_shared(&audio_client, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_200_000)?;
 
         let capture_client: IAudioCaptureClient = audio_client
             .GetService()

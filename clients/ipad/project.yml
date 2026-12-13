@@ -30,6 +30,7 @@ targets:
         UIViewControllerBasedStatusBarAppearance: true
         UIApplicationSupportsIndirectInputEvents: true
         GCSupportsControllerUserInteraction: true
+        NSMicrophoneUsageDescription: "咫尺需要使用麦克风以将您的语音同步至远程电脑。"
         NSLocalNetworkUsageDescription: "咫尺需要访问局域网与 EasyTier 虚拟网络以连接您的远程主机。"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

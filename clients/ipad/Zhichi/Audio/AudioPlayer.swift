@@ -5,7 +5,7 @@ import os
 /// Lock-protected stereo Float32 ring buffer with jitter pre-buffering and click-free fade-out.
 /// Designed for real-time CoreAudio pull callbacks (`AVAudioSourceNode`) with zero allocations
 /// on the audio render thread.
-private final class StereoPcmRingBuffer {
+private final class StereoPcmRingBuffer: @unchecked Sendable {
     let capacity: Int
     let prebufferFrames: Int
     let maxLatencyFrames: Int
@@ -243,14 +243,42 @@ private final class StereoPcmRingBuffer {
     }
 }
 
+/// Both engine graphs and every AVAudioSession mutation are serialized on this queue.
+final class ZhichiAudioSession: @unchecked Sendable {
+    static let shared = ZhichiAudioSession()
+    let queue = DispatchQueue(label: "com.zhichi.audio.session", qos: .userInteractive)
+    private(set) var micActive = false
+
+    private init() {}
+
+    func setMicActive(_ active: Bool) throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+        micActive = active
+        try activate()
+    }
+
+    func activate() throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let session = AVAudioSession.sharedInstance()
+        if micActive {
+            try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                    options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+        } else {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.01)
+        try session.setActive(true)
+    }
+}
+
 /// Low-latency stereo 48 kHz PCM audio player backed by `AVAudioEngine` + `AVAudioSourceNode`.
 /// Uses a real-time ring buffer with 60 ms jitter pre-buffering for completely glitch-free audio.
-final class ZhichiAudioPlayer {
-    private let queue = DispatchQueue(label: "com.zhichi.audio.player", qos: .userInteractive)
+final class ZhichiAudioPlayer: @unchecked Sendable {
+    private let queue = ZhichiAudioSession.shared.queue
     private let engine = AVAudioEngine()
     private let format: AVAudioFormat
     private let ringBuffer = StereoPcmRingBuffer()
-    private var sourceNode: AVAudioSourceNode!
 
     private var started = false
     private var enabled = true
@@ -264,8 +292,14 @@ final class ZhichiAudioPlayer {
             interleaved: false
         )!
 
-        let ring = self.ringBuffer
-        self.sourceNode = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+        attachPlayback(to: engine)
+        observeSessionNotifications()
+    }
+
+    // During capture the voice-processing engine also renders game audio for echo cancellation.
+    func attachPlayback(to engine: AVAudioEngine) {
+        let ring = ringBuffer
+        let sourceNode = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
             let frames = Int(frameCount)
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
             guard !abl.isEmpty else { return noErr }
@@ -282,7 +316,16 @@ final class ZhichiAudioPlayer {
 
         engine.attach(sourceNode)
         engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
-        observeSessionNotifications()
+    }
+
+    func pauseForMic() {
+        engine.stop()
+        ringBuffer.reset()
+    }
+
+    func resumeAfterMic() {
+        ringBuffer.reset()
+        if started && enabled { ensureRunningOnQueue() }
     }
 
     deinit {
@@ -335,24 +378,19 @@ final class ZhichiAudioPlayer {
         guard ringBuffer.writePcm16Le(data: data, channels: Int(channels)) else { return }
         _ = sampleRate
 
-        if !engine.isRunning {
-            queue.async { [weak self] in
-                guard let self, self.started, self.enabled else { return }
-                self.ensureRunningOnQueue()
-            }
+        queue.async { [weak self] in
+            guard let self, self.started, self.enabled else { return }
+            self.ensureRunningOnQueue()
         }
     }
 
     private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setPreferredSampleRate(48_000)
-        try? session.setPreferredIOBufferDuration(0.01)
-        try? session.setActive(true)
+        guard !ZhichiAudioSession.shared.micActive else { return }
+        try? ZhichiAudioSession.shared.activate()
     }
 
     private func ensureRunningOnQueue() {
-        guard !engine.isRunning else { return }
+        guard !ZhichiAudioSession.shared.micActive, !engine.isRunning else { return }
         engine.prepare()
         try? engine.start()
     }
@@ -366,7 +404,7 @@ final class ZhichiAudioPlayer {
                       let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 self.queue.async {
-                    if type == .ended && self.started && self.enabled {
+                    if type == .ended && self.started && self.enabled && !ZhichiAudioSession.shared.micActive {
                         self.ringBuffer.reset()
                         self.configureAudioSession()
                         self.ensureRunningOnQueue()
@@ -378,7 +416,7 @@ final class ZhichiAudioPlayer {
             nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
-                    if self.started && self.enabled {
+                    if self.started && self.enabled && !ZhichiAudioSession.shared.micActive {
                         self.engine.stop()
                         self.ringBuffer.reset()
                         self.configureAudioSession()
@@ -391,7 +429,7 @@ final class ZhichiAudioPlayer {
             nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
-                    if self.started && self.enabled {
+                    if self.started && self.enabled && !ZhichiAudioSession.shared.micActive {
                         self.ringBuffer.reset()
                         self.ensureRunningOnQueue()
                     }

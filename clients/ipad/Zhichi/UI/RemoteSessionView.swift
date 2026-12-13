@@ -29,6 +29,7 @@ struct RemoteSessionView: View {
     @State private var showToolbar = true
     @State private var showNativeKeyboard = false
     @State private var showControlMenu = false
+    @State private var micToast: String?
     @State private var showKeymapMenu = false
 
     @State private var targetFps: Int = 60
@@ -90,6 +91,11 @@ struct RemoteSessionView: View {
                         HStack {
                             Spacer()
                             HStack(spacing: 7) {
+                                if session.micEnabled {
+                                    Image(systemName: "mic.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("·").foregroundColor(palette.tertiaryText)
+                                }
                                 if session.privacyModeEnabled {
                                     Image(systemName: "eye.slash")
                                         .font(.system(size: 10.5, weight: .semibold))
@@ -224,6 +230,25 @@ struct RemoteSessionView: View {
                         isPresented: $showKeymapMenu
                     )
                 }
+            }
+            .overlay(alignment: .top) {
+                if let micToast, !showControlMenu, session.state == .connected {
+                    Text(micToast)
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(palette.primaryText)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(palette.border, lineWidth: 0.6))
+                        .padding(.top, 46)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onReceive(session.$micStatusNotice) { micToast = $0 }
+            .task(id: micToast) {
+                guard micToast != nil else { return }
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                micToast = nil
             }
             .onAppear {
                 viewport = geo.size
@@ -432,7 +457,6 @@ struct RemoteSessionView: View {
     }
 
     // Floating iPadOS frosted-glass dock pill:
-    // Close | Native Keyboard | One-Tap Touch/Mouse | Game Keymap | Control Center | Collapse
     private var floatingBottomDock: some View {
         HStack(spacing: 4) {
             toolbarIcon("xmark", highlighted: false) {
@@ -452,6 +476,10 @@ struct RemoteSessionView: View {
             toolbarIcon("gamecontroller", highlighted: keymapStore.enabled) {
                 showKeymapMenu = true
             }
+            toolbarIcon(session.micEnabled ? "mic.fill" : "mic.slash", highlighted: session.micEnabled) {
+                session.setMicEnabled(!session.micEnabled)
+            }
+            .accessibilityLabel("远程麦克风")
             toolbarIcon("ellipsis", highlighted: showControlMenu || virtualMouseActive) {
                 showControlMenu = true
             }

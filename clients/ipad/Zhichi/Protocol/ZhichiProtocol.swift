@@ -123,6 +123,9 @@ enum ControlMessage {
     case videoFrameTcp(frameId: UInt32, codec: ZhichiProto.VideoCodec, flags: UInt8, ptsUs: UInt64, data: Data)
     case audioFrame(seq: UInt32, codec: ZhichiProto.AudioCodec, sampleRate: UInt32, channels: UInt8, ptsUs: UInt64, data: Data)
     case audioControl(enabled: Bool)
+    case micAudioFrame(seq: UInt32, codec: ZhichiProto.AudioCodec, sampleRate: UInt32, channels: UInt8, ptsUs: UInt64, data: Data)
+    case micControl(enabled: Bool)
+    case micState(enabled: Bool, code: UInt8)
     case mouseMoveRelative(dx: Int16, dy: Int16)
     case mouseMoveAbsolute(x: Int32, y: Int32)
     case mouseButton(button: ZhichiProto.MouseButton, down: Bool)
@@ -171,6 +174,21 @@ enum ControlMessage {
         case let .audioControl(enabled):
             body.append(0x13)
             body.append(enabled ? 1 : 0)
+        case let .micAudioFrame(seq, codec, sampleRate, channels, ptsUs, data):
+            body.append(0x14)
+            body.appendBE(seq)
+            body.append(codec.rawValue)
+            body.appendBE(sampleRate)
+            body.append(channels)
+            body.appendBE(ptsUs)
+            body.append(data)
+        case let .micControl(enabled):
+            body.append(0x15)
+            body.append(enabled ? 1 : 0)
+        case let .micState(enabled, code):
+            body.append(0x16)
+            body.append(enabled ? 1 : 0)
+            body.append(code)
         case let .mouseMoveRelative(dx, dy):
             body.append(0x20)
             body.appendBE(dx)
@@ -270,14 +288,23 @@ enum ControlMessage {
                   let flags = r.readU8(),
                   let pts = r.readU64() else { return nil }
             return .videoFrameTcp(frameId: fid, codec: codec, flags: flags, ptsUs: pts, data: r.readRemaining())
-        case 0x12:
+        case 0x12, 0x14:
             guard let seq = r.readU32(),
                   let codecRaw = r.readU8(),
                   let codec = ZhichiProto.AudioCodec(rawValue: codecRaw),
                   let sr = r.readU32(),
                   let ch = r.readU8(),
                   let pts = r.readU64() else { return nil }
+            if type == 0x14 {
+                return .micAudioFrame(seq: seq, codec: codec, sampleRate: sr, channels: ch, ptsUs: pts, data: r.readRemaining())
+            }
             return .audioFrame(seq: seq, codec: codec, sampleRate: sr, channels: ch, ptsUs: pts, data: r.readRemaining())
+        case 0x15 where payload.count == 2:
+            guard let enabled = r.readU8(), enabled <= 1 else { return nil }
+            return .micControl(enabled: enabled == 1)
+        case 0x16 where payload.count == 3:
+            guard let enabled = r.readU8(), enabled <= 1, let code = r.readU8() else { return nil }
+            return .micState(enabled: enabled == 1, code: code)
         case 0x30:
             guard let vis = r.readU8(),
                   let x = r.readI32(),

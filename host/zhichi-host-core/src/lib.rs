@@ -245,6 +245,14 @@ pub struct EncodedAudioPacket {
     pub data: Bytes,
 }
 
+#[derive(Debug, Clone)]
+pub struct MicAudioPacket {
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub data: Bytes,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorSnapshot {
     pub visible: bool,
@@ -354,6 +362,11 @@ pub trait HostPlatform: Send + Sync + 'static {
     ) -> Result<()> {
         Ok(())
     }
+
+    fn set_mic_enabled(&self, _enabled: bool) -> (bool, u8) {
+        (false, 1)
+    }
+    fn push_mic_audio(&self, _packet: MicAudioPacket) {}
 
     fn mouse_move_relative(&self, dx: i16, dy: i16);
     fn mouse_move_absolute(&self, x: i32, y: i32);
@@ -565,6 +578,14 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
     Ok(())
 }
 
+struct SessionMic<'a, P: HostPlatform>(&'a P);
+
+impl<P: HostPlatform> Drop for SessionMic<'_, P> {
+    fn drop(&mut self) {
+        self.0.set_mic_enabled(false);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_session<P: HostPlatform>(
     stream: TcpStream,
@@ -683,6 +704,8 @@ async fn handle_session<P: HostPlatform>(
         prev_notify.notify_waiters();
     }
     let _session_guard = active_session_lock.lock().await;
+    // Drop before releasing exclusive ownership, even on cancellation or an early return.
+    let session_mic = SessionMic(platform.as_ref());
 
     let lease = if let Some((w, h)) = display {
         let plat = platform.clone();
@@ -1183,6 +1206,16 @@ async fn handle_session<P: HostPlatform>(
             ControlMessage::AudioControl { enabled } => {
                 audio_enabled.store(enabled, Ordering::Relaxed);
             }
+            ControlMessage::MicControl { enabled } => {
+                let (actual, code) = platform.set_mic_enabled(enabled);
+                let state = ControlMessage::MicState { enabled: actual, code };
+                if tx_ctrl.send(state).await.is_err() {
+                    break;
+                }
+            }
+            ControlMessage::MicAudioFrame { codec, sample_rate, channels, data, .. } => {
+                platform.push_mic_audio(MicAudioPacket { codec, sample_rate, channels, data });
+            }
             ControlMessage::MouseMoveRelative { dx, dy } => {
                 if window_mode && input_region.is_none() { continue; }
                 if let Some(r) = input_region {
@@ -1304,6 +1337,7 @@ async fn handle_session<P: HostPlatform>(
 
     stop.store(true, Ordering::Relaxed);
     stop_notify.notify_waiters();
+    drop(session_mic);
     platform.release_all_inputs();
     {
         let mut slot = active_session_cancel.lock().unwrap();
