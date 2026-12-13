@@ -2,10 +2,10 @@ use crate::audio::{initialize_shared, SampleFormat};
 use anyhow::{ensure, Result};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
@@ -30,6 +30,8 @@ pub struct WinMicController {
 struct Stream {
     stop: AtomicBool,
     pcm: Mutex<PcmQueue>,
+    packets: AtomicU64,
+    peak: AtomicU32,
 }
 
 struct Worker {
@@ -76,6 +78,15 @@ impl WinMicController {
 
     pub fn push(&self, packet: MicAudioPacket) {
         if let Some(worker) = self.worker.lock().unwrap().as_ref() {
+            let mut max_abs: u32 = 0;
+            for chunk in packet.data.chunks_exact(2) {
+                let s = i16::from_le_bytes([chunk[0], chunk[1]]).unsigned_abs() as u32;
+                if s > max_abs {
+                    max_abs = s;
+                }
+            }
+            worker.stream.packets.fetch_add(1, Ordering::Relaxed);
+            worker.stream.peak.fetch_max(max_abs, Ordering::Relaxed);
             worker.stream.pcm.lock().unwrap().push(packet);
         }
     }
@@ -306,6 +317,7 @@ unsafe fn render(stream: &Stream, ready: mpsc::SyncSender<u8>) -> Result<()> {
         ready.send(1)?;
         return Ok(());
     };
+    let render_name = friendly_name(&render).unwrap_or_else(|_| "<unknown>".into());
     let client: IAudioClient = render.Activate(CLSCTX_ALL, None)?;
     let (rate, channels, format) = initialize_shared(&client, 0, 600_000)?;
     let stride = channels
@@ -317,7 +329,12 @@ unsafe fn render(stream: &Stream, ready: mpsc::SyncSender<u8>) -> Result<()> {
     ensure!(frames > 0, "empty WASAPI render buffer");
     let mut samples = vec![0.0; frames as usize];
     let output: IAudioRenderClient = client.GetService()?;
-    let _defaults = find_cable(&devices, eCapture)?.and_then(|capture| {
+    let capture_dev = find_cable(&devices, eCapture)?;
+    let capture_name = capture_dev
+        .as_ref()
+        .and_then(|d| friendly_name(d).ok())
+        .unwrap_or_else(|| "<none>".into());
+    let _defaults = capture_dev.and_then(|capture| {
         match CaptureDefaults::switch(&devices, &capture) {
             Ok(guard) => Some(guard),
             Err(e) => {
@@ -328,7 +345,12 @@ unsafe fn render(stream: &Stream, ready: mpsc::SyncSender<u8>) -> Result<()> {
     });
 
     client.Start()?;
+    log::info!(
+        "Remote microphone ENABLED: render='{render_name}' ({rate}Hz {channels}ch {format:?}, buf={frames}), capture='{capture_name}'"
+    );
     ready.send(0)?;
+    let mut last_log = Instant::now();
+    let mut last_pkts: u64 = 0;
     while !stream.stop.load(Ordering::Acquire) {
         let padding = client.GetCurrentPadding()?;
         let available = frames.saturating_sub(padding);
@@ -352,9 +374,19 @@ unsafe fn render(stream: &Stream, ready: mpsc::SyncSender<u8>) -> Result<()> {
                 output.ReleaseBuffer(silence, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             }
         }
+        if last_log.elapsed() >= Duration::from_secs(3) {
+            let pkts = stream.packets.load(Ordering::Relaxed);
+            let peak = stream.peak.swap(0, Ordering::Relaxed);
+            if pkts != last_pkts {
+                log::info!("Remote microphone rx: +{} pkts (total={pkts}, peak={peak})", pkts - last_pkts);
+                last_pkts = pkts;
+            }
+            last_log = Instant::now();
+        }
         thread::sleep(Duration::from_millis(5));
     }
     client.Stop()?;
+    log::info!("Remote microphone DISABLED (total rx pkts={})", stream.packets.load(Ordering::Relaxed));
     Ok(())
 }
 

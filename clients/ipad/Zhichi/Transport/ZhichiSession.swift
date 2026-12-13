@@ -520,7 +520,7 @@ final class ZhichiSession: ObservableObject {
     }
 
     private func sendMicFrame(seq: UInt32, ptsUs: UInt64, data: Data, request: UInt64) {
-        guard micGeneration == request, micRequested, let tcpConn, micInFlight < 4 else { return }
+        guard micGeneration == request, micRequested, let tcpConn, micInFlight < 16 else { return }
         let message = ControlMessage.micAudioFrame(seq: seq, codec: .pcm16Le, sampleRate: 48_000,
                                                    channels: 1, ptsUs: ptsUs, data: data)
         micInFlight += 1

@@ -1,58 +1,140 @@
 import AVFoundation
 import Foundation
 
-private enum CaptureError: Error {
-    case invalidFormat
-    case conversion
-}
+/// Deterministic, zero-blackbox resampler from any hardware `AVAudioPCMBuffer`
+/// (Float32 or Int16, planar or interleaved, any sample rate/channel count)
+/// to 48 kHz mono Int16LE PCM.
+private final class MicResampler: @unchecked Sendable {
+    private let targetRate: Double = 48_000
+    private var lastSample: Float = 0
+    private var hasLast = false
+    private var phase: Double = 0
+    private var lastSourceRate: Double = 0
 
-/// One converter per tap. AVAudioConverter pulls each hardware buffer exactly once.
-private final class MicConverter: @unchecked Sendable {
-    private let converter: AVAudioConverter
-    private let target: AVAudioFormat
-    private var pending: AVAudioPCMBuffer?
-    private var output: AVAudioPCMBuffer?
-
-    init(input: AVAudioFormat) throws {
-        guard input.channelCount > 0, input.sampleRate > 0,
-              let mono = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
-                                       channels: 1, interleaved: true),
-              let converter = AVAudioConverter(from: input, to: mono) else {
-            throw CaptureError.invalidFormat
-        }
-        self.converter = converter
-        target = mono
+    func reset() {
+        lastSample = 0
+        hasLast = false
+        phase = 0
+        lastSourceRate = 0
     }
 
-    func convert(_ input: AVAudioPCMBuffer) throws -> Data {
-        guard input.format.sampleRate > 0, input.format.channelCount > 0 else {
-            throw CaptureError.invalidFormat
-        }
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * 48_000 / input.format.sampleRate)) + 256
-        if (output?.frameCapacity ?? 0) < capacity {
-            output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)
-        }
-        guard let output else { throw CaptureError.conversion }
-        output.frameLength = 0
-        pending = input
-        defer { pending = nil }
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { [self] _, status in
-            guard let buffer = pending else {
-                status.pointee = .noDataNow
-                return nil
+    func convert(_ buffer: AVAudioPCMBuffer) -> Data? {
+        let frameCount = Int(buffer.frameLength)
+        let format = buffer.format
+        let srcRate = format.sampleRate
+        let channels = Int(format.channelCount)
+        guard frameCount > 0, srcRate > 0, channels > 0 else { return nil }
+
+        // Extract channel 0 as normalized Float32 samples (avoids multi-mic phase cancellation).
+        var src = [Float](repeating: 0, count: frameCount)
+        if let floatChannels = buffer.floatChannelData {
+            if format.isInterleaved {
+                let ptr = floatChannels[0]
+                for i in 0..<frameCount {
+                    src[i] = ptr[i * channels]
+                }
+            } else {
+                let ptr = floatChannels[0]
+                for i in 0..<frameCount {
+                    src[i] = ptr[i]
+                }
             }
-            pending = nil
-            status.pointee = .haveData
-            return buffer
+        } else if let int16Channels = buffer.int16ChannelData {
+            let scale: Float = 1.0 / 32768.0
+            let ptr = int16Channels[0]
+            if format.isInterleaved {
+                for i in 0..<frameCount {
+                    src[i] = Float(ptr[i * channels]) * scale
+                }
+            } else {
+                for i in 0..<frameCount {
+                    src[i] = Float(ptr[i]) * scale
+                }
+            }
+        } else {
+            return nil
         }
-        guard status != .error, let samples = output.int16ChannelData else {
-            throw CaptureError.conversion
+
+        // Fast path: already 48 kHz
+        if abs(srcRate - targetRate) < 1.0 {
+            var out = Data(count: frameCount * 2)
+            out.withUnsafeMutableBytes { raw in
+                guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in 0..<frameCount {
+                    let s = Self.floatToInt16(src[i])
+                    let bits = UInt16(bitPattern: s)
+                    dst[i * 2] = UInt8(truncatingIfNeeded: bits)
+                    dst[i * 2 + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+                }
+            }
+            lastSample = src[frameCount - 1]
+            hasLast = true
+            lastSourceRate = srcRate
+            phase = 0
+            return out
         }
-        return Data(bytes: samples[0], count: Int(output.frameLength) * 2)
+
+        // General path: continuous-phase linear interpolation resampling to 48 kHz
+        if abs(srcRate - lastSourceRate) >= 1.0 {
+            phase = 0
+            hasLast = false
+            lastSourceRate = srcRate
+        }
+
+        let step = srcRate / targetRate
+        let prev = hasLast ? lastSample : src[0]
+        var samples: [Int16] = []
+        samples.reserveCapacity(Int(ceil(Double(frameCount) * targetRate / srcRate)) + 4)
+
+        var pos = phase
+        let limit = Double(frameCount)
+        while pos < limit {
+            let idx = Int(floor(pos))
+            let frac = Float(pos - Double(idx))
+            let a: Float
+            let b: Float
+            if idx <= 0 {
+                a = prev
+                b = src[0]
+            } else if idx < frameCount {
+                a = src[idx - 1]
+                b = src[idx]
+            } else {
+                a = src[frameCount - 1]
+                b = src[frameCount - 1]
+            }
+            samples.append(Self.floatToInt16(a + (b - a) * frac))
+            pos += step
+        }
+
+        phase = pos - limit
+        lastSample = src[frameCount - 1]
+        hasLast = true
+
+        var out = Data(count: samples.count * 2)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<samples.count {
+                let bits = UInt16(bitPattern: samples[i])
+                dst[i * 2] = UInt8(truncatingIfNeeded: bits)
+                dst[i * 2 + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+            }
+        }
+        return out
+    }
+
+    @inline(__always)
+    private static func floatToInt16(_ v: Float) -> Int16 {
+        let clamped = max(-1.0, min(1.0, v))
+        let scaled = (clamped * 32767.0).rounded()
+        return Int16(max(-32768.0, min(32767.0, scaled)))
     }
 }
 
+/// Independent low-latency iPad microphone capture engine.
+/// Never touches `ZhichiAudioPlayer`'s playback graph and avoids fragile VPIO node overrides,
+/// relying on `AVAudioSession` `.playAndRecord` + `.videoChat` for full-volume speaker playback
+/// and system echo suppression.
 final class ZhichiMicCapture: @unchecked Sendable {
     typealias FrameHandler = @Sendable (UInt32, UInt64, Data) -> Void
 
@@ -74,16 +156,16 @@ final class ZhichiMicCapture: @unchecked Sendable {
         self.player = player
     }
 
-    // Called from the session's network queue. Never block the tap on network or UI work.
     func start(onFrame: @escaping FrameHandler, onFailure: @escaping @Sendable () -> Void) throws {
         try session.queue.sync {
             guard self.onFrame == nil else { return }
             self.onFrame = onFrame
             self.onFailure = onFailure
             sequence = 0
-            player.pauseForMic()
+            pcm.removeAll(keepingCapacity: true)
             do {
                 try session.setMicActive(true)
+                player.rebindAfterSessionChange()
                 try startEngine()
                 observeSession()
             } catch {
@@ -100,25 +182,24 @@ final class ZhichiMicCapture: @unchecked Sendable {
     private func startEngine() throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
-        try? input.setVoiceProcessingEnabled(true)
-        let format = input.outputFormat(forBus: 0)
-        let converter = try MicConverter(input: format)
-        player.attachPlayback(to: engine)
         let current = generation
-        input.installTap(onBus: 0, bufferSize: 960, format: format) { [weak self] buffer, _ in
-            let bytes = try? converter.convert(buffer)
+        let resampler = MicResampler()
+
+        // Pass format: nil so CoreAudio always delivers the true active hardware input format
+        // without failing or delivering silence after Bluetooth/headset/speaker route changes.
+        // Convert synchronously inside the tap callback before CoreAudio can reuse the buffer.
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard let bytes = resampler.convert(buffer), !bytes.isEmpty else { return }
             self?.session.queue.async { [weak self] in
                 guard let self, self.generation == current else { return }
-                guard let bytes else {
-                    self.fail()
-                    return
-                }
                 self.append(bytes)
             }
         }
+
         self.engine = engine
         engine.prepare()
         try engine.start()
+
         let audio = AVAudioSession.sharedInstance()
         routeIDs = Self.routeIDs(for: audio)
         sampleRate = audio.sampleRate
@@ -164,7 +245,7 @@ final class ZhichiMicCapture: @unchecked Sendable {
         interrupted = false
         stopEngine()
         try? session.setMicActive(false)
-        player.resumeAfterMic()
+        player.rebindAfterSessionChange()
     }
 
     private func fail() {
@@ -176,12 +257,12 @@ final class ZhichiMicCapture: @unchecked Sendable {
     private func scheduleRecovery() {
         guard onFrame != nil, !interrupted else { return }
         let current = generation
-        // Route and engine notifications often arrive together. Rebuild only once per graph.
-        session.queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+        session.queue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
             guard let self, self.generation == current, !self.interrupted else { return }
             self.stopEngine()
             do {
                 try self.session.activate()
+                self.player.rebindAfterSessionChange()
                 try self.startEngine()
             } catch {
                 self.fail()
@@ -204,7 +285,7 @@ final class ZhichiMicCapture: @unchecked Sendable {
     private func observeSession() {
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
-                                        object: nil, queue: nil) { [weak self] note in
+                                        object: nil, queue: nil) { [weak self] _ in
             self?.session.queue.async { [weak self] in self?.routeChanged() }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification,

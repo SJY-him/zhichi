@@ -261,8 +261,8 @@ final class ZhichiAudioSession: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         let session = AVAudioSession.sharedInstance()
         if micActive {
-            try session.setCategory(.playAndRecord, mode: .voiceChat,
-                                    options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+            try session.setCategory(.playAndRecord, mode: .videoChat,
+                                    options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
         } else {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         }
@@ -318,14 +318,15 @@ final class ZhichiAudioPlayer: @unchecked Sendable {
         engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
     }
 
-    func pauseForMic() {
+    /// Rebinds the playback engine cleanly after `AVAudioSession` switches between
+    /// `.playback` and `.playAndRecord` (or after a hardware route change).
+    func rebindAfterSessionChange() {
+        dispatchPrecondition(condition: .onQueue(queue))
         engine.stop()
         ringBuffer.reset()
-    }
-
-    func resumeAfterMic() {
-        ringBuffer.reset()
-        if started && enabled { ensureRunningOnQueue() }
+        if started && enabled {
+            ensureRunningOnQueue()
+        }
     }
 
     deinit {
@@ -385,12 +386,11 @@ final class ZhichiAudioPlayer: @unchecked Sendable {
     }
 
     private func configureAudioSession() {
-        guard !ZhichiAudioSession.shared.micActive else { return }
         try? ZhichiAudioSession.shared.activate()
     }
 
     private func ensureRunningOnQueue() {
-        guard !ZhichiAudioSession.shared.micActive, !engine.isRunning else { return }
+        guard !engine.isRunning else { return }
         engine.prepare()
         try? engine.start()
     }
@@ -404,7 +404,7 @@ final class ZhichiAudioPlayer: @unchecked Sendable {
                       let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 self.queue.async {
-                    if type == .ended && self.started && self.enabled && !ZhichiAudioSession.shared.micActive {
+                    if type == .ended && self.started && self.enabled {
                         self.ringBuffer.reset()
                         self.configureAudioSession()
                         self.ensureRunningOnQueue()
@@ -416,7 +416,7 @@ final class ZhichiAudioPlayer: @unchecked Sendable {
             nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
-                    if self.started && self.enabled && !ZhichiAudioSession.shared.micActive {
+                    if self.started && self.enabled {
                         self.engine.stop()
                         self.ringBuffer.reset()
                         self.configureAudioSession()
@@ -429,7 +429,7 @@ final class ZhichiAudioPlayer: @unchecked Sendable {
             nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 self.queue.async {
-                    if self.started && self.enabled && !ZhichiAudioSession.shared.micActive {
+                    if self.started && self.enabled {
                         self.ringBuffer.reset()
                         self.ensureRunningOnQueue()
                     }
