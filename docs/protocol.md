@@ -45,6 +45,21 @@
 | `0x40` | 双向 | `ClipboardText` | `[utf8_bytes...]` |
 | `0x41` | C -> S | `SetPrivacyMode` | `[enabled:u8]` |
 | `0x42` | S -> C | `PrivacyModeState` | `[enabled:u8][code:u8]` |
+| `0x43` | 双向 | `ClipboardImage` | PNG 或 JPEG 原始字节，最大 12 MiB |
+| `0x50` | C -> S | `FileListRequest` | 无负载 |
+| `0x51` | S -> C | `FileListResponse` | `[count:u16]`，每项 `[name_len:u16][name:UTF-8][size:u64][modified_unix_ms:u64]` |
+| `0x52` | C -> S | `FileDownloadRequest` | `[transfer_id:u32][name:UTF-8]` |
+| `0x53` | 双向 | `FileOffer` | `[transfer_id:u32][size:u64][name_len:u16][name:UTF-8]` |
+| `0x54` | 双向 | `FileChunk` | `[transfer_id:u32][offset:u64][data...]` |
+| `0x55` | 双向 | `FileComplete` | `[transfer_id:u32]` |
+| `0x56` | 双向 | `FileAck` | `[transfer_id:u32][ok:u8][message:UTF-8]`，0 失败，1 成功 |
+| `0x57` | 双向 | `FileCancel` | `[transfer_id:u32]` |
+
+### 共享文件夹与剪贴板
+
+以上扩展沿用 v4 帧格式。文本上限 256 KiB，图片独立成帧。同步按剪贴板序号和 SHA-256 去重。共享目录只列出最近修改的 256 个普通文件，不包含临时文件。文件名为单个 UTF-8 路径分量，长度按字节计，最多 200 字节。
+
+上传从 FileOffer 开始。下载先发 FileDownloadRequest，主机用同一 transfer_id 回送 FileOffer。单文件最多 2 GiB。发送端从偏移 0 连续发送非空分块（建议 64 KiB），以 FileComplete 结束。空文件直接结束。接收端核对总大小后回复 FileAck，上传成功时 message 为最终文件名。同名文件自动编号。任一端可用 FileCancel 取消，出错返回失败的 FileAck。取消、失败和断线时清理未完成文件。
 
 ### 远程麦克风
 

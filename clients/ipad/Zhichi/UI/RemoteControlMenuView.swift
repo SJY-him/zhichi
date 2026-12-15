@@ -27,6 +27,8 @@ struct RemoteControlMenuView: View {
 
     @State private var selectedTab: Int = 0
     @State private var clipboardSentHint = false
+    @State private var pickingFile = false
+    @State private var pickingPhoto = false
     @State private var customWText: String = ""
     @State private var customHText: String = ""
 
@@ -61,10 +63,10 @@ struct RemoteControlMenuView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
-                        if selectedTab == 0 {
-                            controlTab
-                        } else {
-                            displayTab
+                        switch selectedTab {
+                        case 0: controlTab
+                        case 1: displayTab
+                        default: fileTab
                         }
                     }
                     .padding(16)
@@ -81,6 +83,15 @@ struct RemoteControlMenuView: View {
             )
             .shadow(color: palette.shadowColor, radius: 26, y: 10)
             .padding(20)
+        }
+        .onChange(of: selectedTab) { tab in
+            if tab == 2 { session.refreshSharedFiles() }
+        }
+        .sheet(isPresented: $pickingFile) {
+            TransferDocumentPicker(session: session, presented: $pickingFile)
+        }
+        .sheet(isPresented: $pickingPhoto) {
+            TransferPhotoPicker(session: session, presented: $pickingPhoto)
         }
         .onAppear {
             customWText = "\(vdispCustomW)"
@@ -207,6 +218,7 @@ struct RemoteControlMenuView: View {
             HStack(spacing: 3) {
                 tabButton("控制", index: 0)
                 tabButton("显示", index: 1)
+                tabButton("文件", index: 2)
             }
             .padding(3)
             .background(palette.controlFill)
@@ -237,7 +249,7 @@ struct RemoteControlMenuView: View {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(active ? palette.accentForeground : palette.secondaryText)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 13)
                 .padding(.vertical, 6)
                 .background(active ? palette.accentFill : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
@@ -327,17 +339,16 @@ struct RemoteControlMenuView: View {
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             cardGroup {
-                if mode != .window {
-                    actionRow(clipboardSentHint ? "已发送剪贴板" : "发送剪贴板", icon: "doc.on.clipboard") {
-                        if let text = UIPasteboard.general.string, !text.isEmpty {
-                            session.sendClipboardText(text)
-                            clipboardSentHint = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                                clipboardSentHint = false
-                            }
+                actionRow(clipboardSentHint ? "已发送剪贴板" : "发送剪贴板", icon: "doc.on.clipboard") {
+                    if session.sendCurrentClipboard() {
+                        clipboardSentHint = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            clipboardSentHint = false
                         }
                     }
-                    rowDivider
+                }
+                rowDivider
+                if mode != .window {
                     actionRow("任务管理器", icon: "cpu") {
                         sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
                         isPresented = false
@@ -354,6 +365,96 @@ struct RemoteControlMenuView: View {
                     isPresented = false
                 }
             }
+        }
+    }
+
+    private var fileTab: some View {
+        VStack(spacing: 12) {
+            cardGroup {
+                HStack(spacing: 0) {
+                    Button { pickingFile = true } label: {
+                        Label("发文件", systemImage: "doc.badge.plus").frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    Divider().frame(height: 20)
+                    Button { pickingPhoto = true } label: {
+                        Label("发照片", systemImage: "photo").frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                }
+                .disabled(session.activeTransfer != nil)
+                .opacity(session.activeTransfer == nil ? 1 : 0.45)
+            }
+            if let progress = session.activeTransfer {
+                transferCard(progress)
+            }
+            if let notice = session.fileTransferNotice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+            }
+            cardGroup {
+                HStack {
+                    Text("共享文件夹").fontWeight(.medium)
+                    Spacer()
+                    if session.isLoadingSharedFiles {
+                        ProgressView().controlSize(.small).frame(width: 44, height: 44)
+                    } else {
+                        Button { session.refreshSharedFiles() } label: {
+                            Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("刷新")
+                    }
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 4)
+                ForEach(session.sharedFiles) { entry in
+                    rowDivider
+                    Button { session.downloadSharedFile(entry) } label: {
+                        HStack(spacing: 10) {
+                            Text(entry.name).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: entry.size), countStyle: .file))
+                                .font(.caption)
+                                .foregroundColor(palette.secondaryText)
+                                .fixedSize()
+                            Image(systemName: "arrow.down.circle").font(.body)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(session.activeTransfer != nil)
+                }
+            }
+        }
+        .font(.system(size: 14))
+        .foregroundColor(palette.primaryText)
+        .tint(palette.primaryText)
+        .buttonStyle(.plain)
+        .symbolRenderingMode(.monochrome)
+    }
+
+    private func transferCard(_ progress: FileTransferProgress) -> some View {
+        let fraction = Double(progress.bytesTransferred) / Double(max(progress.totalBytes, 1))
+        return cardGroup {
+            VStack(spacing: 4) {
+                HStack {
+                    Image(systemName: progress.isUpload ? "arrow.up" : "arrow.down")
+                    Text(progress.fileName).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text("\(Int(fraction * 100))%").monospacedDigit().foregroundColor(palette.secondaryText)
+                    Button { session.cancelActiveTransfer() } label: {
+                        Image(systemName: "xmark").frame(width: 40, height: 40)
+                    }
+                    .accessibilityLabel("取消传输")
+                }
+                ProgressView(value: fraction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
         }
     }
 

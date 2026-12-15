@@ -31,6 +31,7 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
         GCSupportsControllerUserInteraction: true
         NSMicrophoneUsageDescription: "咫尺需要使用麦克风以将您的语音同步至远程电脑。"
+        NSPhotoLibraryAddUsageDescription: "咫尺需要访问相册以保存从远程电脑接收的图片。"
         NSLocalNetworkUsageDescription: "咫尺需要访问局域网与 EasyTier 虚拟网络以连接您的远程主机。"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

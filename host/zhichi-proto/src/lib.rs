@@ -141,6 +141,27 @@ impl TryFrom<u8> for VideoControlAction {
     }
 }
 
+pub const MAX_CLIPBOARD_IMAGE: usize = 12 * 1024 * 1024;
+
+pub fn clipboard_hash(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(data).into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFileEntry {
+    pub name: String,
+    pub size: u64,
+    pub modified_unix_ms: u64,
+}
+
+fn read_file_name(buf: &mut Bytes) -> Result<String> {
+    ensure!(buf.len() >= 2, "missing name length");
+    let n = buf.get_u16() as usize;
+    ensure!(n > 0 && n <= buf.len(), "invalid name length");
+    Ok(std::str::from_utf8(&buf.split_to(n))?.to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMessage {
     AuthChallenge {
@@ -266,6 +287,15 @@ pub enum ControlMessage {
         bottom: i32,
     },
     ClipboardText(String),
+    ClipboardImage(Bytes),
+    FileListRequest,
+    FileListResponse(Vec<SharedFileEntry>),
+    FileDownloadRequest { transfer_id: u32, name: String },
+    FileOffer { transfer_id: u32, name: String, size: u64 },
+    FileChunk { transfer_id: u32, offset: u64, data: Bytes },
+    FileComplete { transfer_id: u32 },
+    FileAck { transfer_id: u32, ok: bool, message: String },
+    FileCancel { transfer_id: u32 },
     SetPrivacyMode {
         enabled: bool,
     },
@@ -576,6 +606,49 @@ impl ControlMessage {
                 body.put_u8(0x40);
                 body.put_slice(bytes);
             }
+            Self::ClipboardImage(data) => {
+                body.put_u8(0x43);
+                body.put_slice(data);
+            }
+            Self::FileListRequest => body.put_u8(0x50),
+            Self::FileListResponse(entries) => {
+                body.put_u8(0x51);
+                body.put_u16(entries.len().min(256) as u16);
+                for entry in entries.iter().take(256) {
+                    body.put_u16(entry.name.len() as u16);
+                    body.put_slice(entry.name.as_bytes());
+                    body.put_u64(entry.size);
+                    body.put_u64(entry.modified_unix_ms);
+                }
+            }
+            Self::FileDownloadRequest { transfer_id, name } => {
+                body.put_u8(0x52);
+                body.put_u32(*transfer_id);
+                body.put_slice(name.as_bytes());
+            }
+            Self::FileOffer { transfer_id, name, size } => {
+                body.put_u8(0x53);
+                body.put_u32(*transfer_id);
+                body.put_u64(*size);
+                body.put_u16(name.len() as u16);
+                body.put_slice(name.as_bytes());
+            }
+            Self::FileChunk { transfer_id, offset, data } => {
+                body.put_u8(0x54);
+                body.put_u32(*transfer_id);
+                body.put_u64(*offset);
+                body.put_slice(data);
+            }
+            Self::FileComplete { transfer_id } | Self::FileCancel { transfer_id } => {
+                body.put_u8(if matches!(self, Self::FileComplete { .. }) { 0x55 } else { 0x57 });
+                body.put_u32(*transfer_id);
+            }
+            Self::FileAck { transfer_id, ok, message } => {
+                body.put_u8(0x56);
+                body.put_u32(*transfer_id);
+                body.put_u8(u8::from(*ok));
+                body.put_slice(message.as_bytes());
+            }
             Self::SetPrivacyMode { enabled } => {
                 body.put_u8(0x41);
                 body.put_u8(if *enabled { 1 } else { 0 });
@@ -853,6 +926,64 @@ impl ControlMessage {
                     code: buf.get_u8(),
                 })
             }
+            0x43 => {
+                ensure!((1..=MAX_CLIPBOARD_IMAGE).contains(&buf.len()), "invalid image length");
+                Ok(Self::ClipboardImage(buf))
+            }
+            0x50 => {
+                ensure!(buf.is_empty(), "unexpected list payload");
+                Ok(Self::FileListRequest)
+            }
+            0x51 => {
+                ensure!(buf.len() >= 2, "missing file count");
+                let count = buf.get_u16() as usize;
+                ensure!(count <= 256, "too many files");
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let name = read_file_name(&mut buf)?;
+                    ensure!(buf.len() >= 16, "missing file metadata");
+                    entries.push(SharedFileEntry {
+                        name, size: buf.get_u64(), modified_unix_ms: buf.get_u64(),
+                    });
+                }
+                ensure!(buf.is_empty(), "trailing list payload");
+                Ok(Self::FileListResponse(entries))
+            }
+            0x52 => {
+                ensure!(buf.len() > 4, "invalid download request");
+                let transfer_id = buf.get_u32();
+                Ok(Self::FileDownloadRequest { transfer_id, name: std::str::from_utf8(&buf)?.into() })
+            }
+            0x53 => {
+                ensure!(buf.len() >= 14, "short offer");
+                let transfer_id = buf.get_u32();
+                let size = buf.get_u64();
+                let name = read_file_name(&mut buf)?;
+                ensure!(buf.is_empty(), "trailing offer payload");
+                Ok(Self::FileOffer { transfer_id, name, size })
+            }
+            0x54 => {
+                ensure!(buf.len() > 12, "empty or short chunk");
+                Ok(Self::FileChunk { transfer_id: buf.get_u32(), offset: buf.get_u64(), data: buf })
+            }
+            0x55 | 0x57 => {
+                ensure!(buf.len() == 4, "invalid transfer id");
+                let transfer_id = buf.get_u32();
+                Ok(if msg_type == 0x55 {
+                    Self::FileComplete { transfer_id }
+                } else {
+                    Self::FileCancel { transfer_id }
+                })
+            }
+            0x56 => {
+                ensure!(buf.len() >= 5, "short acknowledgement");
+                let transfer_id = buf.get_u32();
+                let status = buf.get_u8();
+                ensure!(status <= 1, "invalid acknowledgement");
+                Ok(Self::FileAck {
+                    transfer_id, ok: status == 1, message: std::str::from_utf8(&buf)?.into(),
+                })
+            }
             _ => bail!("unknown control message type: 0x{msg_type:02X}"),
         }
     }
@@ -1058,6 +1189,61 @@ mod tests {
             assert_eq!(len, wire.len() - 4);
             let decoded = ControlMessage::decode(wire.slice(4..)).unwrap();
             assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn file_and_image_wire_roundtrip() {
+        use ControlMessage::*;
+        let transfer_id = 0x01020304;
+        let name = "图.jpg".to_string();
+        for (opcode, msg) in [
+            (0x43, ClipboardImage(Bytes::from_static(b"\x89PNG"))),
+            (0x50, FileListRequest),
+            (0x51, FileListResponse(vec![])),
+            (0x51, FileListResponse(vec![
+                SharedFileEntry { name: name.clone(), size: u64::MAX, modified_unix_ms: 2 },
+                SharedFileEntry { name: "x".into(), size: 0, modified_unix_ms: u64::MAX },
+            ])),
+            (0x52, FileDownloadRequest { transfer_id, name: name.clone() }),
+            (0x53, FileOffer { transfer_id, name, size: 9 }),
+            (0x54, FileChunk { transfer_id, offset: 1 << 33, data: vec![42; 65536].into() }),
+            (0x55, FileComplete { transfer_id }),
+            (0x56, FileAck { transfer_id, ok: true, message: "已保存".into() }),
+            (0x56, FileAck { transfer_id, ok: false, message: String::new() }),
+            (0x57, FileCancel { transfer_id }),
+        ] {
+            let wire = msg.encode();
+            assert_eq!(wire[4], opcode);
+            assert_eq!(wire.clone().get_u32() as usize, wire.len() - 4);
+            if opcode >= 0x52 { assert_eq!(&wire[5..9], &[1, 2, 3, 4]); }
+            if opcode == 0x53 { assert_eq!(&wire[9..19], &[0,0,0,0,0,0,0,9,0,7]); }
+            assert_eq!(ControlMessage::decode(wire.slice(4..)).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_file_and_image_frames() {
+        let mut image = vec![0x43; MAX_CLIPBOARD_IMAGE + 2];
+        assert!(ControlMessage::decode(image.clone().into()).is_err());
+        image.pop();
+        assert!(ControlMessage::decode(image.into()).is_ok());
+        for frame in [
+            vec![0x43], vec![0x50, 0], vec![0x51, 1, 1], vec![0x51, 0, 0, 1],
+            vec![0x51, 0, 1, 0, 1, 255], vec![0x51, 0, 1, 0, 1, 97],
+            vec![0x52, 0, 0, 0, 1, 255], vec![0x53, 0,0,0,1, 0,0,0,0,0,0,0,1, 0,2,97],
+            vec![0x53, 0,0,0,1, 0,0,0,0,0,0,0,1, 0,1,97,98],
+            vec![0x55, 0,0,0,0,0], vec![0x56, 0,0,0,0,2], vec![0x56, 0,0,0,0,1,255],
+            vec![0x57, 0,0,0,0,0],
+        ] {
+            assert!(ControlMessage::decode(frame.into()).is_err());
+        }
+        for (op, min) in [(0x51,2), (0x52,5), (0x53,15), (0x54,13), (0x55,4), (0x56,5), (0x57,4)] {
+            for n in 0..min {
+                let mut frame = vec![0; n+1];
+                frame[0] = op;
+                assert!(ControlMessage::decode(frame.into()).is_err());
+            }
         }
     }
 

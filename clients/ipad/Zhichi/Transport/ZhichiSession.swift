@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CryptoKit
 import CoreVideo
 import Foundation
 import Network
@@ -33,6 +34,17 @@ final class ZhichiSession: ObservableObject {
     @Published private(set) var privacyModeEnabled: Bool = false
     @Published private(set) var micEnabled: Bool = false
     @Published private(set) var micStatusNotice: String? = nil
+    @Published private(set) var sharedFiles: [SharedFileEntry] = []
+    @Published private(set) var isLoadingSharedFiles = false
+    @Published private(set) var activeTransfer: FileTransferProgress?
+    @Published private(set) var fileTransferNotice: String?
+    @Published var downloadedFileURL: URL?
+
+    private let uploadQueue = DispatchQueue(label: "com.zhichi.upload", qos: .utility)
+    private var transfer: FileTransfer?
+    private var savedDownload: TemporaryTransferFile?
+    private var listRequestedAt: Date?
+    private(set) var pickerGeneration = UUID()
 
     let decoder = VideoDecoder()
     let audioPlayer = ZhichiAudioPlayer()
@@ -46,7 +58,10 @@ final class ZhichiSession: ObservableObject {
     private var desiredAudioEnabled: Bool = true
     private var autoClipboardSync: Bool = true
     private var lastPasteboardChangeCount: Int = UIPasteboard.general.changeCount
-    private var lastSyncedClipboardText: String = ""
+    private var lastClipboardHash: SHA256.Digest?
+    private var writingPasteboard = false
+    private var clipboardGeneration: UInt64 = 0
+    private let clipboardQueue = DispatchQueue(label: "com.zhichi.clipboard", qos: .utility)
     private var clipboardObservers: [NSObjectProtocol] = []
 
     private let queue = DispatchQueue(label: "com.zhichi.session.net", qos: .userInteractive)
@@ -122,22 +137,95 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
-    private func syncLocalClipboardIfChanged() {
-        guard state == .connected, autoClipboardSync else { return }
+    private static func clipboardBytes(_ image: UIImage) -> Data? {
+        let png = image.pngData()
+        if let png, !png.isEmpty, png.count <= 6 * 1024 * 1024 { return png }
+        guard let data = image.jpegData(compressionQuality: 0.86) ?? png,
+              !data.isEmpty, data.count <= 12 * 1024 * 1024 else { return nil }
+        return data
+    }
+
+    private func sendClipboard(_ message: ControlMessage, bytes: Data, manual: Bool) -> Bool {
+        let hash = SHA256.hash(data: bytes)
+        guard manual || hash != lastClipboardHash else { return false }
+        lastClipboardHash = hash
+        send(message)
+        return true
+    }
+
+    @discardableResult
+    func sendCurrentClipboard() -> Bool {
+        guard state == .connected else { return false }
         let pb = UIPasteboard.general
-        let currentCount = pb.changeCount
-        guard currentCount != lastPasteboardChangeCount else { return }
-        lastPasteboardChangeCount = currentCount
-        guard pb.hasStrings else { return }
-        guard let text = pb.string, !text.isEmpty, text.utf8.count <= 256 * 1024 else { return }
-        guard text != lastSyncedClipboardText else { return }
-        lastSyncedClipboardText = text
-        send(.clipboardText(text))
+        lastPasteboardChangeCount = pb.changeCount
+        clipboardGeneration &+= 1
+        if pb.hasImages, let image = pb.image, let data = Self.clipboardBytes(image) {
+            return sendClipboard(.clipboardImage(data), bytes: data, manual: true)
+        }
+        guard let text = pb.string, !text.isEmpty, text.utf8.count <= 256 * 1024 else { return false }
+        return sendClipboard(.clipboardText(text), bytes: Data(text.utf8), manual: true)
+    }
+
+    private func syncLocalClipboardIfChanged() {
+        guard state == .connected, autoClipboardSync, !writingPasteboard else { return }
+        let pb = UIPasteboard.general
+        let count = pb.changeCount
+        guard count != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = count
+        clipboardGeneration &+= 1
+        let generation = clipboardGeneration
+        if pb.hasImages, let image = pb.image {
+            clipboardQueue.async {
+                let data = Self.clipboardBytes(image)
+                DispatchQueue.main.async {
+                    guard self.clipboardGeneration == generation, self.autoClipboardSync,
+                          self.state == .connected, UIPasteboard.general.changeCount == count else { return }
+                    if let data {
+                        _ = self.sendClipboard(.clipboardImage(data), bytes: data, manual: false)
+                    } else {
+                        self.syncClipboardString()
+                    }
+                }
+            }
+        } else {
+            syncClipboardString()
+        }
+    }
+
+    private func syncClipboardString() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty, text.utf8.count <= 256 * 1024 else {
+            lastClipboardHash = nil
+            return
+        }
+        _ = sendClipboard(.clipboardText(text), bytes: Data(text.utf8), manual: false)
+    }
+
+    private func receiveClipboard(_ bytes: Data, text: String? = nil) {
+        guard sessionToken != 0 else { return }
+        let hash = SHA256.hash(data: bytes)
+        DispatchQueue.main.async {
+            guard self.state == .connected, self.autoClipboardSync, self.lastClipboardHash != hash else { return }
+            let pb = UIPasteboard.general
+            self.writingPasteboard = true
+            defer { self.writingPasteboard = false }
+            if let text {
+                pb.string = text
+            } else if let image = UIImage(data: bytes) {
+                pb.image = image
+            } else {
+                return
+            }
+            self.clipboardGeneration &+= 1
+            self.lastClipboardHash = hash
+            self.lastPasteboardChangeCount = pb.changeCount
+        }
     }
 
     func setAutoClipboardSync(_ enabled: Bool) {
         DispatchQueue.main.async {
             self.autoClipboardSync = enabled
+            self.clipboardGeneration &+= 1
+            self.lastClipboardHash = nil
             self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
         }
     }
@@ -189,7 +277,7 @@ final class ZhichiSession: ObservableObject {
 
         DispatchQueue.main.async {
             self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
-            self.lastSyncedClipboardText = ""
+            self.lastClipboardHash = nil
         }
 
         queue.async { [weak self] in
@@ -284,6 +372,19 @@ final class ZhichiSession: ObservableObject {
     }
 
     private func cleanupConnections() {
+        transfer = nil
+        savedDownload = nil
+        listRequestedAt = nil
+        DispatchQueue.main.async {
+            self.clipboardGeneration &+= 1
+            self.lastClipboardHash = nil
+            self.pickerGeneration = UUID()
+            self.activeTransfer = nil
+            self.fileTransferNotice = nil
+            self.downloadedFileURL = nil
+            self.isLoadingSharedFiles = false
+            self.sharedFiles = []
+        }
         resetMic()
         micReplies.removeAll()
         firstFrameWatchdog?.cancel()
@@ -412,12 +513,248 @@ final class ZhichiSession: ObservableObject {
     }
 
     func sendClipboardText(_ text: String) {
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, text.utf8.count <= 256 * 1024 else { return }
         DispatchQueue.main.async {
-            self.lastSyncedClipboardText = text
+            self.clipboardGeneration &+= 1
             self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
+            _ = self.sendClipboard(.clipboardText(text), bytes: Data(text.utf8), manual: true)
         }
-        send(.clipboardText(text))
+    }
+
+    // File requests and completions are serialized with the TCP connection.
+    private func sendTransferMessage(_ message: ControlMessage) {
+        guard sessionToken != 0 else { return }
+        tcpConn?.send(content: message.encodeFramed(), completion: .contentProcessed { _ in })
+    }
+
+    func refreshSharedFiles() {
+        queue.async {
+            guard self.sessionToken != 0, self.listRequestedAt == nil else { return }
+            self.listRequestedAt = Date()
+            DispatchQueue.main.async { self.isLoadingSharedFiles = true }
+            self.sendTransferMessage(.fileListRequest)
+        }
+    }
+
+    private func updateProgress(_ transfer: FileTransfer, force: Bool = false) {
+        let now = Date()
+        transfer.lastActivity = now
+        guard force || now.timeIntervalSince(transfer.lastProgress) >= 0.1 else { return }
+        transfer.lastProgress = now
+        let progress = transfer.progress
+        DispatchQueue.main.async {
+            self.activeTransfer = progress
+            self.fileTransferNotice = nil
+        }
+    }
+
+    private func finishTransfer(_ notice: String) {
+        transfer = nil
+        DispatchQueue.main.async {
+            self.activeTransfer = nil
+            self.fileTransferNotice = notice
+        }
+    }
+
+    private func abortTransfer(_ notice: String) {
+        guard let current = transfer else { return }
+        sendTransferMessage(.fileCancel(transferId: current.id))
+        finishTransfer(notice)
+    }
+
+    func cancelActiveTransfer() {
+        queue.async { self.abortTransfer("已取消") }
+    }
+
+    func sendFile(at url: URL) {
+        beginUpload(name: url.lastPathComponent) { try UploadSource(url: url, temporary: nil) }
+    }
+
+    func sendImageData(_ data: Data, suggestedName: String) {
+        beginUpload(name: suggestedName) {
+            let temp = try TemporaryTransferFile(name: suggestedName)
+            try data.write(to: temp.url)
+            return try UploadSource(url: temp.url, temporary: temp)
+        }
+    }
+
+    func sendPickedMedia(_ media: TemporaryTransferFile) {
+        beginUpload(name: media.url.lastPathComponent) {
+            try UploadSource(url: media.url, temporary: media)
+        }
+    }
+
+    func mediaPickerFailed() {
+        fileTransferNotice = "无法读取照片或视频"
+    }
+
+    private func beginUpload(name: String, open: @escaping () throws -> UploadSource) {
+        queue.async {
+            guard self.sessionToken != 0, self.transfer == nil else { return }
+            guard FileTransfer.validName(name) else {
+                DispatchQueue.main.async { self.fileTransferNotice = "文件名无效或过长" }
+                return
+            }
+            let current = FileTransfer(name: name, upload: true, size: 0)
+            self.transfer = current
+            self.updateProgress(current, force: true)
+            self.uploadQueue.async { [weak current] in
+                guard let current else { return }
+                let result = Result { try open() }
+                self.queue.async {
+                    guard self.transfer === current else { return }
+                    guard case let .success(source) = result else {
+                        self.finishTransfer("无法读取文件")
+                        return
+                    }
+                    guard source.size <= FileTransfer.maxSize else {
+                        self.finishTransfer("文件超过 2 GiB")
+                        return
+                    }
+                    current.source = source
+                    current.progress.totalBytes = source.size
+                    self.updateProgress(current, force: true)
+                    self.sendTransferMessage(.fileOffer(transferId: current.id, name: name, size: source.size))
+                    self.sendNextChunk(current)
+                }
+            }
+        }
+    }
+
+    private func sendNextChunk(_ current: FileTransfer) {
+        guard let source = current.source else { return }
+        let offset = current.progress.bytesTransferred
+        if offset == source.size {
+            current.source = nil
+            current.awaitingAck = true
+            updateProgress(current, force: true)
+            sendTransferMessage(.fileComplete(transferId: current.id))
+            return
+        }
+        let count = min(FileTransfer.chunkSize, Int(source.size - offset))
+        uploadQueue.async { [weak current] in
+            guard let current else { return }
+            let bytes = try? source.handle.read(upToCount: count)
+            self.queue.async {
+                guard self.transfer === current, let connection = self.tcpConn else { return }
+                guard let bytes, !bytes.isEmpty else {
+                    self.abortTransfer("文件读取失败")
+                    return
+                }
+                let chunk = ControlMessage.fileChunk(transferId: current.id, offset: offset, data: bytes)
+                let length = UInt64(bytes.count)
+                connection.send(content: chunk.encodeFramed(), completion: .contentProcessed { [weak self, weak current] error in
+                    guard let self, let current, self.transfer === current else { return }
+                    guard error == nil else {
+                        self.abortTransfer("发送失败")
+                        return
+                    }
+                    current.progress.bytesTransferred += length
+                    self.updateProgress(current)
+                    self.sendNextChunk(current)
+                })
+            }
+        }
+    }
+
+    func downloadSharedFile(_ entry: SharedFileEntry) {
+        queue.async {
+            guard self.sessionToken != 0, self.transfer == nil, self.savedDownload == nil else { return }
+            guard entry.size <= FileTransfer.maxSize, FileTransfer.validName(entry.name) else {
+                DispatchQueue.main.async { self.fileTransferNotice = "文件名无效或超过 2 GiB" }
+                return
+            }
+            let current = FileTransfer(name: entry.name, upload: false, size: entry.size)
+            self.transfer = current
+            self.updateProgress(current, force: true)
+            self.sendTransferMessage(.fileDownloadRequest(transferId: current.id, name: entry.name))
+        }
+    }
+
+    func dismissDownload() {
+        downloadedFileURL = nil
+        queue.async { self.savedDownload = nil }
+    }
+
+    private func receiveFileMessage(_ msg: ControlMessage) {
+        guard sessionToken != 0 else { return }
+        switch msg {
+        case let .fileListResponse(entries):
+            guard listRequestedAt != nil else { return }
+            listRequestedAt = nil
+            DispatchQueue.main.async {
+                self.sharedFiles = entries
+                self.isLoadingSharedFiles = false
+            }
+            return
+        case let .fileAck(0, false, message):
+            listRequestedAt = nil
+            DispatchQueue.main.async {
+                self.isLoadingSharedFiles = false
+                self.fileTransferNotice = message
+            }
+            return
+        default: break
+        }
+        guard let current = transfer else { return }
+        let id = current.id
+        let progress = current.progress
+        do {
+            switch msg {
+            case let .fileAck(received, ok, message) where received == id:
+                if !ok {
+                    finishTransfer(message.isEmpty ? "传输失败" : message)
+                } else if progress.isUpload && current.awaitingAck {
+                    finishTransfer("已发送 " + (message.isEmpty ? progress.fileName : message))
+                    refreshSharedFiles()
+                }
+            case let .fileCancel(received) where received == id:
+                finishTransfer("已取消")
+            case let .fileOffer(received, name, size) where received == id && !progress.isUpload:
+                guard current.output == nil, name == progress.fileName, size == progress.totalBytes,
+                      size <= FileTransfer.maxSize else { throw CocoaError(.fileReadCorruptFile) }
+                let temp = try TemporaryTransferFile(name: name)
+                try Data().write(to: temp.url, options: .withoutOverwriting)
+                current.destination = temp
+                current.output = try FileHandle(forWritingTo: temp.url)
+                current.lastActivity = Date()
+            case let .fileChunk(received, offset, data) where received == id && !progress.isUpload:
+                guard let output = current.output, offset == progress.bytesTransferred,
+                      !data.isEmpty, UInt64(data.count) <= progress.totalBytes - offset else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try output.write(contentsOf: data)
+                current.progress.bytesTransferred += UInt64(data.count)
+                updateProgress(current)
+            case let .fileComplete(received) where received == id && !progress.isUpload:
+                guard let output = current.output, let temp = current.destination,
+                      progress.bytesTransferred == progress.totalBytes,
+                      try output.offset() == progress.totalBytes else { throw CocoaError(.fileReadCorruptFile) }
+                try output.close()
+                current.output = nil
+                savedDownload = temp
+                sendTransferMessage(.fileAck(transferId: id, ok: true, message: ""))
+                finishTransfer("已接收 " + progress.fileName)
+                DispatchQueue.main.async { self.downloadedFileURL = temp.url }
+            default: break
+            }
+        } catch {
+            sendTransferMessage(.fileAck(transferId: id, ok: false, message: "接收失败"))
+            finishTransfer("接收失败")
+        }
+    }
+
+    private func checkFileTimeouts(_ now: Date) {
+        if let started = listRequestedAt, now.timeIntervalSince(started) > 12 {
+            listRequestedAt = nil
+            DispatchQueue.main.async {
+                self.isLoadingSharedFiles = false
+                self.fileTransferNotice = "文件列表请求超时"
+            }
+        }
+        if let current = transfer, now.timeIntervalSince(current.lastActivity) > 60 {
+            abortTransfer("传输超时")
+        }
     }
 
     func setPrivacyMode(_ enabled: Bool) {
@@ -742,12 +1079,11 @@ final class ZhichiSession: ObservableObject {
             }
 
         case let .clipboardText(text):
-            DispatchQueue.main.async {
-                guard self.autoClipboardSync, !text.isEmpty, text != self.lastSyncedClipboardText else { return }
-                self.lastSyncedClipboardText = text
-                UIPasteboard.general.string = text
-                self.lastPasteboardChangeCount = UIPasteboard.general.changeCount
-            }
+            if !text.isEmpty { receiveClipboard(Data(text.utf8), text: text) }
+        case let .clipboardImage(data):
+            receiveClipboard(data)
+        case .fileListResponse, .fileOffer, .fileChunk, .fileComplete, .fileAck, .fileCancel:
+            receiveFileMessage(msg)
 
         default:
             break
@@ -848,6 +1184,7 @@ final class ZhichiSession: ObservableObject {
                 self.cleanupConnections()
                 return
             }
+            self.checkFileTimeouts(now)
             let nowUs = UInt64(now.timeIntervalSince1970 * 1_000_000)
             self.send(.ping(clientTsUs: nowUs))
             let wantTcp = self.hostProfile?.preferTcpVideo ?? false

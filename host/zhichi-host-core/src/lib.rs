@@ -1,3 +1,5 @@
+mod fileshare;
+
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use rand::RngCore;
@@ -34,6 +36,8 @@ pub struct HostConfig {
     pub theme: String,
     #[serde(default)]
     pub auto_privacy: bool,
+    #[serde(default)]
+    pub share_dir: String,
 }
 
 fn default_bind_addr() -> String {
@@ -69,6 +73,7 @@ impl Default for HostConfig {
             default_bitrate_kbps: default_bitrate_kbps(),
             theme: default_theme(),
             auto_privacy: false,
+            share_dir: String::new(),
         }
     }
 }
@@ -149,6 +154,23 @@ impl HostRuntimeState {
 
     pub fn config_snapshot(&self) -> HostConfig {
         self.config.lock().unwrap().clone()
+    }
+
+    pub fn effective_share_dir(&self) -> PathBuf {
+        let config = self.config.lock().unwrap();
+        match config.share_dir.trim() {
+            "" => self.config_path.parent().unwrap_or(Path::new(".")).join("Share"),
+            path => PathBuf::from(path),
+        }
+    }
+
+    pub fn set_share_dir(&self, path: String) -> Result<()> {
+        let mut guard = self.config.lock().unwrap();
+        let mut updated = guard.clone();
+        updated.share_dir = path.trim().to_owned();
+        updated.save(&self.config_path)?;
+        *guard = updated;
+        Ok(())
     }
 
     pub fn config_path(&self) -> &Path {
@@ -380,6 +402,8 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn cursor_snapshot(&self) -> Option<CursorSnapshot>;
     fn focused_text_caret_rect(&self) -> Option<CaretRect>;
     fn set_clipboard_text(&self, _text: &str) {}
+    fn set_clipboard_image(&self, _png_or_img: &[u8]) {}
+    fn get_clipboard_image(&self) -> Option<Vec<u8>> { None }
     fn get_clipboard_text(&self) -> Option<String> {
         None
     }
@@ -583,6 +607,71 @@ struct SessionMic<'a, P: HostPlatform>(&'a P);
 impl<P: HostPlatform> Drop for SessionMic<'_, P> {
     fn drop(&mut self) {
         self.0.set_mic_enabled(false);
+    }
+}
+
+// Keep clipboard access and WIC conversion off both the input reader and cursor timer.
+// One owner serializes writes with polling so a local notification cannot race its hash.
+fn clipboard_loop<P: HostPlatform>(
+    platform: Arc<P>, incoming: std::sync::mpsc::Receiver<ControlMessage>,
+    ctrl: mpsc::Sender<ControlMessage>, bulk: mpsc::Sender<fileshare::Bulk>,
+    stop: Arc<AtomicBool>, window_mode: bool,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use zhichi_proto::{clipboard_hash, MAX_CLIPBOARD_IMAGE};
+    let mut seq = platform.clipboard_sequence_number();
+    let mut hash: Option<[u8; 32]> = None;
+    let mut pending_image: Option<Arc<AtomicBool>> = None;
+    while !stop.load(Ordering::Relaxed) {
+        match incoming.recv_timeout(Duration::from_millis(190)) {
+            Ok(ControlMessage::ClipboardText(text)) => {
+                if let Some(old) = pending_image.take() { old.store(true, Ordering::Relaxed); }
+                platform.set_clipboard_text(&text);
+                seq = platform.clipboard_sequence_number();
+                hash = Some(clipboard_hash(text.as_bytes()));
+            }
+            Ok(ControlMessage::ClipboardImage(data)) => {
+                if let Some(old) = pending_image.take() { old.store(true, Ordering::Relaxed); }
+                platform.set_clipboard_image(&data);
+                seq = platform.clipboard_sequence_number();
+                hash = Some(clipboard_hash(&data));
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) if !window_mode => {
+                let current = platform.clipboard_sequence_number();
+                if current == 0 || current == seq { continue; }
+                let (digest, msg) = if let Some(text) = platform.get_clipboard_text()
+                    .filter(|s| !s.is_empty() && s.len() <= 256 * 1024)
+                {
+                    (clipboard_hash(text.as_bytes()), ControlMessage::ClipboardText(text))
+                } else if let Some(image) = platform.get_clipboard_image()
+                    .filter(|data| !data.is_empty() && data.len() <= MAX_CLIPBOARD_IMAGE)
+                {
+                    (clipboard_hash(&image), ControlMessage::ClipboardImage(image.into()))
+                } else {
+                    seq = current;
+                    hash = None;
+                    continue;
+                };
+                if current != platform.clipboard_sequence_number() { continue; }
+                if hash != Some(digest) {
+                    // A newer text update can overtake a queued image on the control channel.
+                    if let Some(old) = pending_image.take() { old.store(true, Ordering::Relaxed); }
+                    let sent = match msg {
+                        ControlMessage::ClipboardImage(_) => {
+                            let cancelled = Arc::new(AtomicBool::new(false));
+                            pending_image = Some(cancelled.clone());
+                            bulk.try_send((msg, Some(cancelled))).is_ok()
+                        }
+                        _ => ctrl.try_send(msg).is_ok(),
+                    };
+                    if !sent { continue; } // retry on the next tick under backpressure
+                }
+                hash = Some(digest);
+                seq = current;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -810,6 +899,8 @@ async fn handle_session<P: HostPlatform>(
     }
     let (tx_audio, mut rx_audio) = mpsc::channel::<ControlMessage>(16);
     let (tx_tcp_video, mut rx_tcp_video) = mpsc::channel::<ControlMessage>(16);
+    let (tx_bulk, mut rx_bulk) = mpsc::channel::<fileshare::Bulk>(8);
+    let mut transfers = fileshare::Transfers::default();
     let (tx_udp, mut rx_udp) = mpsc::channel::<(SocketAddr, Vec<Bytes>)>(8);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(tokio::sync::Notify::new());
@@ -852,10 +943,11 @@ async fn handle_session<P: HostPlatform>(
         })
     };
 
-    // TCP writer task: control > audio > video priority so audio never stutters behind video bursts.
+    // Control and audio always win. Under contention give bulk every third slot.
     let writer_stop = stop.clone();
     let writer_notify = stop_notify.clone();
     let writer_task = tokio::spawn(async move {
+        let mut videos = 0u8;
         loop {
             let next_msg = tokio::select! {
                 biased;
@@ -867,9 +959,27 @@ async fn handle_session<P: HostPlatform>(
                     Some(m) => m,
                     None => break,
                 },
-                vid = rx_tcp_video.recv() => match vid {
-                    Some(m) => m,
-                    None => break,
+                item = async {
+                    if videos >= 2 {
+                        tokio::select! {
+                            biased;
+                            bulk = rx_bulk.recv() => bulk,
+                            video = rx_tcp_video.recv() => video.map(|m| (m, None)),
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            video = rx_tcp_video.recv() => video.map(|m| (m, None)),
+                            bulk = rx_bulk.recv() => bulk,
+                        }
+                    }
+                } => {
+                    let Some((msg, cancelled)) = item else { break };
+                    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) { continue; }
+                    videos = if matches!(msg, ControlMessage::VideoFrameTcp { .. }) {
+                        videos.saturating_add(1)
+                    } else { 0 };
+                    msg
                 },
             };
             let sent = if window_mode {
@@ -912,19 +1022,22 @@ async fn handle_session<P: HostPlatform>(
             })
     };
 
-    let last_clipboard_state: Arc<Mutex<Option<(u32, String)>>> = Arc::new(Mutex::new(None));
+    let (clipboard_tx, clipboard_rx) = std::sync::mpsc::sync_channel(4);
+    let clipboard_task = {
+        let (platform, ctrl, bulk, stop) = (platform.clone(), tx_ctrl.clone(), tx_bulk.clone(), stop.clone());
+        tokio::task::spawn_blocking(move || {
+            clipboard_loop(platform, clipboard_rx, ctrl, bulk, stop, window_mode)
+        })
+    };
 
-    // Cursor 60Hz, privacy-state & bidirectional clipboard feedback task
+    // Cursor and privacy feedback
     let cursor_task = {
         let stop = stop.clone();
         let plat = platform.clone();
         let tx = tx_ctrl.clone();
-        let clip_state = last_clipboard_state.clone();
         tokio::spawn(async move {
             let mut last: Option<CursorSnapshot> = None;
             let mut last_privacy: Option<bool> = None;
-            let mut last_clip_seq = if window_mode { 0 } else { plat.clipboard_sequence_number() };
-            let mut clip_tick: u32 = 0;
             let mut ticker = tokio::time::interval(Duration::from_millis(16));
             while !stop.load(Ordering::Relaxed) {
                 ticker.tick().await;
@@ -935,32 +1048,6 @@ async fn handle_session<P: HostPlatform>(
                         enabled: cur_priv,
                         code: 0,
                     });
-                }
-
-                clip_tick = clip_tick.wrapping_add(1);
-                if !window_mode && clip_tick % 12 == 0 {
-                    let cur_seq = plat.clipboard_sequence_number();
-                    if cur_seq != 0 && cur_seq != last_clip_seq {
-                        last_clip_seq = cur_seq;
-                        let skip_echo = {
-                            let g = clip_state.lock().unwrap();
-                            matches!(g.as_ref(), Some((s, _)) if *s == cur_seq)
-                        };
-                        if !skip_echo {
-                            if let Some(text) = plat.get_clipboard_text() {
-                                if !text.is_empty() && text.len() <= 256 * 1024 {
-                                    let is_dup = {
-                                        let g = clip_state.lock().unwrap();
-                                        matches!(g.as_ref(), Some((_, prev)) if *prev == text)
-                                    };
-                                    if !is_dup {
-                                        *clip_state.lock().unwrap() = Some((cur_seq, text.clone()));
-                                        let _ = tx.try_send(ControlMessage::ClipboardText(text));
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
 
                 if let Some(mut snap) = plat.cursor_snapshot() {
@@ -1319,10 +1406,17 @@ async fn handle_session<P: HostPlatform>(
                     let _ = tx.send(reply).await;
                 });
             }
-            ControlMessage::ClipboardText(text) if !window_mode => {
-                platform.set_clipboard_text(&text);
-                let seq = platform.clipboard_sequence_number();
-                *last_clipboard_state.lock().unwrap() = Some((seq, text));
+            ControlMessage::ClipboardText(ref text) if text.len() <= 256 * 1024 => {
+                let _ = clipboard_tx.try_send(msg);
+            }
+            ControlMessage::ClipboardImage(ref data) if data.len() <= zhichi_proto::MAX_CLIPBOARD_IMAGE => {
+                let _ = clipboard_tx.try_send(msg);
+            }
+            ControlMessage::FileListRequest | ControlMessage::FileDownloadRequest { .. }
+            | ControlMessage::FileOffer { .. } | ControlMessage::FileChunk { .. }
+            | ControlMessage::FileComplete { .. } | ControlMessage::FileCancel { .. }
+            | ControlMessage::FileAck { .. } => {
+                transfers.handle(msg, &state, &tx_ctrl, &tx_bulk, &stop).await;
             }
             ControlMessage::SetPrivacyMode { enabled } if !window_mode => {
                 let (actual, code) = platform.set_privacy_mode(enabled);
@@ -1337,6 +1431,10 @@ async fn handle_session<P: HostPlatform>(
 
     stop.store(true, Ordering::Relaxed);
     stop_notify.notify_waiters();
+    drop(transfers);
+    drop(clipboard_tx);
+    drop(tx_bulk);
+    clipboard_task.abort();
     drop(session_mic);
     platform.release_all_inputs();
     {
@@ -1365,7 +1463,7 @@ async fn handle_session<P: HostPlatform>(
     drop(tx_tcp_video);
     drop(tx_udp);
     // A stalled TCP peer must not hold a virtual display open after disconnect.
-    if lease.is_some() { writer_task.abort(); }
+    if lease.is_some() || !window_mode { writer_task.abort(); }
     if window_mode {
         // Stop queueing data before draining the writer, while preserving the
         // window error message already enqueued by the video thread.

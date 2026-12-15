@@ -2,6 +2,7 @@
 
 mod audio;
 mod caret;
+mod clipboard_img;
 mod gui;
 mod driver;
 mod hid;
@@ -194,6 +195,14 @@ impl HostPlatform for WindowsPlatform {
 
     fn get_clipboard_text(&self) -> Option<String> {
         sysinfo::read_clipboard_text()
+    }
+
+    fn set_clipboard_image(&self, data: &[u8]) {
+        clipboard_img::write_clipboard_image(data);
+    }
+
+    fn get_clipboard_image(&self) -> Option<Vec<u8>> {
+        clipboard_img::read_clipboard_image()
     }
 
     fn clipboard_sequence_number(&self) -> u32 {

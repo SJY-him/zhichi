@@ -1,18 +1,15 @@
 use anyhow::{Context, Result};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
 };
-use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
-};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -149,32 +146,10 @@ pub fn clipboard_sequence_number() -> u32 {
 pub fn write_clipboard_text(text: &str) {
     crate::service::sync_thread_to_input_desktop_throttled();
     let wide = to_wide_null(text);
-    let byte_len = wide.len() * std::mem::size_of::<u16>();
-    unsafe {
-        let mut opened = false;
-        for _ in 0..3 {
-            if OpenClipboard(None).is_ok() {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(8));
-        }
-        if !opened {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
-            let ptr = GlobalLock(hmem);
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(HANDLE(hmem.0)));
-            } else {
-                let _ = HGLOBAL(hmem.0);
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(wide.as_ptr().cast(), wide.len() * std::mem::size_of::<u16>())
+    };
+    crate::clipboard_img::write_formats(&[(CF_UNICODETEXT_U32, bytes)]);
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -194,7 +169,7 @@ pub fn read_clipboard_text() -> Option<String> {
         let result = (|| -> Option<String> {
             let handle = GetClipboardData(CF_UNICODETEXT_U32).ok()?;
             let hmem = HGLOBAL(handle.0);
-            let max_u16 = (GlobalSize(hmem) / 2).min(131_072);
+            let max_u16 = (GlobalSize(hmem) / 2).min(256 * 1024 + 1);
             if max_u16 == 0 {
                 return None;
             }
@@ -206,9 +181,11 @@ pub fn read_clipboard_text() -> Option<String> {
             while len < max_u16 && *ptr.add(len) != 0 {
                 len += 1;
             }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let text = (len < max_u16).then(|| {
+                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+            });
             let _ = GlobalUnlock(hmem);
-            Some(s)
+            text
         })();
         let _ = CloseClipboard();
         result

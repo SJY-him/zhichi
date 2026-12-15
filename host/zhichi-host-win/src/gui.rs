@@ -78,10 +78,11 @@ const WINDOW_CLASS_NAME: PCWSTR = w!("ZhichiHostWindowClass");
 const WINDOW_TITLE: PCWSTR = w!("咫尺");
 
 const LOGICAL_WIDTH: f32 = 420.0;
-const LOGICAL_HEIGHT: f32 = 634.0;
+const LOGICAL_HEIGHT: f32 = 686.0;
 
 const WM_APP_TRAY: u32 = WM_APP + 10;
 const WM_APP_SHOW: u32 = WM_APP + 11;
+const WM_PICK_SHARE: u32 = WM_APP + 12;
 const WM_MOUSELEAVE_ID: u32 = 0x02A3;
 const TIMER_REFRESH: usize = 1;
 
@@ -115,6 +116,8 @@ enum HitId {
     Bitrate(u32),
     ServiceToggle,
     DisplayDriver,
+    SharePath,
+    ShareOpen,
     AutostartToggle,
     PrivacyToggle,
     QuitApp,
@@ -642,6 +645,24 @@ impl AppState {
                     if self.service_running {
                         let _ = ipc::send_reload();
                     }
+                    self.invalidate();
+                }
+            }
+            HitId::SharePath => {
+                // Run the modal loop after releasing the mutable AppState borrow.
+                let _ = PostMessageW(Some(self.hwnd), WM_PICK_SHARE, WPARAM(0), LPARAM(0));
+            }
+            HitId::ShareOpen => {
+                use std::os::windows::ffi::OsStrExt;
+                let path = self.runtime.effective_share_dir();
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                if std::fs::create_dir_all(&path).is_err()
+                    || windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(self.hwnd), w!("open"), PCWSTR(wide.as_ptr()),
+                        PCWSTR::null(), PCWSTR::null(), SW_SHOW,
+                    ).0 as isize <= 32
+                {
+                    self.show_toast("无法打开共享文件夹");
                     self.invalidate();
                 }
             }
@@ -1202,7 +1223,7 @@ impl AppState {
 
         // --- 6. Bottom Controls Card (Row 1: Service Mode + Privacy Screen; Row 2: Autostart + Quit) ---
         y += 138.0;
-        let footer_r = rect(pad, y, content_w, 154.0);
+        let footer_r = rect(pad, y, content_w, 206.0);
         rt.FillRoundedRectangle(&rrect(footer_r, 14.0), &b_card);
         rt.DrawRoundedRectangle(&rrect(footer_r, 14.0), &b_border, 1.0, None);
 
@@ -1316,6 +1337,30 @@ impl AppState {
         rt.DrawRoundedRectangle(&rrect(button, 9.0), &b_border, 1.0, None);
         draw_text(rt, action, &self.gfx.fmt_pill, button, &b_text, DWRITE_TEXT_ALIGNMENT_CENTER);
 
+        let top = footer_r.top + 156.0;
+        rt.DrawLine(pt2(footer_r.left + 14.0, top - 1.0),
+            pt2(footer_r.right - 14.0, top - 1.0), &b_border, 0.8, None);
+        let path = self.runtime.effective_share_dir();
+        let folder = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let short = if folder.chars().count() > 17 {
+            format!("…{}", folder.chars().skip(folder.chars().count() - 16).collect::<String>())
+        } else {
+            folder.into_owned()
+        };
+        draw_text(rt, "共享文件夹", &self.gfx.fmt_body,
+            rect(footer_r.left + 16.0, top + 3.0, 215.0, 23.0), &b_text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        draw_text(rt, &short, &self.gfx.fmt_small,
+            rect(footer_r.left + 16.0, top + 25.0, 215.0, 20.0), &b_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+        for (id, title, right) in [(HitId::SharePath, "路径", 138.0), (HitId::ShareOpen, "打开", 72.0)] {
+            let button = rect(footer_r.right - right, top + 9.0, 58.0, 32.0);
+            self.push_hit(id, button, false);
+            if self.hover == Some(id) {
+                rt.FillRoundedRectangle(&rrect(button, 9.0), &b_hover);
+            }
+            rt.DrawRoundedRectangle(&rrect(button, 9.0), &b_border, 1.0, None);
+            draw_text(rt, title, &self.gfx.fmt_pill, button, &b_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
         // Subtle outer border for crisp glass edge
         rt.DrawRoundedRectangle(
             &rrect(rect(0.5, 0.5, w - 1.0, h - 1.0), 8.0),
@@ -1353,6 +1398,23 @@ fn rrect(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
         radiusX: radius,
         radiusY: radius,
     }
+}
+
+unsafe fn choose_share_dir(hwnd: HWND) -> Result<Option<String>> {
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+    dialog.SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)?;
+    if let Err(e) = dialog.Show(Some(hwnd)) {
+        if e.code().0 as u32 == 0x800704C7 { return Ok(None); }
+        return Err(e.into());
+    }
+    let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+    let result = path.to_string();
+    windows::Win32::System::Com::CoTaskMemFree(Some(path.0.cast()));
+    Ok(Some(result?))
 }
 
 unsafe fn draw_text(
@@ -1841,6 +1903,24 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PICK_SHARE => {
+            let result = choose_share_dir(hwnd);
+            if let Some(st) = get_state(hwnd) {
+                match result {
+                    Ok(Some(path)) => {
+                        if st.runtime.set_share_dir(path).is_err() {
+                            st.show_toast("路径保存失败");
+                        } else if st.service_running && !ipc::send_reload() {
+                            st.show_toast("服务重载失败");
+                        }
+                    }
+                    Err(_) => st.show_toast("无法选择文件夹"),
+                    Ok(None) => {}
+                }
+                st.invalidate();
+            }
+            LRESULT(0)
         }
         WM_APP_TRAY => {
             if let Some(st) = get_state(hwnd) {

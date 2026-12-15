@@ -257,6 +257,7 @@ struct RemoteSessionView: View {
             .onChange(of: geo.size) { viewport = $0 }
         }
         .statusBarHidden(true)
+        .background(DownloadSharePresenter(url: session.downloadedFileURL, onDismiss: session.dismissDownload))
         .onChange(of: audioEnabled) { enabled in
             session.setAudioEnabled(enabled)
         }

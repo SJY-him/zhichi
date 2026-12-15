@@ -108,6 +108,13 @@ enum ZhichiProto {
     }
 }
 
+struct SharedFileEntry: Identifiable, Equatable {
+    let name: String
+    let size: UInt64
+    let modifiedUnixMs: UInt64
+    var id: String { name }
+}
+
 enum ControlMessage {
     case authChallenge(version: UInt16, nonce: Data, hostOs: ZhichiProto.HostOs, width: UInt16, height: UInt16)
     case authResponse(hmac: Data, clientUdpPort: UInt16, preferCodec: ZhichiProto.VideoCodec, targetFps: UInt8, bitrateKbps: UInt32, display: ZhichiProto.DisplayRequest?, windowOnly: Bool)
@@ -137,6 +144,15 @@ enum ControlMessage {
     case queryTextCaret
     case textCaretRect(valid: Bool, left: Int32, top: Int32, right: Int32, bottom: Int32)
     case clipboardText(String)
+    case clipboardImage(Data)
+    case fileListRequest
+    case fileListResponse([SharedFileEntry])
+    case fileDownloadRequest(transferId: UInt32, name: String)
+    case fileOffer(transferId: UInt32, name: String, size: UInt64)
+    case fileChunk(transferId: UInt32, offset: UInt64, data: Data)
+    case fileComplete(transferId: UInt32)
+    case fileAck(transferId: UInt32, ok: Bool, message: String)
+    case fileCancel(transferId: UInt32)
     case setPrivacyMode(enabled: Bool)
     case privacyModeState(enabled: Bool, code: UInt8)
 
@@ -227,6 +243,48 @@ enum ControlMessage {
         case let .clipboardText(text):
             body.append(0x40)
             body.append(Data(text.utf8))
+        case let .clipboardImage(data):
+            body.append(0x43)
+            body.append(data)
+        case .fileListRequest:
+            body.append(0x50)
+        case let .fileListResponse(entries):
+            body.append(0x51)
+            body.appendBE(UInt16(min(entries.count, 256)))
+            for entry in entries.prefix(256) {
+                guard let length = UInt16(exactly: entry.name.utf8.count) else { return Data() }
+                body.appendBE(length)
+                body.append(contentsOf: entry.name.utf8)
+                body.appendBE(entry.size)
+                body.appendBE(entry.modifiedUnixMs)
+            }
+        case let .fileDownloadRequest(id, name):
+            body.append(0x52)
+            body.appendBE(id)
+            body.append(contentsOf: name.utf8)
+        case let .fileOffer(id, name, size):
+            guard let length = UInt16(exactly: name.utf8.count) else { return Data() }
+            body.append(0x53)
+            body.appendBE(id)
+            body.appendBE(size)
+            body.appendBE(length)
+            body.append(contentsOf: name.utf8)
+        case let .fileChunk(id, offset, data):
+            body.append(0x54)
+            body.appendBE(id)
+            body.appendBE(offset)
+            body.append(data)
+        case let .fileComplete(id):
+            body.append(0x55)
+            body.appendBE(id)
+        case let .fileAck(id, ok, message):
+            body.append(0x56)
+            body.appendBE(id)
+            body.append(ok ? 1 : 0)
+            body.append(contentsOf: message.utf8)
+        case let .fileCancel(id):
+            body.append(0x57)
+            body.appendBE(id)
         case let .setPrivacyMode(enabled):
             body.append(0x41)
             body.append(enabled ? 1 : 0)
@@ -318,8 +376,40 @@ enum ControlMessage {
                   let b = r.readI32() else { return nil }
             return .textCaretRect(valid: valid != 0, left: l, top: t, right: ri, bottom: b)
         case 0x40:
-            let str = String(data: r.readRemaining(), encoding: .utf8) ?? ""
+            guard r.remaining <= 256 * 1024, let str = String(data: r.readRemaining(), encoding: .utf8) else { return nil }
             return .clipboardText(str)
+        case 0x43:
+            guard (1...12 * 1024 * 1024).contains(r.remaining) else { return nil }
+            return .clipboardImage(r.readRemaining())
+        case 0x50:
+            return r.remaining == 0 ? .fileListRequest : nil
+        case 0x51:
+            guard let count = r.readU16(), count <= 256 else { return nil }
+            var files: [SharedFileEntry] = []
+            for _ in 0..<count {
+                guard let name = r.readFileName(), let size = r.readU64(),
+                      let modified = r.readU64() else { return nil }
+                files.append(SharedFileEntry(name: name, size: size, modifiedUnixMs: modified))
+            }
+            return r.remaining == 0 ? .fileListResponse(files) : nil
+        case 0x52:
+            guard let id = r.readU32(), let name = String(data: r.readRemaining(), encoding: .utf8),
+                  !name.isEmpty else { return nil }
+            return .fileDownloadRequest(transferId: id, name: name)
+        case 0x53:
+            guard let id = r.readU32(), let size = r.readU64(),
+                  let name = r.readFileName(), r.remaining == 0 else { return nil }
+            return .fileOffer(transferId: id, name: name, size: size)
+        case 0x54:
+            guard let id = r.readU32(), let offset = r.readU64(), r.remaining > 0 else { return nil }
+            return .fileChunk(transferId: id, offset: offset, data: r.readRemaining())
+        case 0x55, 0x57:
+            guard let id = r.readU32(), r.remaining == 0 else { return nil }
+            return type == 0x55 ? .fileComplete(transferId: id) : .fileCancel(transferId: id)
+        case 0x56:
+            guard let id = r.readU32(), let ok = r.readU8(), ok <= 1,
+                  let message = String(data: r.readRemaining(), encoding: .utf8) else { return nil }
+            return .fileAck(transferId: id, ok: ok == 1, message: message)
         case 0x42:
             guard let en = r.readU8(), let code = r.readU8() else { return nil }
             return .privacyModeState(enabled: en != 0, code: code)
@@ -446,6 +536,13 @@ private struct ByteReader {
     init(_ data: Data) {
         self.data = data
         self.offset = data.startIndex
+    }
+
+    var remaining: Int { data.endIndex - offset }
+
+    mutating func readFileName() -> String? {
+        guard let n = readU16(), n > 0, let bytes = readBytes(Int(n)) else { return nil }
+        return String(data: bytes, encoding: .utf8)
     }
 
     mutating func readU8() -> UInt8? {
