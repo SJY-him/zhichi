@@ -2,11 +2,6 @@ name: Build Zhichi iPadOS IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
-    paths:
-      - 'clients/ipad/**'
-      - '.github/workflows/build-ipados-ipa.yml'
 
 jobs:
   build-ipados-ipa:
