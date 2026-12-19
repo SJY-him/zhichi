@@ -286,6 +286,28 @@ struct RemoteControlMenuView: View {
                         .padding(.bottom, 10)
                 }
                 rowDivider
+                Group {
+                    toggleRow("远程摄像头", isOn: Binding(
+                        get: { session.cameraEnabled },
+                        set: { session.setCameraEnabled($0) }
+                    ))
+                    if session.cameraEnabled {
+                        actionRow(session.cameraBackFacing ? "切换前置摄像头" : "切换后置摄像头",
+                                  icon: "arrow.triangle.2.circlepath.camera") {
+                            session.toggleCameraFacing()
+                        }
+                    }
+                    if let notice = session.cameraStatusNotice {
+                        Text(notice)
+                            .font(.footnote)
+                            .foregroundColor(palette.secondaryText)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 10)
+                    }
+                    rowDivider
+                }
                 if mode != .window {
                     toggleRow("自动剪贴板", isOn: $autoClipboardSync)
                     rowDivider

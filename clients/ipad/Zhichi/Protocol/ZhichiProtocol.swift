@@ -11,6 +11,8 @@ enum ZhichiProto {
     static let udpMagicVideoChunk: UInt8 = 0xF1
     static let udpVideoHeaderLen: Int = 27
     static let videoFlagKeyframe: UInt8 = 0x01
+    static let cameraFlagKeyframe: UInt8 = 0x01
+    static let maxCameraFrame = 2 * 1024 * 1024
 
     enum HostOs: UInt8 {
         case windows = 1
@@ -134,6 +136,9 @@ enum ControlMessage {
     case micAudioFrame(seq: UInt32, codec: ZhichiProto.AudioCodec, sampleRate: UInt32, channels: UInt8, ptsUs: UInt64, data: Data)
     case micControl(enabled: Bool)
     case micState(enabled: Bool, code: UInt8)
+    case cameraControl(enabled: Bool, facing: UInt8)
+    case cameraState(enabled: Bool, code: UInt8)
+    case cameraFrame(seq: UInt32, flags: UInt8, width: UInt16, height: UInt16, ptsUs: UInt64, data: Data)
     case mouseMoveRelative(dx: Int16, dy: Int16)
     case mouseMoveAbsolute(x: Int32, y: Int32)
     case mouseButton(button: ZhichiProto.MouseButton, down: Bool)
@@ -210,6 +215,18 @@ enum ControlMessage {
             body.append(0x16)
             body.append(enabled ? 1 : 0)
             body.append(code)
+        case let .cameraControl(enabled, facing):
+            body.append(contentsOf: [0x17, enabled ? 1 : 0, facing])
+        case let .cameraState(enabled, code):
+            body.append(contentsOf: [0x18, enabled ? 1 : 0, code])
+        case let .cameraFrame(seq, flags, width, height, ptsUs, data):
+            body.append(0x19)
+            body.appendBE(seq)
+            body.append(flags)
+            body.appendBE(width)
+            body.appendBE(height)
+            body.appendBE(ptsUs)
+            body.append(data)
         case let .mouseMoveRelative(dx, dy):
             body.append(0x20)
             body.appendBE(dx)
@@ -383,6 +400,16 @@ enum ControlMessage {
         case 0x16 where payload.count == 3:
             guard let enabled = r.readU8(), enabled <= 1, let code = r.readU8() else { return nil }
             return .micState(enabled: enabled == 1, code: code)
+        case 0x17 where payload.count == 3:
+            guard let enabled = r.readU8(), enabled <= 1, let facing = r.readU8(), facing <= 1 else { return nil }
+            return .cameraControl(enabled: enabled == 1, facing: facing)
+        case 0x18 where payload.count == 3:
+            guard let enabled = r.readU8(), enabled <= 1, let code = r.readU8() else { return nil }
+            return .cameraState(enabled: enabled == 1, code: code)
+        case 0x19 where (19...(18 + ZhichiProto.maxCameraFrame)).contains(payload.count):
+            guard let seq = r.readU32(), let flags = r.readU8(),
+                  let width = r.readU16(), let height = r.readU16(), let pts = r.readU64() else { return nil }
+            return .cameraFrame(seq: seq, flags: flags, width: width, height: height, ptsUs: pts, data: r.readRemaining())
         case 0x27 where payload.count == 3:
             guard let slot = r.readU8(), slot < ZhichiProto.maxGamepadSlots,
                   let value = r.readU8(), value <= 1 else { return nil }

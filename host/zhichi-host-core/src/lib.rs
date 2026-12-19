@@ -15,7 +15,7 @@ use zhichi_proto::{
     parse_udp_bind_packet, read_control_message, verify_auth_hmac, verify_display_hmac,
     verify_primary_display_hmac, verify_window_hmac, write_control_message, AudioCodec,
     ControlMessage, HostOs, MouseButtonKind, TouchPhase, VideoCodec, VideoControlAction,
-    PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
+    CAMERA_FLAG_KEYFRAME, PROTOCOL_VERSION, VIDEO_FLAG_KEYFRAME,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +268,16 @@ pub struct EncodedAudioPacket {
 }
 
 #[derive(Debug, Clone)]
+pub struct CameraPacket {
+    pub seq: u32,
+    pub is_keyframe: bool,
+    pub width: u16,
+    pub height: u16,
+    pub pts_us: u64,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone)]
 pub struct MicAudioPacket {
     pub codec: AudioCodec,
     pub sample_rate: u32,
@@ -413,6 +423,11 @@ pub trait HostPlatform: Send + Sync + 'static {
         (false, 1)
     }
     fn push_mic_audio(&self, _packet: MicAudioPacket) {}
+    fn set_camera_enabled(&self, _enabled: bool, _facing: u8) -> (bool, u8) {
+        (false, 1)
+    }
+    fn push_camera_frame(&self, _packet: CameraPacket) {}
+    fn camera_failed(&self) -> bool { false }
 
     fn mouse_move_relative(&self, dx: i16, dy: i16);
     fn mouse_move_absolute(&self, x: i32, y: i32);
@@ -624,6 +639,14 @@ pub async fn run_server_with_shutdown<P: HostPlatform>(
     state.listening.store(false, Ordering::Relaxed);
     log::info!("Zhichi host server stopped cleanly");
     Ok(())
+}
+
+struct SessionCamera<'a, P: HostPlatform>(&'a P);
+
+impl<P: HostPlatform> Drop for SessionCamera<'_, P> {
+    fn drop(&mut self) {
+        self.0.set_camera_enabled(false, 0);
+    }
 }
 
 struct SessionMic<'a, P: HostPlatform>(&'a P);
@@ -841,6 +864,7 @@ async fn handle_session<P: HostPlatform>(
     let _session_guard = active_session_lock.lock().await;
     // Drop before releasing exclusive ownership, even on cancellation or an early return.
     let session_mic = SessionMic(platform.as_ref());
+    let session_camera = SessionCamera(platform.as_ref());
 
     let lease = if let Some((w, h)) = display {
         let plat = platform.clone();
@@ -936,6 +960,7 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
+    tx_ctrl.try_send(ControlMessage::CameraState { enabled: false, code: 0 })?;
     let session_gamepads = SessionGamepads::new(platform.as_ref(), tx_ctrl.clone());
     // Older v4 hosts reject unknown client opcodes. Advertise support with a
     // neutral rumble frame before the client starts sending controller input.
@@ -1289,8 +1314,27 @@ async fn handle_session<P: HostPlatform>(
             }
         };
 
-        // Gamepads are independent of window focus and display coordinates.
+        // Camera and gamepad input are independent of window focus and display coordinates.
         match msg {
+            ControlMessage::CameraControl { enabled, facing } => {
+                let (actual, code) = platform.set_camera_enabled(enabled, facing);
+                if tx_ctrl.send(ControlMessage::CameraState { enabled: actual, code }).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            ControlMessage::CameraFrame { seq, flags, width, height, pts_us, data } => {
+                platform.push_camera_frame(CameraPacket {
+                    seq, is_keyframe: flags & CAMERA_FLAG_KEYFRAME != 0, width, height, pts_us, data,
+                });
+                if platform.camera_failed() {
+                    platform.set_camera_enabled(false, 0);
+                    if tx_ctrl.send(ControlMessage::CameraState { enabled: false, code: 2 }).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
             ControlMessage::GamepadConnect { slot, connected } => {
                 platform.gamepad_connect(slot, connected);
                 continue;
@@ -1507,6 +1551,7 @@ async fn handle_session<P: HostPlatform>(
     drop(tx_bulk);
     clipboard_task.abort();
     drop(session_mic);
+    drop(session_camera);
     drop(session_gamepads);
     platform.release_all_inputs();
     {

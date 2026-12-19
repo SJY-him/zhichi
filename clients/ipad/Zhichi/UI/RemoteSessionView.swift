@@ -98,6 +98,11 @@ struct RemoteSessionView: View {
                                         .font(.system(size: 10.5, weight: .semibold))
                                     Text("·").foregroundColor(palette.tertiaryText)
                                 }
+                                if session.cameraEnabled {
+                                    Image(systemName: "video.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("·").foregroundColor(palette.tertiaryText)
+                                }
                                 if gamepadEnabled && session.connectedGamepadCount > 0 {
                                     Image(systemName: "gamecontroller.fill")
                                         .font(.system(size: 10.5, weight: .semibold))

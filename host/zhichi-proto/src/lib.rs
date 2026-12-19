@@ -14,6 +14,8 @@ pub const UDP_VIDEO_HEADER_LEN: usize = 27;
 pub const UDP_VIDEO_MAX_CHUNK_PAYLOAD: usize = 1180;
 
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+pub const CAMERA_FLAG_KEYFRAME: u8 = 0x01;
+pub const MAX_CAMERA_FRAME: usize = 2 * 1024 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -240,6 +242,16 @@ pub enum ControlMessage {
     MicState {
         enabled: bool,
         code: u8,
+    },
+    CameraControl { enabled: bool, facing: u8 },
+    CameraState { enabled: bool, code: u8 },
+    CameraFrame {
+        seq: u32,
+        flags: u8,
+        width: u16,
+        height: u16,
+        pts_us: u64,
+        data: Bytes,
     },
     MouseMoveRelative {
         dx: i16,
@@ -550,6 +562,21 @@ impl ControlMessage {
                 body.put_u8(0x16);
                 body.put_u8(u8::from(*enabled));
                 body.put_u8(*code);
+            }
+            Self::CameraControl { enabled, facing } => {
+                body.put_slice(&[0x17, u8::from(*enabled), *facing]);
+            }
+            Self::CameraState { enabled, code } => {
+                body.put_slice(&[0x18, u8::from(*enabled), *code]);
+            }
+            Self::CameraFrame { seq, flags, width, height, pts_us, data } => {
+                body.put_u8(0x19);
+                body.put_u32(*seq);
+                body.put_u8(*flags);
+                body.put_u16(*width);
+                body.put_u16(*height);
+                body.put_u64(*pts_us);
+                body.put_slice(data);
             }
             Self::MouseMoveRelative { dx, dy } => {
                 body.put_u8(0x20);
@@ -874,6 +901,30 @@ impl ControlMessage {
                 } else {
                     Ok(Self::MicControl { enabled })
                 }
+            }
+            0x17 | 0x18 => {
+                ensure!(buf.remaining() == 2, "invalid camera control length");
+                let flag = buf.get_u8();
+                ensure!(flag <= 1, "invalid camera enabled flag");
+                let enabled = flag == 1;
+                let value = buf.get_u8();
+                if msg_type == 0x17 {
+                    ensure!(value <= 1, "invalid camera facing");
+                    Ok(Self::CameraControl { enabled, facing: value })
+                } else {
+                    Ok(Self::CameraState { enabled, code: value })
+                }
+            }
+            0x19 => {
+                ensure!((18..=17 + MAX_CAMERA_FRAME).contains(&buf.remaining()), "invalid camera frame length");
+                Ok(Self::CameraFrame {
+                    seq: buf.get_u32(),
+                    flags: buf.get_u8(),
+                    width: buf.get_u16(),
+                    height: buf.get_u16(),
+                    pts_us: buf.get_u64(),
+                    data: buf,
+                })
             }
             0x20 => {
                 ensure!(buf.remaining() == 4, "invalid MouseMoveRelative length");
@@ -1316,6 +1367,34 @@ mod tests {
                 assert!(ControlMessage::decode(frame.into()).is_err());
             }
         }
+    }
+
+    #[test]
+    fn camera_wire_roundtrip() {
+        use ControlMessage::*;
+        for (msg, payload) in [
+            (CameraControl { enabled: true, facing: 1 }, vec![0x17, 1, 1]),
+            (CameraControl { enabled: false, facing: 0 }, vec![0x17, 0, 0]),
+            (CameraState { enabled: false, code: 2 }, vec![0x18, 0, 2]),
+            (CameraFrame {
+                seq: 0x01020304, flags: CAMERA_FLAG_KEYFRAME, width: 1280, height: 720,
+                pts_us: 0x0102030405060708, data: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+            }, vec![0x19, 1, 2, 3, 4, 1, 5, 0, 2, 0xd0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 1, 0x65]),
+        ] {
+            let wire = msg.encode();
+            assert_eq!(&wire[4..], payload.as_slice());
+            assert_eq!(ControlMessage::decode(wire.slice(4..)).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn camera_rejects_malformed_messages() {
+        for payload in [vec![0x17, 2, 0], vec![0x17, 1, 2], vec![0x17, 0], vec![0x18, 2, 1],
+                        vec![0x18, 1, 1, 0], vec![0x19; 17], vec![0x19; 18],
+                        vec![0x19; 19 + MAX_CAMERA_FRAME]] {
+            assert!(ControlMessage::decode(payload.into()).is_err());
+        }
+        assert!(ControlMessage::decode(vec![0x19; 18 + MAX_CAMERA_FRAME].into()).is_ok());
     }
 
     #[test]

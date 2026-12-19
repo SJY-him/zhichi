@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod camera;
 mod caret;
 mod clipboard_img;
 mod gui;
@@ -33,7 +34,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use zhichi_host_core::{
     run_server_with_shutdown, run_server_with_state, CaretRect, CursorSnapshot, EncodedAudioPacket,
-    GamepadInputState, GamepadRumbleEvent,
+    CameraPacket, GamepadInputState, GamepadRumbleEvent,
     EncodedVideoPacket, HostConfig, HostPlatform, HostRuntimeState, MicAudioPacket, VideoStreamConfig,
 };
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
@@ -45,6 +46,7 @@ struct WindowsPlatform {
     input: WinInputEngine,
     gamepads: gamepad::WinGamepadManager,
     mic: mic::WinMicController,
+    camera: camera::WinCameraController,
     privacy: Arc<PrivacyController>,
 }
 
@@ -54,6 +56,7 @@ impl WindowsPlatform {
             input: WinInputEngine::new(),
             gamepads: gamepad::WinGamepadManager::default(),
             mic: mic::WinMicController::default(),
+            camera: camera::WinCameraController::default(),
             privacy,
         }
     }
@@ -159,6 +162,18 @@ impl HostPlatform for WindowsPlatform {
         on_packet: Box<dyn FnMut(EncodedAudioPacket) + Send>,
     ) -> Result<()> {
         audio::run_win_audio_pipeline(stop, enabled, on_packet)
+    }
+
+    fn set_camera_enabled(&self, enabled: bool, _facing: u8) -> (bool, u8) {
+        self.camera.set_enabled(enabled)
+    }
+
+    fn push_camera_frame(&self, packet: CameraPacket) {
+        self.camera.push(packet);
+    }
+
+    fn camera_failed(&self) -> bool {
+        self.camera.failed()
     }
 
     fn set_mic_enabled(&self, enabled: bool) -> (bool, u8) {

@@ -36,6 +36,9 @@ final class ZhichiSession: ObservableObject {
     private let gamepadManager = GamepadManager()
     @Published private(set) var micEnabled: Bool = false
     @Published private(set) var micStatusNotice: String? = nil
+    @Published private(set) var cameraEnabled: Bool = false
+    @Published private(set) var cameraBackFacing: Bool = false
+    @Published private(set) var cameraStatusNotice: String? = nil
     @Published private(set) var sharedFiles: [SharedFileEntry] = []
     @Published private(set) var isLoadingSharedFiles = false
     @Published private(set) var activeTransfer: FileTransferProgress?
@@ -56,6 +59,22 @@ final class ZhichiSession: ObservableObject {
     private var micRequested = false
     private var micReplies: [UInt64] = []
     private var micInFlight = 0
+
+    private let cameraCapture = CameraCapture()
+    private var cameraSupported = false
+    private var cameraGeneration: UInt64 = 0
+    private var cameraReplies: [(generation: UInt64, facing: UInt8)] = []
+    private var cameraRequested = false
+    private var cameraAuthorized = false
+    private var cameraSent = false
+    private var cameraRunning = false
+    private var cameraForeground = true
+    private var cameraFacing: UInt8 = 0
+    private var cameraInFlight = 0
+    private var cameraWaitingForIDR = false
+    private var cameraNeedsIDR = false
+    private var cameraObservers: [NSObjectProtocol] = []
+
     var onTextCaretRect: ((CGRect?) -> Void)?
     private var desiredAudioEnabled: Bool = true
     private var autoClipboardSync: Bool = true
@@ -104,9 +123,34 @@ final class ZhichiSession: ObservableObject {
             self?.setChroma444(false)
         }
         observeClipboardNotifications()
+        let center = NotificationCenter.default
+        cameraObservers = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.cameraCapture.stop()
+                self?.queue.async { [weak self] in
+                    guard let self else { return }
+                    self.cameraForeground = false
+                    // The system camera permission prompt can itself resign active.
+                    if self.cameraSent { self.disableCamera() }
+                }
+            },
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    if self?.cameraRequested == true { self?.disableCamera() }
+                }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    self?.cameraForeground = true
+                    self?.enableAuthorizedCamera()
+                }
+            }
+        ]
     }
 
     deinit {
+        cameraCapture.stop()
+        for observer in cameraObservers { NotificationCenter.default.removeObserver(observer) }
         micCapture.stop()
         for obs in clipboardObservers {
             NotificationCenter.default.removeObserver(obs)
@@ -397,6 +441,9 @@ final class ZhichiSession: ObservableObject {
         }
         resetMic()
         micReplies.removeAll()
+        resetCamera()
+        cameraReplies.removeAll()
+        cameraSupported = false
         firstFrameWatchdog?.cancel()
         firstFrameWatchdog = nil
         tcpFallbackWatchdog?.cancel()
@@ -779,6 +826,155 @@ final class ZhichiSession: ObservableObject {
     }
 
     @MainActor
+    func setCameraEnabled(_ enabled: Bool) {
+        cameraStatusNotice = nil
+        if !enabled { cameraCapture.stop() }
+        queue.async { [weak self] in
+            guard let self, self.sessionToken != 0 else { return }
+            guard enabled else { self.disableCamera(); return }
+            guard self.cameraSupported else {
+                self.resetCamera(notice: "当前主机不支持远程摄像头")
+                return
+            }
+            guard !self.cameraRequested else { return }
+            self.cameraRequested = true
+            self.cameraGeneration &+= 1
+            let generation = self.cameraGeneration
+            let permission: (Bool) -> Void = { [weak self] granted in
+                self?.queue.async { [weak self] in
+                    guard let self, self.cameraGeneration == generation, self.cameraRequested else { return }
+                    guard granted else {
+                        self.resetCamera(notice: "请在系统设置中允许摄像头权限")
+                        return
+                    }
+                    self.cameraAuthorized = true
+                    self.enableAuthorizedCamera()
+                }
+            }
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized: permission(true)
+            case .notDetermined: AVCaptureDevice.requestAccess(for: .video, completionHandler: permission)
+            default: permission(false)
+            }
+        }
+    }
+
+    private func enableAuthorizedCamera() {
+        guard cameraRequested, cameraAuthorized, cameraForeground, !cameraSent else { return }
+        sendCameraControl(true)
+    }
+
+    func toggleCameraFacing() {
+        queue.async { [weak self] in
+            guard let self, self.cameraRunning, self.cameraReplies.isEmpty else { return }
+            self.cameraFacing ^= 1
+            self.sendCameraControl(true)
+        }
+    }
+
+    private func sendCameraControl(_ enabled: Bool) {
+        guard cameraSupported, sessionToken != 0, let tcpConn else { return }
+        cameraSent = enabled
+        cameraReplies.append((cameraGeneration, cameraFacing))
+        let msg = ControlMessage.cameraControl(enabled: enabled, facing: cameraFacing)
+        tcpConn.send(content: msg.encodeFramed(), completion: .contentProcessed { _ in })
+    }
+
+    private func handleCameraState(enabled: Bool, code: UInt8) {
+        guard cameraSupported else {
+            if !enabled && code == 0 {
+                cameraSupported = true
+                DispatchQueue.main.async { self.cameraStatusNotice = nil }
+            }
+            return
+        }
+        if let reply = cameraReplies.first {
+            cameraReplies.removeFirst()
+            guard reply.generation == cameraGeneration, reply.facing == cameraFacing else { return }
+        } else if enabled || !cameraRunning {
+            return
+        }
+        guard cameraRequested, cameraForeground else { return }
+        guard enabled, code == 0 else {
+            resetCamera(notice: code == 1 ? "未检测到虚拟摄像头模块" : "远程摄像头启动失败")
+            return
+        }
+        let generation = cameraGeneration
+        let facing = cameraFacing
+        if cameraRunning {
+            cameraCapture.switchFacing(facing)
+        } else {
+            cameraRunning = true
+            cameraCapture.start(facing: facing, onFrame: { [weak self] seq, idr, width, height, pts, data in
+                self?.queue.async { [weak self] in
+                    guard let self, self.cameraGeneration == generation, self.cameraRunning else { return }
+                    self.sendCameraFrame(seq: seq, idr: idr, width: width, height: height, pts: pts, data: data)
+                }
+            }, onFailure: { [weak self] in
+                self?.queue.async { [weak self] in
+                    guard let self, self.cameraGeneration == generation else { return }
+                    self.disableCamera(notice: "远程摄像头启动失败")
+                }
+            })
+        }
+        DispatchQueue.main.async {
+            self.cameraEnabled = true
+            self.cameraBackFacing = facing == 1
+            self.cameraStatusNotice = nil
+        }
+    }
+
+    private func sendCameraFrame(seq: UInt32, idr: Bool, width: UInt16, height: UInt16, pts: UInt64, data: Data) {
+        guard let tcpConn, cameraForeground else { return }
+        // Reserve the sixth slot for a recovery IDR. Once a reference is lost,
+        // never send dependent pictures until a new IDR has been accepted.
+        guard cameraInFlight < 6, idr || cameraInFlight < 5 else {
+            cameraWaitingForIDR = true
+            cameraNeedsIDR = true
+            return
+        }
+        if cameraWaitingForIDR && !idr { return }
+        cameraWaitingForIDR = false
+        cameraNeedsIDR = false
+        let generation = cameraGeneration
+        let msg = ControlMessage.cameraFrame(seq: seq, flags: idr ? ZhichiProto.cameraFlagKeyframe : 0,
+                                             width: width, height: height, ptsUs: pts, data: data)
+        cameraInFlight += 1
+        tcpConn.send(content: msg.encodeFramed(), completion: .contentProcessed { [weak self] error in
+            guard let self, self.cameraGeneration == generation else { return }
+            self.cameraInFlight -= 1
+            if error != nil {
+                self.disableCamera(notice: "远程摄像头启动失败")
+            } else if self.cameraNeedsIDR && self.cameraInFlight < 5 {
+                self.cameraNeedsIDR = false
+                self.cameraCapture.requestKeyFrame()
+            }
+        })
+    }
+
+    private func disableCamera(notice: String? = nil) {
+        if cameraSent { sendCameraControl(false) }
+        resetCamera(notice: notice)
+    }
+
+    private func resetCamera(notice: String? = nil) {
+        cameraGeneration &+= 1
+        cameraCapture.stop()
+        cameraRequested = false
+        cameraAuthorized = false
+        cameraSent = false
+        cameraRunning = false
+        cameraFacing = 0
+        cameraInFlight = 0
+        cameraWaitingForIDR = false
+        cameraNeedsIDR = false
+        DispatchQueue.main.async {
+            self.cameraEnabled = false
+            self.cameraBackFacing = false
+            self.cameraStatusNotice = notice
+        }
+    }
+
     func setMicEnabled(_ enabled: Bool) {
         micStatusNotice = nil
         if !enabled { micEnabled = false }
@@ -1072,6 +1268,10 @@ final class ZhichiSession: ObservableObject {
             DispatchQueue.main.async {
                 self.gamepadManager.applyRumble(slot: slot, largeMotor: large, smallMotor: small)
             }
+
+        case let .cameraState(enabled, code):
+            guard sessionToken != 0 else { return }
+            handleCameraState(enabled: enabled, code: code)
 
         case let .micState(enabled, code):
             handleMicState(enabled: enabled, code: code)
