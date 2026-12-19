@@ -32,6 +32,8 @@ final class ZhichiSession: ObservableObject {
     @Published private(set) var cursorPosition: CGPoint = .zero
     @Published private(set) var hostOs: ZhichiProto.HostOs = .windows
     @Published private(set) var privacyModeEnabled: Bool = false
+    @Published private(set) var connectedGamepadCount: Int = 0
+    private let gamepadManager = GamepadManager()
     @Published private(set) var micEnabled: Bool = false
     @Published private(set) var micStatusNotice: String? = nil
     @Published private(set) var sharedFiles: [SharedFileEntry] = []
@@ -94,6 +96,7 @@ final class ZhichiSession: ObservableObject {
 
     init() {
         micCapture = ZhichiMicCapture(player: audioPlayer)
+        gamepadManager.$connectedCount.removeDuplicates().assign(to: &$connectedGamepadCount)
         decoder.onDecodeError = { [weak self] _ in
             self?.requestKeyFrame()
         }
@@ -355,7 +358,13 @@ final class ZhichiSession: ObservableObject {
         }
     }
 
+    func configureGamepads(enabled: Bool, rumble: Bool) {
+        gamepadManager.rumbleEnabled = rumble
+        gamepadManager.enabled = enabled
+    }
+
     func disconnect() {
+        gamepadManager.detach()
         queue.async { [weak self] in
             guard let self else { return }
             self.connectionGen &+= 1
@@ -376,6 +385,7 @@ final class ZhichiSession: ObservableObject {
         savedDownload = nil
         listRequestedAt = nil
         DispatchQueue.main.async {
+            self.gamepadManager.detach()
             self.clipboardGeneration &+= 1
             self.lastClipboardHash = nil
             self.pickerGeneration = UUID()
@@ -409,10 +419,11 @@ final class ZhichiSession: ObservableObject {
         audioPlayer.stop()
     }
 
-    func send(_ message: ControlMessage) {
+    func send(_ message: ControlMessage, generation: UInt64? = nil) {
         let data = message.encodeFramed()
         queue.async { [weak self] in
             guard let self else { return }
+            if let generation, generation != self.connectionGen { return }
             if self.sessionToken == 0 {
                 guard case .authResponse = message else { return }
             }
@@ -1014,6 +1025,11 @@ final class ZhichiSession: ObservableObject {
                 self.useTcpVideo = wantTcp
                 self.state = .connected
                 self.statusDetail = ""
+                if self.hostOs == .windows {
+                    self.gamepadManager.attach { [weak self] message in
+                        self?.send(message, generation: gen)
+                    }
+                }
             }
             if wantTcp {
                 send(.videoControl(action: .setTransportTcp, codec: codec, fps: 0, bitrateKbps: 0))
@@ -1050,6 +1066,12 @@ final class ZhichiSession: ObservableObject {
                 }
             }
             decoder.decode(annexB: data, codec: codec)
+
+        case let .gamepadRumble(slot, large, small):
+            guard sessionToken != 0 else { return }
+            DispatchQueue.main.async {
+                self.gamepadManager.applyRumble(slot: slot, largeMotor: large, smallMotor: small)
+            }
 
         case let .micState(enabled, code):
             handleMicState(enabled: enabled, code: code)

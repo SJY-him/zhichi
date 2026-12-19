@@ -332,10 +332,34 @@ pub struct DisplayLease {
     pub guard: Box<dyn Send + Sync>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadInputState {
+    pub slot: u8,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GamepadRumbleEvent {
+    pub slot: u8,
+    pub large_motor: u8,
+    pub small_motor: u8,
+}
+
 /// Platform-agnostic backend implemented by Windows 11 (`zhichi-host-win`)
 /// and reserved for future macOS (`zhichi-host-macos`).
 pub trait HostPlatform: Send + Sync + 'static {
     fn host_os(&self) -> HostOs;
+    fn set_gamepad_rumble_callback(&self, _cb: Option<Box<dyn Fn(GamepadRumbleEvent) + Send + Sync>>) {}
+    fn gamepad_connect(&self, _slot: u8, _connected: bool) -> bool { false }
+    fn gamepad_state(&self, _state: GamepadInputState) {}
+    fn disconnect_all_gamepads(&self) {}
+
     fn display_size(&self) -> (u16, u16);
     fn has_active_display(&self) -> bool {
         true
@@ -607,6 +631,28 @@ struct SessionMic<'a, P: HostPlatform>(&'a P);
 impl<P: HostPlatform> Drop for SessionMic<'_, P> {
     fn drop(&mut self) {
         self.0.set_mic_enabled(false);
+    }
+}
+
+struct SessionGamepads<'a, P: HostPlatform>(&'a P);
+
+impl<'a, P: HostPlatform> SessionGamepads<'a, P> {
+    fn new(platform: &'a P, tx_ctrl: mpsc::Sender<ControlMessage>) -> Self {
+        platform.set_gamepad_rumble_callback(Some(Box::new(move |event| {
+            let _ = tx_ctrl.try_send(ControlMessage::GamepadRumble {
+                slot: event.slot,
+                large_motor: event.large_motor,
+                small_motor: event.small_motor,
+            });
+        })));
+        Self(platform)
+    }
+}
+
+impl<P: HostPlatform> Drop for SessionGamepads<'_, P> {
+    fn drop(&mut self) {
+        self.0.set_gamepad_rumble_callback(None);
+        self.0.disconnect_all_gamepads();
     }
 }
 
@@ -890,6 +936,14 @@ async fn handle_session<P: HostPlatform>(
     );
 
     let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<ControlMessage>(256);
+    let session_gamepads = SessionGamepads::new(platform.as_ref(), tx_ctrl.clone());
+    // Older v4 hosts reject unknown client opcodes. Advertise support with a
+    // neutral rumble frame before the client starts sending controller input.
+    if platform.host_os() == HostOs::Windows {
+        let _ = tx_ctrl.try_send(ControlMessage::GamepadRumble {
+            slot: 0, large_motor: 0, small_motor: 0,
+        });
+    }
     if !window_mode && config.auto_privacy {
         let (actual, code) = platform.set_privacy_mode(true);
         let _ = tx_ctrl.try_send(ControlMessage::PrivacyModeState {
@@ -1235,6 +1289,23 @@ async fn handle_session<P: HostPlatform>(
             }
         };
 
+        // Gamepads are independent of window focus and display coordinates.
+        match msg {
+            ControlMessage::GamepadConnect { slot, connected } => {
+                platform.gamepad_connect(slot, connected);
+                continue;
+            }
+            ControlMessage::GamepadState {
+                slot, buttons, left_trigger, right_trigger, thumb_lx, thumb_ly, thumb_rx, thumb_ry,
+            } => {
+                platform.gamepad_state(GamepadInputState {
+                    slot, buttons, left_trigger, right_trigger, thumb_lx, thumb_ly, thumb_rx, thumb_ry,
+                });
+                continue;
+            }
+            _ => {}
+        }
+
         // Resolve the current position per input event. Moving a window keeps the
         // session valid, while closing or resizing invalidates its input geometry.
         // Virtual primary display runs at (0,0) as the sole/primary screen, so let raw
@@ -1436,6 +1507,7 @@ async fn handle_session<P: HostPlatform>(
     drop(tx_bulk);
     clipboard_task.abort();
     drop(session_mic);
+    drop(session_gamepads);
     platform.release_all_inputs();
     {
         let mut slot = active_session_cancel.lock().unwrap();

@@ -13,6 +13,8 @@ struct RemoteControlMenuView: View {
     let onApplyVirtualResolution: () -> Void
     @Binding var isPresented: Bool
     @Binding var audioEnabled: Bool
+    @Binding var gamepadEnabled: Bool
+    @Binding var gamepadRumble: Bool
     @Binding var autoClipboardSync: Bool
     @Binding var virtualMouseActive: Bool
     @Binding var canvasLocked: Bool
@@ -288,9 +290,15 @@ struct RemoteControlMenuView: View {
                     toggleRow("自动剪贴板", isOn: $autoClipboardSync)
                     rowDivider
                 }
-                toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
-                rowDivider
-                toggleRow("锁定画布", isOn: $canvasLocked)
+                Group {
+                    toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
+                    rowDivider
+                    toggleRow("远程手柄", isOn: $gamepadEnabled)
+                    rowDivider
+                    toggleRow("手柄震动", isOn: $gamepadRumble)
+                    rowDivider
+                    toggleRow("锁定画布", isOn: $canvasLocked)
+                }
             }
 
             VStack(spacing: 10) {

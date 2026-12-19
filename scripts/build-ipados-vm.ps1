@@ -38,6 +38,7 @@ try {
     Write-Host "[3/4] 在虚拟机内执行 XcodeGen 与 xcodebuild..." -ForegroundColor Cyan
     $cleanArg = if ($Clean) { "clean build" } else { "build" }
     $remoteScript = @"
+
 set -e
 mkdir -p ~/work/zhichi/clients/ipad
 find ~/work/zhichi/clients/ipad -mindepth 1 -maxdepth 1 ! -name build -exec rm -rf {} +

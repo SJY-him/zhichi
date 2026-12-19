@@ -5,6 +5,7 @@ use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u16 = 4;
+pub const MAX_GAMEPAD_SLOTS: u8 = 4;
 pub const MAX_WINDOW_CHOICES: usize = 64;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const UDP_MAGIC_BIND: u8 = 0xF0;
@@ -272,6 +273,25 @@ pub enum ControlMessage {
         x: i32,
         y: i32,
         pressure: u16,
+    },
+    GamepadConnect {
+        slot: u8,
+        connected: bool,
+    },
+    GamepadState {
+        slot: u8,
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    },
+    GamepadRumble {
+        slot: u8,
+        large_motor: u8,
+        small_motor: u8,
     },
     CursorState {
         visible: bool,
@@ -576,6 +596,25 @@ impl ControlMessage {
                 body.put_i32(*x);
                 body.put_i32(*y);
                 body.put_u16(*pressure);
+            }
+            Self::GamepadConnect { slot, connected } => {
+                body.extend_from_slice(&[0x27, *slot, u8::from(*connected)]);
+            }
+            Self::GamepadState {
+                slot, buttons, left_trigger, right_trigger, thumb_lx, thumb_ly, thumb_rx, thumb_ry,
+            } => {
+                body.put_u8(0x28);
+                body.put_u8(*slot);
+                body.put_u16(*buttons);
+                body.put_u8(*left_trigger);
+                body.put_u8(*right_trigger);
+                body.put_i16(*thumb_lx);
+                body.put_i16(*thumb_ly);
+                body.put_i16(*thumb_rx);
+                body.put_i16(*thumb_ry);
+            }
+            Self::GamepadRumble { slot, large_motor, small_motor } => {
+                body.extend_from_slice(&[0x29, *slot, *large_motor, *small_motor]);
             }
             Self::CursorState { visible, x, y } => {
                 body.put_u8(0x30);
@@ -888,6 +927,38 @@ impl ControlMessage {
                     x: buf.get_i32(),
                     y: buf.get_i32(),
                     pressure: buf.get_u16(),
+                })
+            }
+            0x27 => {
+                ensure!(buf.remaining() == 2, "invalid GamepadConnect length");
+                let slot = buf.get_u8();
+                let connected = buf.get_u8();
+                ensure!(slot < MAX_GAMEPAD_SLOTS && connected <= 1, "invalid GamepadConnect");
+                Ok(Self::GamepadConnect { slot, connected: connected == 1 })
+            }
+            0x28 => {
+                ensure!(buf.remaining() == 13, "invalid GamepadState length");
+                let slot = buf.get_u8();
+                ensure!(slot < MAX_GAMEPAD_SLOTS, "invalid gamepad slot");
+                Ok(Self::GamepadState {
+                    slot,
+                    buttons: buf.get_u16(),
+                    left_trigger: buf.get_u8(),
+                    right_trigger: buf.get_u8(),
+                    thumb_lx: buf.get_i16(),
+                    thumb_ly: buf.get_i16(),
+                    thumb_rx: buf.get_i16(),
+                    thumb_ry: buf.get_i16(),
+                })
+            }
+            0x29 => {
+                ensure!(buf.remaining() == 3, "invalid GamepadRumble length");
+                let slot = buf.get_u8();
+                ensure!(slot < MAX_GAMEPAD_SLOTS, "invalid gamepad slot");
+                Ok(Self::GamepadRumble {
+                    slot,
+                    large_motor: buf.get_u8(),
+                    small_motor: buf.get_u8(),
                 })
             }
             0x30 => {
@@ -1271,6 +1342,42 @@ mod tests {
             assert_eq!(&wire[4..], payload.as_slice());
             assert_eq!(ControlMessage::decode(wire.slice(4..)).unwrap(), message);
         }
+    }
+
+    #[test]
+    fn gamepad_wire_roundtrip() {
+        use ControlMessage::*;
+        for (message, payload) in [
+            (GamepadConnect { slot: 0, connected: true }, vec![0x27, 0, 1]),
+            (GamepadConnect { slot: 3, connected: false }, vec![0x27, 3, 0]),
+            (GamepadState {
+                slot: 2, buttons: 0x9401, left_trigger: 255, right_trigger: 42,
+                thumb_lx: i16::MIN, thumb_ly: i16::MAX, thumb_rx: -2, thumb_ry: 1,
+            }, vec![0x28, 2, 0x94, 1, 255, 42, 128, 0, 127, 255, 255, 254, 0, 1]),
+            (GamepadRumble { slot: 1, large_motor: 128, small_motor: 255 }, vec![0x29, 1, 128, 255]),
+        ] {
+            let wire = message.encode();
+            assert_eq!(&wire[..4], &(payload.len() as u32).to_be_bytes());
+            assert_eq!(&wire[4..], payload.as_slice());
+            assert_eq!(ControlMessage::decode(wire.slice(4..)).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_gamepad_messages() {
+        for (opcode, length) in [(0x27, 2), (0x28, 13), (0x29, 3)] {
+            for n in [0, length - 1, length + 1] {
+                let mut frame = vec![opcode];
+                frame.resize(n + 1, 0);
+                assert!(ControlMessage::decode(frame.into()).is_err());
+            }
+            for slot in [4, 255] {
+                let mut frame = vec![opcode, slot];
+                frame.resize(length + 1, 0);
+                assert!(ControlMessage::decode(frame.into()).is_err());
+            }
+        }
+        assert!(ControlMessage::decode(vec![0x27, 0, 2].into()).is_err());
     }
 
     #[test]

@@ -39,6 +39,9 @@
 | `0x24` | C -> S | `KeyEvent` | `[usb_hid:u16][down:u8]` |
 | `0x25` | C -> S | `TouchEvent` | `[slot:u8][phase:u8][x:i32][y:i32]`（`phase: 0=down, 1=move, 2=up, 3=cancel`） |
 | `0x26` | C -> S | `PenEvent` | `[phase:u8][flags:u8][x:i32][y:i32][pressure:u16]`（`pressure: 0..1024`, `flags bit0=eraser`） |
+| `0x27` | C -> S | `GamepadConnect` | `[slot:u8][connected:u8]` |
+| `0x28` | C -> S | `GamepadState` | `[slot:u8][buttons:u16][left_trigger:u8][right_trigger:u8][thumb_lx:i16][thumb_ly:i16][thumb_rx:i16][thumb_ry:i16]` |
+| `0x29` | S -> C | `GamepadRumble` | `[slot:u8][large_motor:u8][small_motor:u8]` |
 | `0x30` | S -> C | `CursorState` | `[visible:u8][x:i32][y:i32]` |
 | `0x31` | C -> S | `QueryTextCaret` | 无负载 |
 | `0x32` | S -> C | `TextCaretRect` | `[valid:u8][left:i32][top:i32][right:i32][bottom:i32]` |
@@ -64,6 +67,14 @@
 ### 远程麦克风
 
 v4 新增可选消息，默认关闭，与远程音频播放独立。客户端取得录音权限并收到 `MicState(1, 0)` 后才开始采集。每 20 ms 发送一帧，`codec=1` 表示 PCM16LE，48,000 Hz 单声道，每帧 960 个采样（1,920 字节），只有 PCM 数据使用小端序。关闭时立即停止采集并发送 `MicControl(0)`。主机关闭或会话结束时停止写入虚拟声卡并恢复原默认录音设备。
+
+### 远程 Xbox 360 手柄
+
+v4 可选扩展，适用于全部显示模式。支持手柄的 Windows 主机在认证成功后先发送一次全零的 `GamepadRumble(0, 0, 0)`。客户端收到首个震动帧后才发送手柄消息，以兼容遇到未知操作码会断开的旧版 v4 主机。槽位为 0 到 3，连接标记仅允许 1（接入）或 0（拔出）。三种消息的载荷必须分别为 2、13、3 字节。连接后发送完整状态，断线释放全部槽位。
+
+按键使用 XUSB 位掩码。方向上、下、左、右依次为 0x0001、0x0002、0x0004、0x0008，Start、Back、L3、R3 为 0x0010、0x0020、0x0040、0x0080，LB、RB、Guide 为 0x0100、0x0200、0x0400，A、B、X、Y 为 0x1000、0x2000、0x4000、0x8000。扳机范围 0 到 255，摇杆范围 -32768 到 32767，向右、向上为正。
+
+主机经优先控制队列回传左侧大马达和右侧小马达强度（0 到 255）。0 立即停转，客户端连续 2 秒未收到震动更新时停止该槽位的震动。
 
 ### iPad 独立扩展屏
 

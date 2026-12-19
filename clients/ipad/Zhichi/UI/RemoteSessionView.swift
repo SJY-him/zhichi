@@ -13,6 +13,8 @@ struct RemoteSessionView: View {
     // Persistent user preferences remembered across reconnects and app launches
     @AppStorage("zhichi.pref.touchMode") private var touchMode = true
     @AppStorage("zhichi.pref.audioEnabled") private var audioEnabled = true
+    @AppStorage("zhichi.pref.gamepadEnabled") private var gamepadEnabled = true
+    @AppStorage("zhichi.pref.gamepadRumble") private var gamepadRumble = true
     @AppStorage("zhichi.pref.autoClipboard") private var autoClipboardSync = true
     @AppStorage("zhichi.pref.virtualMouse") private var virtualMouseActive = false
     @AppStorage("zhichi.pref.canvasLocked") private var canvasLocked = false
@@ -93,6 +95,11 @@ struct RemoteSessionView: View {
                             HStack(spacing: 7) {
                                 if session.micEnabled {
                                     Image(systemName: "mic.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("·").foregroundColor(palette.tertiaryText)
+                                }
+                                if gamepadEnabled && session.connectedGamepadCount > 0 {
+                                    Image(systemName: "gamecontroller.fill")
                                         .font(.system(size: 10.5, weight: .semibold))
                                     Text("·").foregroundColor(palette.tertiaryText)
                                 }
@@ -200,6 +207,8 @@ struct RemoteSessionView: View {
                         },
                         isPresented: $showControlMenu,
                         audioEnabled: $audioEnabled,
+                        gamepadEnabled: $gamepadEnabled,
+                        gamepadRumble: $gamepadRumble,
                         autoClipboardSync: $autoClipboardSync,
                         virtualMouseActive: $virtualMouseActive,
                         canvasLocked: $canvasLocked,
@@ -251,6 +260,7 @@ struct RemoteSessionView: View {
                 micToast = nil
             }
             .onAppear {
+                session.configureGamepads(enabled: gamepadEnabled, rumble: gamepadRumble)
                 viewport = geo.size
                 startSession(profile, size: geo.size, mode: mode)
             }
@@ -258,6 +268,12 @@ struct RemoteSessionView: View {
         }
         .statusBarHidden(true)
         .background(DownloadSharePresenter(url: session.downloadedFileURL, onDismiss: session.dismissDownload))
+        .onChange(of: gamepadEnabled) { enabled in
+            session.configureGamepads(enabled: enabled, rumble: gamepadRumble)
+        }
+        .onChange(of: gamepadRumble) { rumble in
+            session.configureGamepads(enabled: gamepadEnabled, rumble: rumble)
+        }
         .onChange(of: audioEnabled) { enabled in
             session.setAudioEnabled(enabled)
         }

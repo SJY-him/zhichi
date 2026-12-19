@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 
 enum ZhichiProto {
+    static let maxGamepadSlots: UInt8 = 4
     static let displayVersion: UInt16 = 2
     static let windowVersion: UInt16 = 3
     static let primaryDisplayVersion: UInt16 = 4
@@ -139,6 +140,10 @@ enum ControlMessage {
     case mouseWheel(dx: Int16, dy: Int16)
     case keyEvent(usbHid: UInt16, down: Bool)
     case touchEvent(slot: UInt8, phase: ZhichiProto.TouchPhase, x: Int32, y: Int32)
+    case gamepadConnect(slot: UInt8, connected: Bool)
+    case gamepadState(slot: UInt8, buttons: UInt16, leftTrigger: UInt8, rightTrigger: UInt8,
+                      thumbLX: Int16, thumbLY: Int16, thumbRX: Int16, thumbRY: Int16)
+    case gamepadRumble(slot: UInt8, largeMotor: UInt8, smallMotor: UInt8)
     case penEvent(phase: ZhichiProto.TouchPhase, flags: UInt8, x: Int32, y: Int32, pressure: UInt16)
     case cursorState(visible: Bool, x: Int32, y: Int32)
     case queryTextCaret
@@ -238,6 +243,21 @@ enum ControlMessage {
             body.appendBE(x)
             body.appendBE(y)
             body.appendBE(pressure)
+        case let .gamepadConnect(slot, connected):
+            guard slot < ZhichiProto.maxGamepadSlots else { return Data() }
+            body.append(contentsOf: [0x27, slot, connected ? 1 : 0])
+        case let .gamepadState(slot, buttons, lt, rt, lx, ly, rx, ry):
+            guard slot < ZhichiProto.maxGamepadSlots else { return Data() }
+            body.append(contentsOf: [0x28, slot])
+            body.appendBE(buttons)
+            body.append(contentsOf: [lt, rt])
+            body.appendBE(lx)
+            body.appendBE(ly)
+            body.appendBE(rx)
+            body.appendBE(ry)
+        case let .gamepadRumble(slot, large, small):
+            guard slot < ZhichiProto.maxGamepadSlots else { return Data() }
+            body.append(contentsOf: [0x29, slot, large, small])
         case .queryTextCaret:
             body.append(0x31)
         case let .clipboardText(text):
@@ -363,6 +383,22 @@ enum ControlMessage {
         case 0x16 where payload.count == 3:
             guard let enabled = r.readU8(), enabled <= 1, let code = r.readU8() else { return nil }
             return .micState(enabled: enabled == 1, code: code)
+        case 0x27 where payload.count == 3:
+            guard let slot = r.readU8(), slot < ZhichiProto.maxGamepadSlots,
+                  let value = r.readU8(), value <= 1 else { return nil }
+            return .gamepadConnect(slot: slot, connected: value == 1)
+        case 0x28 where payload.count == 14:
+            guard let slot = r.readU8(), slot < ZhichiProto.maxGamepadSlots,
+                  let buttons = r.readU16(), let lt = r.readU8(), let rt = r.readU8(),
+                  let lx = r.readU16(), let ly = r.readU16(),
+                  let rx = r.readU16(), let ry = r.readU16() else { return nil }
+            return .gamepadState(slot: slot, buttons: buttons, leftTrigger: lt, rightTrigger: rt,
+                                 thumbLX: Int16(bitPattern: lx), thumbLY: Int16(bitPattern: ly),
+                                 thumbRX: Int16(bitPattern: rx), thumbRY: Int16(bitPattern: ry))
+        case 0x29 where payload.count == 4:
+            guard let slot = r.readU8(), slot < ZhichiProto.maxGamepadSlots,
+                  let large = r.readU8(), let small = r.readU8() else { return nil }
+            return .gamepadRumble(slot: slot, largeMotor: large, smallMotor: small)
         case 0x30:
             guard let vis = r.readU8(),
                   let x = r.readI32(),

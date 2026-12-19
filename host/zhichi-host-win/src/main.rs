@@ -5,6 +5,7 @@ mod caret;
 mod clipboard_img;
 mod gui;
 mod driver;
+mod gamepad;
 mod hid;
 mod input;
 mod ipc;
@@ -32,6 +33,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use zhichi_host_core::{
     run_server_with_shutdown, run_server_with_state, CaretRect, CursorSnapshot, EncodedAudioPacket,
+    GamepadInputState, GamepadRumbleEvent,
     EncodedVideoPacket, HostConfig, HostPlatform, HostRuntimeState, MicAudioPacket, VideoStreamConfig,
 };
 use zhichi_proto::{HostOs, MouseButtonKind, TouchPhase, VideoCodec};
@@ -41,6 +43,7 @@ use crate::privacy::PrivacyController;
 
 struct WindowsPlatform {
     input: WinInputEngine,
+    gamepads: gamepad::WinGamepadManager,
     mic: mic::WinMicController,
     privacy: Arc<PrivacyController>,
 }
@@ -49,6 +52,7 @@ impl WindowsPlatform {
     fn new(privacy: Arc<PrivacyController>) -> Self {
         Self {
             input: WinInputEngine::new(),
+            gamepads: gamepad::WinGamepadManager::default(),
             mic: mic::WinMicController::default(),
             privacy,
         }
@@ -59,6 +63,22 @@ impl HostPlatform for WindowsPlatform {
     type WindowSource = window_worker::Source;
     fn host_os(&self) -> HostOs {
         HostOs::Windows
+    }
+
+    fn set_gamepad_rumble_callback(&self, cb: Option<Box<dyn Fn(GamepadRumbleEvent) + Send + Sync>>) {
+        self.gamepads.set_rumble_callback(cb);
+    }
+
+    fn gamepad_connect(&self, slot: u8, connected: bool) -> bool {
+        self.gamepads.set_connected(slot, connected)
+    }
+
+    fn gamepad_state(&self, state: GamepadInputState) {
+        self.gamepads.submit(state);
+    }
+
+    fn disconnect_all_gamepads(&self) {
+        self.gamepads.disconnect_all();
     }
 
     fn display_size(&self) -> (u16, u16) {
