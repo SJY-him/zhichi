@@ -206,6 +206,7 @@ fn notifications(bus: &OwnedHandle, stop: &OwnedHandle, slot: u8, callback: Call
     let done = event()?;
     let events = [handle(&done), handle(stop)];
     let mut last = None;
+    let mut logged_rumble = false;
     while unsafe { WaitForSingleObject(handle(stop), 0) } != WAIT_OBJECT_0 {
         let mut message = XusbRequestNotification {
             size: size_of::<XusbRequestNotification>() as u32,
@@ -245,6 +246,14 @@ fn notifications(bus: &OwnedHandle, stop: &OwnedHandle, slot: u8, callback: Call
         };
         if last != Some(update) {
             last = Some(update);
+            if !logged_rumble && (update.large_motor > 0 || update.small_motor > 0) {
+                logged_rumble = true;
+                log::info!(
+                    "ViGEmBus slot {slot} rumble forwarded: large={}, small={}",
+                    update.large_motor,
+                    update.small_motor
+                );
+            }
             if let Some(cb) = callback.lock().unwrap().as_ref() {
                 cb(update);
             }
@@ -286,6 +295,7 @@ impl Slot {
                     log::warn!("ViGEmBus slot {slot} notifications stopped: {e:#}");
                 }
             })?);
+        log::info!("ViGEmBus virtual Xbox 360 gamepad plugged on slot {slot} (serial {serial_no})");
         Ok(target)
     }
 

@@ -268,6 +268,7 @@ final class ZhichiAudioSession: @unchecked Sendable {
         }
         try? session.setPreferredSampleRate(48_000)
         try? session.setPreferredIOBufferDuration(0.01)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
     }
 }

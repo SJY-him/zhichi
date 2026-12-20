@@ -159,6 +159,16 @@ private final class ControllerSlot {
         self.index = index
         self.send = send
         controller.handlerQueue = .main
+
+        // Disable iPadOS system gestures (long-press minus/Options/Share screen recording,
+        // Home app switcher, etc.) on every button while streaming so the remote game owns them.
+        Self.setSystemGestures(on: controller, pad: pad, state: .disabled)
+
+        // Pre-warm haptic engines so the very first in-game hit vibrates immediately.
+        if let haptics = controller.haptics {
+            motors = ControllerMotors(haptics)
+        }
+
         pad.valueChangedHandler = { [weak self] pad, _ in
             self?.capture(XboxState(pad))
         }
@@ -167,12 +177,28 @@ private final class ControllerSlot {
     }
 
     func disconnect() {
-        controller.extendedGamepad?.valueChangedHandler = nil
+        if let pad = controller.extendedGamepad {
+            pad.valueChangedHandler = nil
+            Self.setSystemGestures(on: controller, pad: pad, state: .enabled)
+        }
         flush?.cancel()
         pending = nil
         silence()
         motors = nil
         send(.gamepadConnect(slot: index, connected: false))
+    }
+
+    private static func setSystemGestures(
+        on controller: GCController,
+        pad: GCExtendedGamepad,
+        state: GCControllerElement.SystemGestureState
+    ) {
+        for button in controller.physicalInputProfile.buttons.values {
+            button.preferredSystemGestureState = state
+        }
+        pad.buttonOptions?.preferredSystemGestureState = state
+        pad.buttonHome?.preferredSystemGestureState = state
+        pad.buttonMenu.preferredSystemGestureState = state
     }
 
     private func capture(_ state: XboxState) {
@@ -206,7 +232,7 @@ private final class ControllerSlot {
             motors = ControllerMotors(haptics)
         }
         guard let motors else { return }
-        motors.update(large: Float(large) / 255, small: Float(small) / 255)
+        motors.update(large: Float(large) / 255.0, small: Float(small) / 255.0)
         watchdog?.cancel()
         let timeout = DispatchWorkItem { [weak self] in self?.silence() }
         watchdog = timeout
@@ -226,13 +252,17 @@ private final class ControllerMotors {
 
     init?(_ haptics: GCDeviceHaptics) {
         let localities = haptics.supportedLocalities
-        if localities.contains(.leftHandle), localities.contains(.rightHandle),
-           let low = haptics.createEngine(withLocality: .leftHandle),
-           let high = haptics.createEngine(withLocality: .rightHandle) {
-            left = Motor(engine: low, sharpness: 0.25)
-            right = Motor(engine: high, sharpness: 0.85)
-        } else if let combined = haptics.createEngine(withLocality: .default) {
-            left = Motor(engine: combined, sharpness: 0.5)
+        if localities.contains(.leftHandle), localities.contains(.rightHandle) {
+            left = Motor(haptics: haptics, locality: .leftHandle)
+            right = Motor(haptics: haptics, locality: .rightHandle)
+        } else if localities.contains(.handles) {
+            left = Motor(haptics: haptics, locality: .handles)
+            right = nil
+        } else if localities.contains(.default) {
+            left = Motor(haptics: haptics, locality: .default)
+            right = nil
+        } else if let fallback = localities.first {
+            left = Motor(haptics: haptics, locality: fallback)
             right = nil
         } else {
             return nil
@@ -249,71 +279,116 @@ private final class ControllerMotors {
     }
 }
 
+/// Uses Apple's standard `CHHapticPatternPlayer` + `GCHapticDurationInfinite` with explicit
+/// `.hapticIntensity` per update (avoiding `CHHapticAdvancedPatternPlayer` loops and
+/// `.hapticIntensityControl` dynamic parameters which many Bluetooth controllers silently ignore).
 private final class Motor {
-    private let engine: CHHapticEngine
-    private let sharpness: Float
-    private var player: CHHapticAdvancedPatternPlayer?
+    private let haptics: GCDeviceHaptics
+    private let locality: GCHapticsLocality
+    private var engine: CHHapticEngine?
+    private var player: CHHapticPatternPlayer?
+    private var started = false
     private var intensity: Float = 0
 
-    init(engine: CHHapticEngine, sharpness: Float) {
-        self.engine = engine
-        self.sharpness = sharpness
-        engine.resetHandler = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let desired = self.intensity
-                self.invalidate()
-                self.update(desired)
-            }
-        }
-        engine.stoppedHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.invalidate() }
-        }
+    init(haptics: GCDeviceHaptics, locality: GCHapticsLocality) {
+        self.haptics = haptics
+        self.locality = locality
+        _ = ensureEngine()
     }
 
     deinit {
-        engine.resetHandler = {}
-        engine.stoppedHandler = { _ in }
-        try? player?.stop(atTime: CHHapticTimeImmediate)
-        engine.stop(completionHandler: nil)
+        teardown()
     }
 
-    private func invalidate() {
+    private func ensureEngine() -> CHHapticEngine? {
+        if let engine {
+            if !started {
+                do {
+                    try engine.start()
+                    started = true
+                } catch {
+                    teardown()
+                }
+            }
+            if let engine = self.engine { return engine }
+        }
+        guard let created = haptics.createEngine(withLocality: locality) else { return nil }
+        created.isAutoShutdownEnabled = false
+        created.resetHandler = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let desired = self.intensity
+                self.player = nil
+                self.started = false
+                if desired > 0 {
+                    self.intensity = 0
+                    self.update(desired)
+                }
+            }
+        }
+        created.stoppedHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.player = nil
+                self.started = false
+            }
+        }
+        self.engine = created
+        do {
+            try created.start()
+            started = true
+        } catch {
+            started = false
+        }
+        return created
+    }
+
+    private func teardown() {
         try? player?.stop(atTime: CHHapticTimeImmediate)
         player = nil
+        engine?.resetHandler = {}
+        engine?.stoppedHandler = { _ in }
+        engine?.stop(completionHandler: nil)
+        engine = nil
+        started = false
         intensity = 0
     }
 
-    private func makePlayer() throws -> CHHapticAdvancedPatternPlayer {
-        try engine.start()
-        let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
-            CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
-            CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness)
-        ], relativeTime: 0, duration: 30.0)
-        let pattern = try CHHapticPattern(events: [event], parameters: [])
-        let player = try engine.makeAdvancedPlayer(with: pattern)
-        player.loopEnabled = true
-        player.loopEnd = 30.0
-        return player
-    }
-
-    func update(_ value: Float) {
+    func update(_ rawValue: Float) {
+        let value = min(1.0, max(0.0, rawValue))
         guard value != intensity else { return }
-        do {
-            if value == 0 {
-                try player?.stop(atTime: CHHapticTimeImmediate)
-            } else {
-                if player == nil { player = try makePlayer() }
-                if intensity == 0 { try player?.start(atTime: CHHapticTimeImmediate) }
-                let control = CHHapticDynamicParameter(parameterID: .hapticIntensityControl,
-                                                       value: value, relativeTime: 0)
-                try player?.sendParameters([control], atTime: CHHapticTimeImmediate)
+
+        if value == 0 {
+            try? player?.stop(atTime: CHHapticTimeImmediate)
+            player = nil
+            intensity = 0
+            return
+        }
+
+        // Retry once with a fresh engine if the Bluetooth haptic daemon reset between bursts.
+        for attempt in 0..<2 {
+            guard let engine = ensureEngine() else { return }
+            do {
+                try? player?.stop(atTime: CHHapticTimeImmediate)
+                player = nil
+
+                let param = CHHapticEventParameter(parameterID: .hapticIntensity, value: value)
+                let event = CHHapticEvent(
+                    eventType: .hapticContinuous,
+                    parameters: [param],
+                    relativeTime: 0,
+                    duration: TimeInterval(GCHapticDurationInfinite)
+                )
+                let pattern = try CHHapticPattern(events: [event], parameters: [])
+                let newPlayer = try engine.makePlayer(with: pattern)
+                try newPlayer.start(atTime: CHHapticTimeImmediate)
+                player = newPlayer
+                intensity = value
+                return
+            } catch {
+                teardown()
+                if attempt == 1 { return }
             }
-            intensity = value
-        } catch {
-            // A disconnect or engine interruption can invalidate the player mid-update.
-            invalidate()
-            engine.stop(completionHandler: nil)
         }
     }
 }
