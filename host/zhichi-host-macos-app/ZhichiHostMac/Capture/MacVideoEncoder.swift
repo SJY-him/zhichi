@@ -24,6 +24,9 @@ final class MacVideoEncoder {
     private var frameCounter: UInt32 = 0
     private var pendingKeyframe = true
 
+    private let lock = NSLock()
+    private var encoding = false
+
     var onEncodedFrame: ((EncodedVideoOutput) -> Void)?
 
     func configure(fps: Int, bitrateKbps: Int) {
@@ -41,9 +44,24 @@ final class MacVideoEncoder {
         }
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, ptsUs: UInt64) {
+    /// Returns false if encoder is still busy with a previous frame, allowing caller
+    /// to drop the raw frame BEFORE encoding so H.264 reference frames stay intact.
+    func tryEncode(pixelBuffer: CVPixelBuffer, ptsUs: UInt64) -> Bool {
+        lock.lock()
+        if encoding {
+            lock.unlock()
+            return false
+        }
+        encoding = true
+        lock.unlock()
+
         queue.async { [weak self] in
             guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.encoding = false
+                self.lock.unlock()
+            }
             let w = CVPixelBufferGetWidth(pixelBuffer)
             let h = CVPixelBufferGetHeight(pixelBuffer)
             guard w >= 2, h >= 2 else { return }
@@ -83,6 +101,7 @@ final class MacVideoEncoder {
                 self.pendingKeyframe = true
             }
         }
+        return true
     }
 
     func stop() {
@@ -119,6 +138,7 @@ final class MacVideoEncoder {
 
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)

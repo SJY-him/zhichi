@@ -8,7 +8,10 @@ import Foundation
 /// USB HID usage codes (Page 0x07) to macOS virtual key codes with modifier tracking.
 final class MacInputInjector {
     private let queue = DispatchQueue(label: "com.zhichi.mac.input", qos: .userInteractive)
-    private let eventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+    private let eventSource: CGEventSource?
+    private let moveLock = NSLock()
+    private var pendingAbsMove: (Int32, Int32)?
+    private var moveScheduled = false
 
     private var videoWidth: Double = 1920
     private var videoHeight: Double = 1080
@@ -28,6 +31,13 @@ final class MacInputInjector {
     private var lastClipboardHash: Data?
     private var lastChangeCount: Int = 0
 
+    init() {
+        let src = CGEventSource(stateID: .hidSystemState)
+        // Eliminate macOS 250ms synthetic-input suppression delay so pointer motion stays snappy.
+        src?.localEventsSuppressionInterval = 0.0
+        self.eventSource = src
+    }
+
     func updateVideoSize(width: UInt16, height: UInt16) {
         queue.async { [weak self] in
             self?.videoWidth = max(1, Double(width))
@@ -36,18 +46,35 @@ final class MacInputInjector {
     }
 
     func mouseMoveAbsolute(x: Int32, y: Int32) {
+        moveLock.lock()
+        pendingAbsMove = (x, y)
+        let shouldSchedule = !moveScheduled
+        moveScheduled = true
+        moveLock.unlock()
+
+        guard shouldSchedule else { return }
         queue.async { [weak self] in
-            guard let self else { return }
-            let bounds = CGDisplayBounds(CGMainDisplayID())
-            let nx = max(0.0, min(1.0, Double(x) / max(1.0, self.videoWidth - 1.0)))
-            let ny = max(0.0, min(1.0, Double(y) / max(1.0, self.videoHeight - 1.0)))
-            let pt = CGPoint(
-                x: bounds.origin.x + nx * max(1.0, bounds.width - 1.0),
-                y: bounds.origin.y + ny * max(1.0, bounds.height - 1.0)
-            )
-            self.cursorPoint = pt
-            self.postPointerMove(to: pt)
+            self?.flushPendingAbsoluteMove()
         }
+    }
+
+    private func flushPendingAbsoluteMove() {
+        moveLock.lock()
+        let next = pendingAbsMove
+        pendingAbsMove = nil
+        moveScheduled = false
+        moveLock.unlock()
+
+        guard let (x, y) = next else { return }
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let nx = max(0.0, min(1.0, Double(x) / max(1.0, self.videoWidth - 1.0)))
+        let ny = max(0.0, min(1.0, Double(y) / max(1.0, self.videoHeight - 1.0)))
+        let pt = CGPoint(
+            x: bounds.origin.x + nx * max(1.0, bounds.width - 1.0),
+            y: bounds.origin.y + ny * max(1.0, bounds.height - 1.0)
+        )
+        self.cursorPoint = pt
+        self.postPointerMove(to: pt)
     }
 
     func mouseMoveRelative(dx: Int16, dy: Int16) {
@@ -68,6 +95,7 @@ final class MacInputInjector {
     func mouseButton(_ button: MacProto.MouseButton, down: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.flushPendingAbsoluteMove()
             let pt = self.cursorPoint == .zero ? (CGEvent(source: nil)?.location ?? .zero) : self.cursorPoint
             self.cursorPoint = pt
 

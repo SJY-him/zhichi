@@ -58,6 +58,7 @@ impl Default for SessionStatus {
 struct PendingVideo {
     stop: bool,
     resize: Option<(u32, u32)>,
+    waiting_keyframe: bool,
     frames: VecDeque<(Bytes, u64, bool)>,
 }
 
@@ -72,25 +73,42 @@ impl VideoQueue {
             state: Mutex::new(PendingVideo {
                 stop: false,
                 resize: None,
-                frames: VecDeque::with_capacity(4),
+                waiting_keyframe: false,
+                frames: VecDeque::with_capacity(16),
             }),
             cv: Condvar::new(),
         }
     }
 
-    fn push_frame(&self, data: Bytes, pts_us: u64, keyframe: bool) {
+    /// Returns true if the caller should request a fresh IDR keyframe due to severe backlog.
+    /// Never removes an individual P-frame from the middle of the H.264 stream (which corrupts
+    /// reference frames and causes severe visual artifacts).
+    fn push_frame(&self, data: Bytes, pts_us: u64, keyframe: bool) -> bool {
         let mut guard = self.state.lock().unwrap();
-        if guard.frames.len() >= 3 {
-            if let Some(pos) = guard.frames.iter().position(|(_, _, kf)| !*kf) {
-                guard.frames.remove(pos);
-            } else if keyframe {
-                guard.frames.pop_front();
-            } else {
-                return;
+        if keyframe {
+            guard.waiting_keyframe = false;
+            if guard.frames.len() >= 2 {
+                // Safe catch-up: jump directly to the new IDR keyframe with zero corruption.
+                guard.frames.clear();
             }
+            guard.frames.push_back((data, pts_us, true));
+            self.cv.notify_one();
+            return false;
         }
-        guard.frames.push_back((data, pts_us, keyframe));
+
+        if guard.waiting_keyframe {
+            return false;
+        }
+
+        if guard.frames.len() >= 16 {
+            guard.frames.clear();
+            guard.waiting_keyframe = true;
+            return true;
+        }
+
+        guard.frames.push_back((data, pts_us, false));
         self.cv.notify_one();
+        false
     }
 
     fn request_resize(&self, w: u32, h: u32) {
@@ -500,7 +518,14 @@ async fn run_network_loop(
                     ..
                 } => {
                     let is_kf = (flags & VIDEO_FLAG_KEYFRAME) != 0;
-                    video_queue.push_frame(data, pts_us, is_kf);
+                    if video_queue.push_frame(data, pts_us, is_kf) {
+                        let _ = tx_ctrl.try_send(ControlMessage::VideoControl {
+                            action: VideoControlAction::RequestKeyFrame,
+                            codec: VideoCodec::H264,
+                            fps: cfg.fps.clamp(15, 120),
+                            bitrate_kbps: cfg.bitrate_kbps.clamp(1_000, 100_000),
+                        });
+                    }
                 }
                 ControlMessage::AudioFrame {
                     codec,

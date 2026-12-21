@@ -251,8 +251,9 @@ private final class MacClientSession {
     private var nonce = Data(count: 32)
     private var authenticated = false
     private var closed = false
+    private let inFlightLock = NSLock()
     private var inFlightVideoFrames = 0
-    private let maxInFlightVideoFrames = 4
+    private let maxInFlightVideoFrames = 2
     private var frameCountWindow = 0
     private var lastFpsTick = DispatchTime.now()
     private var clipboardTimer: DispatchSourceTimer?
@@ -439,17 +440,28 @@ private final class MacClientSession {
         }
     }
 
+    private func currentInFlightVideo() -> Int {
+        inFlightLock.lock()
+        let v = inFlightVideoFrames
+        inFlightLock.unlock()
+        return v
+    }
+
+    private func adjustInFlightVideo(_ delta: Int) {
+        inFlightLock.lock()
+        inFlightVideoFrames = max(0, inFlightVideoFrames + delta)
+        inFlightLock.unlock()
+    }
+
     private func startStreaming(fps: Int, bitrateKbps: Int) {
         encoder.configure(fps: fps, bitrateKbps: bitrateKbps)
         encoder.onEncodedFrame = { [weak self] encoded in
             guard let self else { return }
             self.queue.async { [weak self] in
                 guard let self, !self.closed else { return }
-                // Drop non-keyframes under TCP backpressure to keep latency flat.
-                if self.inFlightVideoFrames >= self.maxInFlightVideoFrames && !encoded.isKeyframe {
-                    return
-                }
-                self.inFlightVideoFrames += 1
+                // Never drop an already-encoded P-frame (backpressure is applied BEFORE encoding)
+                // so the H.264 reference frame chain remains 100% intact.
+                self.adjustInFlightVideo(1)
                 let flags: UInt8 = encoded.isKeyframe ? MacProto.videoFlagKeyframe : 0
                 let packet = MacOutgoingMessage.videoFrameTcp(
                     frameId: encoded.frameId,
@@ -460,7 +472,7 @@ private final class MacClientSession {
                 ).encodeFramed()
                 self.connection.send(content: packet, completion: .contentProcessed { [weak self] err in
                     guard let self else { return }
-                    self.inFlightVideoFrames = max(0, self.inFlightVideoFrames - 1)
+                    self.adjustInFlightVideo(-1)
                     if err != nil {
                         self.close()
                     }
@@ -470,7 +482,12 @@ private final class MacClientSession {
         }
 
         capture.onVideoFrame = { [weak self] pixelBuffer, ptsUs in
-            self?.encoder.encode(pixelBuffer: pixelBuffer, ptsUs: ptsUs)
+            guard let self, !self.closed else { return }
+            // Drop raw frames BEFORE VideoToolbox when the network send queue is busy.
+            if self.currentInFlightVideo() >= self.maxInFlightVideoFrames {
+                return
+            }
+            _ = self.encoder.tryEncode(pixelBuffer: pixelBuffer, ptsUs: ptsUs)
         }
         capture.onAudioChunk = { [weak self] chunk in
             guard let self else { return }

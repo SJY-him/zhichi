@@ -5,6 +5,7 @@ use anyhow::{anyhow, Result};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
@@ -39,6 +40,9 @@ struct ViewerState {
     saved_style: i32,
     saved_rect: RECT,
     hook: Option<HHOOK>,
+    hide_local_cursor: bool,
+    last_sent_mouse: Option<(i32, i32)>,
+    last_mouse_send: Instant,
 }
 
 impl ViewerState {
@@ -114,6 +118,21 @@ impl ViewerState {
                     down: false,
                 });
             }
+        }
+    }
+
+    fn send_mouse_move(&mut self, rx: i32, ry: i32, force: bool) {
+        if self.last_sent_mouse == Some((rx, ry)) {
+            return;
+        }
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_mouse_send) < Duration::from_millis(8) {
+            return;
+        }
+        self.last_sent_mouse = Some((rx, ry));
+        self.last_mouse_send = now;
+        if let Some(session) = &self.session {
+            session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
         }
     }
 
@@ -273,6 +292,9 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
             saved_style: 0,
             saved_rect: RECT::default(),
             hook,
+            hide_local_cursor: true,
+            last_sent_mouse: None,
+            last_mouse_send: Instant::now() - Duration::from_secs(1),
         });
         let raw_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
@@ -375,18 +397,33 @@ unsafe extern "system" fn viewer_wnd_proc(
             state.release_all_keys();
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && state.hide_local_cursor {
+                let connected = state
+                    .session
+                    .as_ref()
+                    .map(|s| {
+                        let snap = s.snapshot();
+                        snap.first_frame && matches!(snap.phase, ConnectionPhase::Connected)
+                    })
+                    .unwrap_or(false);
+                if connected {
+                    SetCursor(None);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
-                if let Some(session) = &state.session {
-                    session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
-                }
+                state.send_mouse_move(rx, ry, false);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                state.send_mouse_move(rx, ry, true);
                 if let Some(session) = &state.session {
-                    session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
                     session.send(ControlMessage::MouseButton {
                         button: MouseButtonKind::Left,
                         down: true,
@@ -396,6 +433,9 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                state.send_mouse_move(rx, ry, true);
+            }
             if let Some(session) = &state.session {
                 session.send(ControlMessage::MouseButton {
                     button: MouseButtonKind::Left,
@@ -406,8 +446,8 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
             if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                state.send_mouse_move(rx, ry, true);
                 if let Some(session) = &state.session {
-                    session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
                     session.send(ControlMessage::MouseButton {
                         button: MouseButtonKind::Right,
                         down: true,
@@ -417,6 +457,9 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                state.send_mouse_move(rx, ry, true);
+            }
             if let Some(session) = &state.session {
                 session.send(ControlMessage::MouseButton {
                     button: MouseButtonKind::Right,
@@ -501,6 +544,17 @@ unsafe extern "system" fn viewer_wnd_proc(
                         session.set_audio_enabled(state.cfg.audio_enabled);
                     }
                     state.update_title();
+                    return LRESULT(0);
+                }
+                if ctrl_down && alt_down && vk == b'C' as u16 {
+                    state.hide_local_cursor = !state.hide_local_cursor;
+                    if !state.hide_local_cursor {
+                        if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+                            SetCursor(Some(cur));
+                        }
+                    } else {
+                        SetCursor(None);
+                    }
                     return LRESULT(0);
                 }
                 if ctrl_down && alt_down && vk == b'K' as u16 {
