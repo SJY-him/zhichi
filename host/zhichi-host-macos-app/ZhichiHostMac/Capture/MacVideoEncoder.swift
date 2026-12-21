@@ -26,7 +26,11 @@ final class MacVideoEncoder {
 
     private let lock = NSLock()
     private var encoding = false
+    private var pendingFrame: (CVPixelBuffer, UInt64)?
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastPtsUs: UInt64 = 0
 
+    var canStartEncode: (() -> Bool)?
     var onEncodedFrame: ((EncodedVideoOutput) -> Void)?
 
     func configure(fps: Int, bitrateKbps: Int) {
@@ -40,39 +44,70 @@ final class MacVideoEncoder {
 
     func requestKeyframe() {
         queue.async { [weak self] in
-            self?.pendingKeyframe = true
+            guard let self else { return }
+            self.pendingKeyframe = true
+            // Immediately re-encode the latest captured frame as an IDR even if the desktop is static.
+            self.lock.lock()
+            let cached = self.lastPixelBuffer
+            let cachedPts = self.lastPtsUs
+            if let cached, self.pendingFrame == nil {
+                self.pendingFrame = (cached, cachedPts)
+            }
+            self.lock.unlock()
+            self.drainIfReady()
         }
     }
 
-    /// Returns false if encoder is still busy with a previous frame, allowing caller
-    /// to drop the raw frame BEFORE encoding so H.264 reference frames stay intact.
-    func tryEncode(pixelBuffer: CVPixelBuffer, ptsUs: UInt64) -> Bool {
+    /// Coalesces incoming raw frames into a single latest-frame slot so the final resting frame
+    /// when the cursor stops is NEVER dropped, while H.264 reference frames stay 100% intact.
+    func submit(pixelBuffer: CVPixelBuffer, ptsUs: UInt64) {
+        lock.lock()
+        lastPixelBuffer = pixelBuffer
+        lastPtsUs = ptsUs
+        pendingFrame = (pixelBuffer, ptsUs)
+        lock.unlock()
+        drainIfReady()
+    }
+
+    /// Called when a network send finishes so any coalesced latest frame encodes immediately.
+    func drainIfReady() {
         lock.lock()
         if encoding {
             lock.unlock()
-            return false
+            return
         }
+        if let check = canStartEncode, !check() {
+            lock.unlock()
+            return
+        }
+        guard let (pixelBuffer, ptsUs) = pendingFrame else {
+            lock.unlock()
+            return
+        }
+        pendingFrame = nil
         encoding = true
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
-            defer {
-                self.lock.lock()
-                self.encoding = false
-                self.lock.unlock()
-            }
             let w = CVPixelBufferGetWidth(pixelBuffer)
             let h = CVPixelBufferGetHeight(pixelBuffer)
-            guard w >= 2, h >= 2 else { return }
+            guard w >= 2, h >= 2 else {
+                self.finishEncodeSlot()
+                return
+            }
 
             if self.session == nil || self.width != w || self.height != h {
                 self.teardownSession()
                 if !self.createSession(width: w, height: h) {
+                    self.finishEncodeSlot()
                     return
                 }
             }
-            guard let session = self.session else { return }
+            guard let session = self.session else {
+                self.finishEncodeSlot()
+                return
+            }
 
             var frameProps: CFDictionary? = nil
             if self.pendingKeyframe {
@@ -93,18 +128,33 @@ final class MacVideoEncoder {
                 frameProperties: frameProps,
                 infoFlagsOut: nil
             ) { [weak self] status, _, sampleBuffer in
-                guard status == noErr, let sampleBuffer else { return }
-                self?.handleEncodedSample(sampleBuffer)
+                guard let self else { return }
+                if status == noErr, let sampleBuffer {
+                    self.handleEncodedSample(sampleBuffer)
+                }
+                self.finishEncodeSlot()
             }
             if status != noErr {
                 self.teardownSession()
                 self.pendingKeyframe = true
+                self.finishEncodeSlot()
             }
         }
-        return true
+    }
+
+    private func finishEncodeSlot() {
+        lock.lock()
+        encoding = false
+        lock.unlock()
+        drainIfReady()
     }
 
     func stop() {
+        lock.lock()
+        pendingFrame = nil
+        lastPixelBuffer = nil
+        encoding = false
+        lock.unlock()
         queue.sync {
             teardownSession()
         }
@@ -139,8 +189,9 @@ final class MacVideoEncoder {
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        // Baseline profile forbids B-frames/reordering at the H.264 spec level, guaranteeing
+        // 0-frame DPB decode latency in Windows Media Foundation DXVA even at 2560x1600 / 4K.
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)

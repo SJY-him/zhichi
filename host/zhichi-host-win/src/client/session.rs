@@ -100,7 +100,7 @@ impl VideoQueue {
             return false;
         }
 
-        if guard.frames.len() >= 4 {
+        if guard.frames.len() >= 32 {
             guard.frames.clear();
             guard.waiting_keyframe = true;
             return true;
@@ -298,9 +298,15 @@ unsafe fn run_video_render_thread(
     let mut player = D3D11VideoPlayer::new(hwnd, 1920, 1080, init_win_w, init_win_h)?;
     let mut fps_frames = 0u32;
     let mut fps_tick = Instant::now();
+    let mut stat_tick = Instant::now();
+    let mut stat_frames = 0u32;
+    let mut stat_bytes = 0usize;
+    let mut stat_decode_us = 0u64;
+    let mut stat_max_decode_us = 0u64;
+    let mut stat_max_q = 0usize;
 
     loop {
-        let (resize, frame) = {
+        let (resize, frame, q_len) = {
             let mut guard = queue.state.lock().unwrap();
             while !guard.stop && guard.resize.is_none() && guard.frames.is_empty() {
                 guard = queue.cv.wait(guard).unwrap();
@@ -309,17 +315,27 @@ unsafe fn run_video_render_thread(
                 break;
             }
             let r = guard.resize.take();
+            let q = guard.frames.len();
             let f = guard.frames.pop_front();
-            (r, f)
+            (r, f, q)
         };
+        stat_max_q = stat_max_q.max(q_len);
 
         if let Some((w, h)) = resize {
             player.resize(w, h);
         }
 
         if let Some((data, pts_us, is_kf)) = frame {
+            let frame_len = data.len();
+            let t0 = Instant::now();
             match player.decode_and_present(&data, pts_us, is_kf) {
                 Ok(true) => {
+                    let dec_us = t0.elapsed().as_micros() as u64;
+                    stat_frames += 1;
+                    stat_bytes += frame_len;
+                    stat_decode_us += dec_us;
+                    stat_max_decode_us = stat_max_decode_us.max(dec_us);
+
                     let (vw, vh) = player.current_video_size();
                     fps_frames += 1;
                     let elapsed = fps_tick.elapsed();
@@ -335,6 +351,21 @@ unsafe fn run_video_render_thread(
                         st.fps = ((fps_frames as f64) / elapsed.as_secs_f64()).round() as u32;
                         fps_frames = 0;
                         fps_tick = Instant::now();
+                    }
+                    if stat_tick.elapsed() >= Duration::from_secs(3) && stat_frames > 0 {
+                        let avg_ms = (stat_decode_us as f64 / stat_frames as f64) / 1000.0;
+                        let max_ms = stat_max_decode_us as f64 / 1000.0;
+                        let avg_kb = (stat_bytes as f64 / stat_frames as f64) / 1024.0;
+                        log::info!(
+                            "Client video telemetry: {}x{} fps={} rtt={}ms decode_avg={:.1}ms decode_max={:.1}ms frame_avg={:.1}KB q_max={}",
+                            vw, vh, st.fps, st.rtt_ms, avg_ms, max_ms, avg_kb, stat_max_q
+                        );
+                        stat_tick = Instant::now();
+                        stat_frames = 0;
+                        stat_bytes = 0;
+                        stat_decode_us = 0;
+                        stat_max_decode_us = 0;
+                        stat_max_q = 0;
                     }
                 }
                 Ok(false) => {}
@@ -371,9 +402,8 @@ async fn run_network_loop(
     let _ = stream.set_nodelay(true);
     {
         let sock_ref = socket2::SockRef::from(&stream);
-        // Keep TCP buffers tight so video bursts never create multi-second bufferbloat.
-        let _ = sock_ref.set_recv_buffer_size(256 * 1024);
-        let _ = sock_ref.set_send_buffer_size(64 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(512 * 1024);
+        let _ = sock_ref.set_send_buffer_size(128 * 1024);
     }
 
     let (mut reader, mut writer) = stream.into_split();

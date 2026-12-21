@@ -316,7 +316,7 @@ private final class MacClientSession {
     private var activeFps: Int = 60
     private let inFlightLock = NSLock()
     private var inFlightVideoFrames = 0
-    private let maxInFlightVideoFrames = 1
+    private let maxInFlightVideoFrames = 3
     private var frameCountWindow = 0
     private var lastFpsTick = DispatchTime.now()
     private var clipboardTimer: DispatchSourceTimer?
@@ -544,12 +544,14 @@ private final class MacClientSession {
     private func startStreaming(fps: Int, bitrateKbps: Int) {
         activeFps = fps
         encoder.configure(fps: fps, bitrateKbps: bitrateKbps)
+        encoder.canStartEncode = { [weak self] in
+            guard let self, !self.closed else { return false }
+            return self.currentInFlightVideo() < self.maxInFlightVideoFrames
+        }
         encoder.onEncodedFrame = { [weak self] encoded in
             guard let self else { return }
             self.queue.async { [weak self] in
                 guard let self, !self.closed else { return }
-                // Never drop an already-encoded P-frame (backpressure is applied BEFORE encoding)
-                // so the H.264 reference frame chain remains 100% intact.
                 self.adjustInFlightVideo(1)
                 let flags: UInt8 = encoded.isKeyframe ? MacProto.videoFlagKeyframe : 0
                 let packet = MacOutgoingMessage.videoFrameTcp(
@@ -564,6 +566,8 @@ private final class MacClientSession {
                     self.adjustInFlightVideo(-1)
                     if err != nil {
                         self.close()
+                    } else {
+                        self.encoder.drainIfReady()
                     }
                 })
                 self.trackFps()
@@ -572,11 +576,7 @@ private final class MacClientSession {
 
         capture.onVideoFrame = { [weak self] pixelBuffer, ptsUs in
             guard let self, !self.closed else { return }
-            // Drop raw frames BEFORE VideoToolbox when the network send queue is busy.
-            if self.currentInFlightVideo() >= self.maxInFlightVideoFrames {
-                return
-            }
-            _ = self.encoder.tryEncode(pixelBuffer: pixelBuffer, ptsUs: ptsUs)
+            self.encoder.submit(pixelBuffer: pixelBuffer, ptsUs: ptsUs)
         }
         capture.onAudioChunk = { [weak self] chunk in
             guard let self else { return }
