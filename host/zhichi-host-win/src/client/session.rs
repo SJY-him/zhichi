@@ -363,9 +363,10 @@ unsafe fn run_video_render_thread(
                         let max_ms = stat_max_decode_us as f64 / 1000.0;
                         let avg_kb = (stat_bytes as f64 / stat_frames as f64) / 1024.0;
                         log::info!(
-                            "Client video telemetry: {}x{} fps={} rtt={}ms decode_avg={:.1}ms decode_max={:.1}ms frame_avg={:.1}KB q_max={} zc={} cpu={} sc={}",
+                            "Client video telemetry: {}x{} fps={} rtt={}ms decode_avg={:.1}ms decode_max={:.1}ms frame_avg={:.1}KB q_max={} zc={} cpu={} sc={} in={} out={} pts_lag={}ms",
                             vw, vh, st.fps, st.rtt_ms, avg_ms, max_ms, avg_kb, stat_max_q,
-                            player.zero_copy_frames, player.cpu_upload_frames, player.stream_changes
+                            player.zero_copy_frames, player.cpu_upload_frames, player.stream_changes,
+                            player.frames_in, player.frames_out, player.last_pts_lag_ms
                         );
                         stat_tick = Instant::now();
                         stat_frames = 0;

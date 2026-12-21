@@ -6,6 +6,7 @@ use std::ptr;
 use std::slice;
 use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -104,6 +105,10 @@ pub struct D3D11VideoPlayer {
     pub zero_copy_frames: u64,
     pub cpu_upload_frames: u64,
     pub stream_changes: u64,
+    pub frames_in: u64,
+    pub frames_out: u64,
+    pub last_pts_lag_ms: i64,
+    last_in_pts_us: u64,
 }
 
 unsafe fn pick_best_gpu_adapter() -> Option<(IDXGIAdapter1, String)> {
@@ -237,6 +242,10 @@ impl D3D11VideoPlayer {
             zero_copy_frames: 0,
             cpu_upload_frames: 0,
             stream_changes: 0,
+            frames_in: 0,
+            frames_out: 0,
+            last_pts_lag_ms: 0,
+            last_in_pts_us: 0,
         };
         player.clear_black();
         Ok(player)
@@ -263,7 +272,25 @@ impl D3D11VideoPlayer {
     ) -> Result<(IMFTransform, Option<IMFDXGIDeviceManager>, Nv12Layout, MFT_OUTPUT_STREAM_INFO)>
     {
         const CLSID_MSH264_DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+        const CODECAPI_AV_LOW_LATENCY_MODE: GUID =
+            GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+        const CODECAPI_AV_DEC_VIDEO_FAST_DECODE_MODE: GUID =
+            GUID::from_u128(0x6b529f7d_d3b1_49c6_a999_9ec6911bedbf);
+        const CODECAPI_AV_DEC_NUM_WORKER_THREADS: GUID =
+            GUID::from_u128(0x9561c3e8_ea9e_4435_9b1e_a93e691894d8);
+
         let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264_DECODER, None, CLSCTX_INPROC_SERVER)?;
+        if let Ok(attrs) = mft.GetAttributes() {
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+        }
+        if let Ok(api) = mft.cast::<ICodecAPI>() {
+            let v1 = VARIANT::from(1u32);
+            let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v1);
+            let _ = api.SetValue(&CODECAPI_AV_DEC_VIDEO_FAST_DECODE_MODE, &v1);
+            let _ = api.SetValue(&CODECAPI_AV_DEC_NUM_WORKER_THREADS, &v1);
+        }
+
         let mut manager = None;
         if let Some(dev) = device {
             if mft
@@ -284,6 +311,7 @@ impl D3D11VideoPlayer {
         }
         if let Ok(attrs) = mft.GetAttributes() {
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
         }
         let input = MFCreateMediaType()?;
         input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -294,6 +322,11 @@ impl D3D11VideoPlayer {
         mft.SetInputType(0, &input, 0)?;
 
         let (layout, out_info) = Self::select_nv12_output(&mft)?;
+        if let Ok(api) = mft.cast::<ICodecAPI>() {
+            let v1 = VARIANT::from(1u32);
+            let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v1);
+            let _ = api.SetValue(&CODECAPI_AV_DEC_NUM_WORKER_THREADS, &v1);
+        }
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         Ok((mft, manager, layout, out_info))
@@ -385,6 +418,8 @@ impl D3D11VideoPlayer {
             self.drain_and_render(false)?;
             self.mft.ProcessInput(0, &sample, 0)?;
         }
+        self.frames_in += 1;
+        self.last_in_pts_us = pts_us;
         self.drain_and_render(present)
     }
 
@@ -422,6 +457,12 @@ impl D3D11VideoPlayer {
                 continue;
             }
             let Some(sample) = sample else { continue };
+            self.frames_out += 1;
+            if let Ok(out_pts_100ns) = sample.GetSampleTime() {
+                let out_pts_us = (out_pts_100ns / 10).max(0) as u64;
+                self.last_pts_lag_ms =
+                    (self.last_in_pts_us as i64 - out_pts_us as i64) / 1000;
+            }
             if !present {
                 // Frame decoded to keep H.264 reference chain intact; skip GPU blit/present
                 // because newer frames are already waiting in the queue.
@@ -716,6 +757,200 @@ impl Drop for D3D11VideoPlayer {
             if self.dxgi_manager.is_some() {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    #[test]
+    fn probe_mft_internal_buffering_on_local_gpu() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+
+            let mut dev = None;
+            if let Some((adapter, name)) = pick_best_gpu_adapter() {
+                eprintln!("Probe GPU: {name}");
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            let dev = dev.unwrap();
+            let _ = dev.cast::<ID3D11Multithread>().unwrap().SetMultithreadProtected(true);
+
+            // Encode 10 2560x1600 H.264 frames with MF software/HW H.264 encoder (or nvenc)
+            const CLSID_H264_ENC: GUID = GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
+            let enc: IMFTransform = CoCreateInstance(&CLSID_H264_ENC, None, CLSCTX_INPROC_SERVER).unwrap();
+            if let Ok(a) = enc.GetAttributes() { let _ = a.SetUINT32(&MF_LOW_LATENCY, 1); }
+            let (w, h) = (1920u64, 1080u64);
+            let out_mt = MFCreateMediaType().unwrap();
+            out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).unwrap();
+            out_mt.SetUINT64(&MF_MT_FRAME_SIZE, (w << 32) | h).unwrap();
+            out_mt.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1).unwrap();
+            out_mt.SetUINT32(&MF_MT_AVG_BITRATE, 10_000_000).unwrap();
+            out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).unwrap();
+            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, 66).unwrap(); // Baseline
+            enc.SetOutputType(0, &out_mt, 0).unwrap();
+            let in_mt = MFCreateMediaType().unwrap();
+            in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap();
+            in_mt.SetUINT64(&MF_MT_FRAME_SIZE, (w << 32) | h).unwrap();
+            in_mt.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1).unwrap();
+            in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).unwrap();
+            enc.SetInputType(0, &in_mt, 0).unwrap();
+            let enc_out_info = enc.GetOutputStreamInfo(0).unwrap();
+            enc.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).unwrap();
+            enc.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).unwrap();
+
+            let mut packets: Vec<(Vec<u8>, u64, bool)> = Vec::new();
+            let nv12_len = (w * h * 3 / 2) as u32;
+            for i in 0..12u64 {
+                let s = MFCreateSample().unwrap();
+                let b = MFCreateMemoryBuffer(nv12_len).unwrap();
+                let mut p = ptr::null_mut();
+                b.Lock(&mut p, None, None).unwrap();
+                ptr::write_bytes(p, 30 + (i * 15) as u8, (w * h) as usize);
+                ptr::write_bytes(p.add((w * h) as usize), 128, (w * h / 2) as usize);
+                b.Unlock().unwrap();
+                b.SetCurrentLength(nv12_len).unwrap();
+                s.AddBuffer(&b).unwrap();
+                s.SetSampleTime((i * 16_666 * 10) as i64).unwrap();
+                s.SetSampleDuration(166_667).unwrap();
+                enc.ProcessInput(0, &s, 0).unwrap();
+                loop {
+                    let mut ob = MFT_OUTPUT_DATA_BUFFER::default();
+                    if enc_out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                        let os = MFCreateSample().unwrap();
+                        let obuf = MFCreateMemoryBuffer(enc_out_info.cbSize.max(2 * 1024 * 1024)).unwrap();
+                        os.AddBuffer(&obuf).unwrap();
+                        ob.pSample = ManuallyDrop::new(Some(os));
+                    }
+                    let res = enc.ProcessOutput(0, slice::from_mut(&mut ob), &mut 0);
+                    let os = ManuallyDrop::take(&mut ob.pSample);
+                    drop(ManuallyDrop::take(&mut ob.pEvents));
+                    match res {
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(e) => { eprintln!("enc loop err: {e:?}"); break; }
+                        Ok(_) => {}
+                    }
+                    if let Some(os) = os {
+                        let buf = os.GetBufferByIndex(0).unwrap();
+                        let (mut bp, mut blen) = (ptr::null_mut(), 0);
+                        buf.Lock(&mut bp, None, Some(&mut blen)).unwrap();
+                        let v = slice::from_raw_parts(bp, blen as usize).to_vec();
+                        buf.Unlock().unwrap();
+                        let kf = os.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                        let pts = (os.GetSampleTime().unwrap_or(0) / 10) as u64;
+                        packets.push((v, pts, kf));
+                    }
+                }
+            }
+            let _ = enc.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            loop {
+                let mut ob = MFT_OUTPUT_DATA_BUFFER::default();
+                if enc_out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                    let os = MFCreateSample().unwrap();
+                    let obuf = MFCreateMemoryBuffer(enc_out_info.cbSize.max(2 * 1024 * 1024)).unwrap();
+                    os.AddBuffer(&obuf).unwrap();
+                    ob.pSample = ManuallyDrop::new(Some(os));
+                }
+                let res = enc.ProcessOutput(0, slice::from_mut(&mut ob), &mut 0);
+                let os = ManuallyDrop::take(&mut ob.pSample);
+                drop(ManuallyDrop::take(&mut ob.pEvents));
+                match res {
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(e) => { eprintln!("enc out err: {e:?}"); break; }
+                    Ok(_) => {}
+                }
+                if let Some(os) = os {
+                    let buf = os.GetBufferByIndex(0).unwrap();
+                    let (mut bp, mut blen) = (ptr::null_mut(), 0);
+                    buf.Lock(&mut bp, None, Some(&mut blen)).unwrap();
+                    let v = slice::from_raw_parts(bp, blen as usize).to_vec();
+                    buf.Unlock().unwrap();
+                    let kf = os.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                    let pts = (os.GetSampleTime().unwrap_or(0) / 10) as u64;
+                    packets.push((v, pts, kf));
+                }
+            }
+            eprintln!("Encoded {} packets", packets.len());
+            assert!(!packets.is_empty());
+
+            let (mft, _mgr, mut layout, mut info) =
+                D3D11VideoPlayer::configure_mft(Some(&dev), 1920, 1080).unwrap();
+            let mut total_out = 0usize;
+            for (idx, (data, pts, kf)) in packets.iter().enumerate() {
+                let s = MFCreateSample().unwrap();
+                let b = MFCreateMemoryBuffer(data.len() as u32).unwrap();
+                let mut p = ptr::null_mut();
+                b.Lock(&mut p, None, None).unwrap();
+                ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                b.Unlock().unwrap();
+                b.SetCurrentLength(data.len() as u32).unwrap();
+                s.AddBuffer(&b).unwrap();
+                s.SetSampleTime((*pts as i64) * 10).unwrap();
+                s.SetSampleDuration(166_667).unwrap();
+                if *kf { let _ = s.SetUINT32(&MFSampleExtension_CleanPoint, 1); }
+                mft.ProcessInput(0, &s, 0).unwrap();
+                let mut got = 0;
+                loop {
+                    let mut ob = MFT_OUTPUT_DATA_BUFFER::default();
+                    if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                        let os = MFCreateSample().unwrap();
+                        let obuf = MFCreateAlignedMemoryBuffer(
+                            info.cbSize.max((layout.stride * layout.rows * 3 / 2) as u32),
+                            info.cbAlignment.saturating_sub(1),
+                        ).unwrap();
+                        os.AddBuffer(&obuf).unwrap();
+                        ob.pSample = ManuallyDrop::new(Some(os));
+                    }
+                    let res = mft.ProcessOutput(0, slice::from_mut(&mut ob), &mut 0);
+                    let os = ManuallyDrop::take(&mut ob.pSample);
+                    drop(ManuallyDrop::take(&mut ob.pEvents));
+                    match res {
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            let (l, i) = D3D11VideoPlayer::select_nv12_output(&mft).unwrap();
+                            layout = l;
+                            info = i;
+                            continue;
+                        }
+                        Err(e) => panic!("ProcessOutput err: {e}"),
+                        Ok(_) => {
+                            if let Some(os) = os {
+                                let out_pts = os.GetSampleTime().unwrap_or(0) / 10;
+                                got += 1;
+                                total_out += 1;
+                                eprintln!("  in#{idx} (pts={pts} kf={kf}) -> out#{total_out} (out_pts={out_pts}) buffered={}", (idx + 1) - total_out);
+                            }
+                        }
+                    }
+                }
+                if got == 0 {
+                    eprintln!("  in#{idx} (pts={pts} kf={kf}) -> NO OUTPUT YET, buffered={}", (idx + 1) - total_out);
+                }
+            }
+            assert_eq!(total_out, packets.len(), "decoder should not hold buffered frames");
+            drop(mft);
+            drop(_mgr);
+            drop(enc);
+            drop(dev);
+            let _ = MFShutdown();
+            CoUninitialize();
         }
     }
 }
