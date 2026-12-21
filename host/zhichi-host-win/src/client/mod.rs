@@ -36,7 +36,7 @@ fn default_fps() -> u8 {
     60
 }
 fn default_bitrate_kbps() -> u32 {
-    20_000
+    35_000
 }
 fn default_true() -> bool {
     true

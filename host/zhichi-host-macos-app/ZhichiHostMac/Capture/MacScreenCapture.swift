@@ -1,3 +1,4 @@
+import AppKit
 import AudioToolbox
 import CoreGraphics
 import CoreMedia
@@ -35,8 +36,13 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let displayId = CGMainDisplayID()
         let bounds = CGDisplayBounds(displayId)
         let mode = CGDisplayCopyDisplayMode(displayId)
-        let rawW = max(Int(mode?.pixelWidth ?? Int(bounds.width)), Int(bounds.width))
-        let rawH = max(Int(mode?.pixelHeight ?? Int(bounds.height)), Int(bounds.height))
+        let backingScale = NSScreen.screens
+            .first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayId })?
+            .backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        let scaledW = Int((bounds.width * backingScale).rounded())
+        let scaledH = Int((bounds.height * backingScale).rounded())
+        let rawW = max(Int(mode?.pixelWidth ?? 0), scaledW, Int(bounds.width))
+        let rawH = max(Int(mode?.pixelHeight ?? 0), scaledH, Int(bounds.height))
         return clampEvenSize(width: rawW, height: rawH)
     }
 
@@ -76,7 +82,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = Int(targetW)
         config.height = Int(targetH)
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.itur_709
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(120, fps))))
         config.queueDepth = 3
@@ -100,7 +106,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = Int(captureWidth)
         config.height = Int(captureHeight)
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.itur_709
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
         config.queueDepth = 3
