@@ -48,5 +48,6 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: ApplicationServices.framework
       - sdk: Network.framework
+      - sdk: IOKit.framework
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework

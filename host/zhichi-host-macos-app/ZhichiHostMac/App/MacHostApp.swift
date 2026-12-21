@@ -311,6 +311,16 @@ private struct MacHostMenuView: View {
 
     private var permissionCard: some View {
         VStack(spacing: 6) {
+            HStack {
+                Text("防休眠保活")
+                    .font(.system(size: 12))
+                Spacer()
+                Toggle("", isOn: $server.keepAliveEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+            Divider()
             permissionRow(
                 title: "屏幕录制",
                 granted: server.screenPermissionGranted,

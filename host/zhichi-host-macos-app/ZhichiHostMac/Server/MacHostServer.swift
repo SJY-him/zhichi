@@ -46,9 +46,16 @@ final class MacHostServer: ObservableObject {
     @Published var virtualDisplayCustomH: Int {
         didSet { UserDefaults.standard.set(virtualDisplayCustomH, forKey: "zhichi.mac.vdisp.customH") }
     }
+    @Published var keepAliveEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(keepAliveEnabled, forKey: "zhichi.mac.keepAlive")
+            keepAlive.setEnabled(keepAliveEnabled)
+        }
+    }
 
     private let netQueue = DispatchQueue(label: "com.zhichi.mac.server", qos: .userInteractive)
     private let virtualDisplay = MacVirtualDisplayManager()
+    private let keepAlive = MacKeepAlive()
     private var listener: NWListener?
     private var activeSession: MacClientSession?
     private var statusTimer: Timer?
@@ -73,7 +80,21 @@ final class MacHostServer: ObservableObject {
         let savedCH = UserDefaults.standard.integer(forKey: "zhichi.mac.vdisp.customH")
         self.virtualDisplayCustomW = savedCW >= 1280 ? savedCW : 2560
         self.virtualDisplayCustomH = savedCH >= 720 ? savedCH : 1600
+        if UserDefaults.standard.object(forKey: "zhichi.mac.keepAlive") != nil {
+            self.keepAliveEnabled = UserDefaults.standard.bool(forKey: "zhichi.mac.keepAlive")
+        } else {
+            self.keepAliveEnabled = true
+        }
 
+        keepAlive.setEnabled(keepAliveEnabled)
+        keepAlive.onSystemWake = { [weak self] in
+            guard let self else { return }
+            self.applyVirtualDisplay(reconfigureActiveSession: false)
+            if !self.listening {
+                self.restart()
+            }
+            self.refreshEnvironment()
+        }
         applyVirtualDisplay(reconfigureActiveSession: false)
         refreshEnvironment()
         start()
@@ -86,6 +107,7 @@ final class MacHostServer: ObservableObject {
     deinit {
         statusTimer?.invalidate()
         stop()
+        keepAlive.disable()
         virtualDisplay.disable()
     }
 
@@ -218,6 +240,8 @@ final class MacHostServer: ObservableObject {
     }
 
     private func acceptConnection(_ connection: NWConnection) {
+        // Wake display / WindowServer immediately if dimmed or idle.
+        keepAlive.wakeDisplayForSession()
         // Exclusive single-session preemption: close any prior session cleanly.
         activeSession?.close()
         activeSession = nil
