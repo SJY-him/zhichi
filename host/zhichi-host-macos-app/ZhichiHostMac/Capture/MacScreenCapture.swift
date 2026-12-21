@@ -86,7 +86,10 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             throw NSError(domain: "ZhichiHostMac", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到可用显示器"])
         }
 
-        let (targetW, targetH) = Self.captureSize(for: display.displayID, preferred: preferredPixelSize)
+        // Only apply virtual display preferredPixelSize if SCStream actually matched that display;
+        // otherwise use the fallback display's own native aspect ratio so click coordinates never skew.
+        let effectivePreferred = (targetDisplayID != nil && display.displayID == targetDisplayID) ? preferredPixelSize : nil
+        let (targetW, targetH) = Self.captureSize(for: display.displayID, preferred: effectivePreferred)
         self.captureWidth = targetW
         self.captureHeight = targetH
         self.startTimeNs = DispatchTime.now().uptimeNanoseconds

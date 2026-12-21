@@ -141,8 +141,6 @@ final class MacVideoEncoder {
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.85))
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 24))
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -155,7 +153,8 @@ final class MacVideoEncoder {
         guard let session else { return }
         let bps = bitrateKbps * 1000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
-        let byteLimit = max(500_000, bps / 2) // allow 4x peak burst so text & keyframes stay crisp
+        // Cap burst to 1.5x target bitrate so HiDPI frames never cause TCP bufferbloat.
+        let byteLimit = max(250_000, Int(Double(bps) / 8.0 * 1.5))
         let limits: [NSNumber] = [NSNumber(value: byteLimit), NSNumber(value: 1.0)]
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))

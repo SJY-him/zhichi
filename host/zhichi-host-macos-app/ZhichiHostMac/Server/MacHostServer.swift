@@ -316,7 +316,7 @@ private final class MacClientSession {
     private var activeFps: Int = 60
     private let inFlightLock = NSLock()
     private var inFlightVideoFrames = 0
-    private let maxInFlightVideoFrames = 2
+    private let maxInFlightVideoFrames = 1
     private var frameCountWindow = 0
     private var lastFpsTick = DispatchTime.now()
     private var clipboardTimer: DispatchSourceTimer?

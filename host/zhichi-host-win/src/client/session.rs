@@ -100,7 +100,7 @@ impl VideoQueue {
             return false;
         }
 
-        if guard.frames.len() >= 16 {
+        if guard.frames.len() >= 4 {
             guard.frames.clear();
             guard.waiting_keyframe = true;
             return true;
@@ -371,8 +371,9 @@ async fn run_network_loop(
     let _ = stream.set_nodelay(true);
     {
         let sock_ref = socket2::SockRef::from(&stream);
-        let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
-        let _ = sock_ref.set_send_buffer_size(512 * 1024);
+        // Keep TCP buffers tight so video bursts never create multi-second bufferbloat.
+        let _ = sock_ref.set_recv_buffer_size(256 * 1024);
+        let _ = sock_ref.set_send_buffer_size(64 * 1024);
     }
 
     let (mut reader, mut writer) = stream.into_split();

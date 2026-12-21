@@ -23,6 +23,7 @@ use zhichi_proto::{ControlMessage, HostOs, MouseButtonKind};
 
 const VIEWER_CLASS: PCWSTR = w!("ZhichiRemoteViewerClass");
 const TIMER_STATUS: usize = 1;
+const TIMER_MOUSE_FLUSH: usize = 2;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
 
 static REGISTER_VIEWER_CLASS: Once = Once::new();
@@ -42,6 +43,7 @@ struct ViewerState {
     hook: Option<HHOOK>,
     hide_local_cursor: bool,
     last_sent_mouse: Option<(i32, i32)>,
+    pending_mouse: Option<(i32, i32)>,
     last_mouse_send: Instant,
 }
 
@@ -123,16 +125,26 @@ impl ViewerState {
 
     fn send_mouse_move(&mut self, rx: i32, ry: i32, force: bool) {
         if self.last_sent_mouse == Some((rx, ry)) {
+            self.pending_mouse = None;
             return;
         }
         let now = Instant::now();
         if !force && now.duration_since(self.last_mouse_send) < Duration::from_millis(8) {
+            // Retain the final micro-adjustment so a 10ms timer flushes it even when hand stops.
+            self.pending_mouse = Some((rx, ry));
             return;
         }
+        self.pending_mouse = None;
         self.last_sent_mouse = Some((rx, ry));
         self.last_mouse_send = now;
         if let Some(session) = &self.session {
             session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
+        }
+    }
+
+    fn flush_pending_mouse(&mut self) {
+        if let Some((rx, ry)) = self.pending_mouse.take() {
+            self.send_mouse_move(rx, ry, true);
         }
     }
 
@@ -294,6 +306,7 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
             hook,
             hide_local_cursor: true,
             last_sent_mouse: None,
+            pending_mouse: None,
             last_mouse_send: Instant::now() - Duration::from_secs(1),
         });
         let raw_ptr = Box::into_raw(state);
@@ -302,6 +315,7 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
         INTERCEPT_WIN_KEY.store(true, Ordering::Relaxed);
 
         let _ = SetTimer(Some(hwnd), TIMER_STATUS, 350, None);
+        let _ = SetTimer(Some(hwnd), TIMER_MOUSE_FLUSH, 10, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         (*raw_ptr).update_title();
@@ -370,6 +384,10 @@ unsafe extern "system" fn viewer_wnd_proc(
                     session.notify_resize(w, h);
                 }
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_MOUSE_FLUSH => {
+            state.flush_pending_mouse();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_STATUS => {
@@ -583,6 +601,7 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_STATUS);
+            let _ = KillTimer(Some(hwnd), TIMER_MOUSE_FLUSH);
             INTERCEPT_WIN_KEY.store(false, Ordering::Relaxed);
             if ACTIVE_VIEWER_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
                 ACTIVE_VIEWER_HWND.store(0, Ordering::Relaxed);

@@ -99,7 +99,6 @@ pub struct D3D11VideoPlayer {
     layout: Nv12Layout,
     out_info: MFT_OUTPUT_STREAM_INFO,
     got_first_keyframe: bool,
-    sharpen_enabled: bool,
 }
 
 impl D3D11VideoPlayer {
@@ -178,7 +177,6 @@ impl D3D11VideoPlayer {
             layout,
             out_info,
             got_first_keyframe: false,
-            sharpen_enabled: true,
         };
         player.clear_black();
         Ok(player)
@@ -505,12 +503,12 @@ impl D3D11VideoPlayer {
             },
             OutputWidth: self.back_buffer_w,
             OutputHeight: self.back_buffer_h,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let vp_enum = self.video_device.CreateVideoProcessorEnumerator(&desc)?;
         let vp = self.video_device.CreateVideoProcessor(&vp_enum, 0)?;
 
-        // BT.709 Full-Range (0-255) matching macOS ScreenCaptureKit FullRange NV12
+        // BT.709 Full-Range (0-255) matching macOS ScreenCaptureKit FullRange NV12 (zero GPU overhead)
         let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
             _bitfield: (1u32 << 2) | (2u32 << 4),
         };
@@ -521,29 +519,6 @@ impl D3D11VideoPlayer {
         self.video_context.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
         self.video_context
             .VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
-
-        // Apply subtle hardware edge enhancement when supported by GPU for crisp desktop text.
-        if self.sharpen_enabled {
-            let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
-            if vp_enum.GetVideoProcessorCaps(&mut caps).is_ok()
-                && (caps.FilterCaps & D3D11_VIDEO_PROCESSOR_FILTER_CAPS_EDGE_ENHANCEMENT.0 as u32)
-                    != 0
-            {
-                if let Ok(range) = vp_enum
-                    .GetVideoProcessorFilterRange(D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT)
-                {
-                    let span = (range.Maximum - range.Default).max(0);
-                    let level = range.Default + (span / 3).max(1).min(span);
-                    self.video_context.VideoProcessorSetStreamFilter(
-                        &vp,
-                        0,
-                        D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT,
-                        true,
-                        level,
-                    );
-                }
-            }
-        }
         self.video_context.VideoProcessorSetOutputBackgroundColor(
             &vp,
             false,
