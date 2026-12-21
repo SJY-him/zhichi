@@ -1,0 +1,648 @@
+use crate::client::input::ViewportRect;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use bytes::Bytes;
+use std::mem::{size_of, ManuallyDrop};
+use std::ptr;
+use std::slice;
+use windows::core::{Interface, GUID};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_DESC, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory, IDXGISwapChain, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+#[derive(Clone, Copy, Debug)]
+struct Nv12Layout {
+    stride: usize,
+    rows: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Nv12Layout {
+    fn packed(width: usize, height: usize) -> Self {
+        Self {
+            stride: width,
+            rows: height,
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    unsafe fn from_type(mt: &IMFMediaType) -> Result<Self> {
+        let size = mt.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+        ensure!((2..=8192).contains(&w) && (2..=8192).contains(&h), "invalid NV12 size");
+        let mut layout = Self::packed(w, h);
+        layout.stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w as u32) as usize;
+        for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+            let mut area = MFVideoArea::default();
+            let bytes =
+                slice::from_raw_parts_mut(ptr::addr_of_mut!(area).cast(), size_of::<MFVideoArea>());
+            if mt.GetBlob(&key, bytes, None).is_ok() {
+                let (x, y) = (area.OffsetX.value as i32, area.OffsetY.value as i32);
+                let (cw, ch) = (area.Area.cx, area.Area.cy);
+                if x >= 0
+                    && y >= 0
+                    && cw >= 2
+                    && ch >= 2
+                    && cw <= w as i32 - x
+                    && ch <= h as i32 - y
+                {
+                    layout.x = x as usize & !1;
+                    layout.y = y as usize & !1;
+                    layout.width = cw as usize & !1;
+                    layout.height = ch as usize & !1;
+                    break;
+                }
+            }
+        }
+        Ok(layout)
+    }
+}
+
+/// Hardware H.264 decoder (Media Foundation + DXVA) paired with a zero-copy
+/// D3D11 VideoProcessor NV12 -> BGRA renderer presenting directly to an HWND.
+pub struct D3D11VideoPlayer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    swap_chain: IDXGISwapChain,
+    back_buffer_w: u32,
+    back_buffer_h: u32,
+
+    vp_enum: Option<ID3D11VideoProcessorEnumerator>,
+    vp: Option<ID3D11VideoProcessor>,
+    vp_src_w: u32,
+    vp_src_h: u32,
+    vp_dst_w: u32,
+    vp_dst_h: u32,
+
+    upload_tex: Option<ID3D11Texture2D>,
+    upload_w: u32,
+    upload_h: u32,
+
+    mft: IMFTransform,
+    dxgi_manager: Option<IMFDXGIDeviceManager>,
+    layout: Nv12Layout,
+    out_info: MFT_OUTPUT_STREAM_INFO,
+    got_first_keyframe: bool,
+}
+
+impl D3D11VideoPlayer {
+    pub unsafe fn new(hwnd: HWND, init_w: u32, init_h: u32, win_w: u32, win_h: u32) -> Result<Self> {
+        let mut device = None;
+        let mut context = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .context("D3D11CreateDevice")?;
+        let device = device.context("missing ID3D11Device")?;
+        let context = context.context("missing ID3D11DeviceContext")?;
+        let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+
+        let video_device: ID3D11VideoDevice = device.cast().context("ID3D11VideoDevice")?;
+        let video_context: ID3D11VideoContext = context.cast().context("ID3D11VideoContext")?;
+
+        let dxgi_device: IDXGIDevice = device.cast()?;
+        let adapter = dxgi_device.GetAdapter()?;
+        let factory: IDXGIFactory = adapter.GetParent()?;
+
+        let bw = win_w.max(2);
+        let bh = win_h.max(2);
+        let desc = DXGI_SWAP_CHAIN_DESC {
+            BufferDesc: DXGI_MODE_DESC {
+                Width: bw,
+                Height: bh,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ..Default::default()
+            },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            OutputWindow: hwnd,
+            Windowed: true.into(),
+            SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+            Flags: 0,
+        };
+        let mut swap_chain = None;
+        factory.CreateSwapChain(&device, &desc, &mut swap_chain).ok()?;
+        let swap_chain = swap_chain.context("CreateSwapChain")?;
+
+        let (mft, dxgi_manager, layout, out_info) =
+            Self::create_decoder(&device, init_w.max(640) as usize, init_h.max(480) as usize)?;
+
+        let player = Self {
+            device,
+            context,
+            video_device,
+            video_context,
+            swap_chain,
+            back_buffer_w: bw,
+            back_buffer_h: bh,
+            vp_enum: None,
+            vp: None,
+            vp_src_w: 0,
+            vp_src_h: 0,
+            vp_dst_w: 0,
+            vp_dst_h: 0,
+            upload_tex: None,
+            upload_w: 0,
+            upload_h: 0,
+            mft,
+            dxgi_manager,
+            layout,
+            out_info,
+            got_first_keyframe: false,
+        };
+        player.clear_black();
+        Ok(player)
+    }
+
+    unsafe fn create_decoder(
+        device: &ID3D11Device,
+        width: usize,
+        height: usize,
+    ) -> Result<(IMFTransform, Option<IMFDXGIDeviceManager>, Nv12Layout, MFT_OUTPUT_STREAM_INFO)>
+    {
+        if let Ok(hw) = Self::configure_mft(Some(device), width, height) {
+            log::info!("Client H.264 decoder initialized (DXVA hardware zero-copy)");
+            return Ok(hw);
+        }
+        log::warn!("Client DXVA unavailable, falling back to system-memory H.264 MFT");
+        Self::configure_mft(None, width, height)
+    }
+
+    unsafe fn configure_mft(
+        device: Option<&ID3D11Device>,
+        width: usize,
+        height: usize,
+    ) -> Result<(IMFTransform, Option<IMFDXGIDeviceManager>, Nv12Layout, MFT_OUTPUT_STREAM_INFO)>
+    {
+        const CLSID_MSH264_DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+        let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264_DECODER, None, CLSCTX_INPROC_SERVER)?;
+        let mut manager = None;
+        if let Some(dev) = device {
+            if mft
+                .GetAttributes()
+                .ok()
+                .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).ok())
+                .unwrap_or(0)
+                != 0
+            {
+                let (mut token, mut mgr) = (0u32, None);
+                MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
+                if let Some(mgr) = mgr {
+                    mgr.ResetDevice(dev, token)?;
+                    mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
+                    manager = Some(mgr);
+                }
+            }
+        }
+        if let Ok(attrs) = mft.GetAttributes() {
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+        }
+        let input = MFCreateMediaType()?;
+        input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        input.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
+        input.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+        input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        mft.SetInputType(0, &input, 0)?;
+
+        let (layout, out_info) = Self::select_nv12_output(&mft)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        Ok((mft, manager, layout, out_info))
+    }
+
+    unsafe fn select_nv12_output(mft: &IMFTransform) -> Result<(Nv12Layout, MFT_OUTPUT_STREAM_INFO)> {
+        for idx in 0..32 {
+            let mt = mft.GetOutputAvailableType(0, idx)?;
+            if mt.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
+                mft.SetOutputType(0, &mt, 0)?;
+                let layout = Nv12Layout::from_type(&mft.GetOutputCurrentType(0)?)?;
+                let info = mft.GetOutputStreamInfo(0)?;
+                return Ok((layout, info));
+            }
+        }
+        bail!("H.264 decoder did not offer NV12 output")
+    }
+
+    pub unsafe fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(2);
+        let h = height.max(2);
+        if w == self.back_buffer_w && h == self.back_buffer_h {
+            return;
+        }
+        self.context.ClearState();
+        self.vp = None;
+        self.vp_enum = None;
+        if self
+            .swap_chain
+            .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0))
+            .is_ok()
+        {
+            self.back_buffer_w = w;
+            self.back_buffer_h = h;
+            self.clear_black();
+        }
+    }
+
+    pub fn current_video_size(&self) -> (u32, u32) {
+        (self.layout.width as u32, self.layout.height as u32)
+    }
+
+    pub unsafe fn clear_black(&self) {
+        if let Ok(back) = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0) {
+            let mut rtv = None;
+            if self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_ok() {
+                if let Some(rtv) = rtv {
+                    self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    let _ = self.swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                }
+            }
+        }
+    }
+
+    pub unsafe fn decode_and_present(
+        &mut self,
+        data: &Bytes,
+        pts_us: u64,
+        is_keyframe: bool,
+    ) -> Result<bool> {
+        if !self.got_first_keyframe {
+            if !is_keyframe {
+                return Ok(false);
+            }
+            self.got_first_keyframe = true;
+        }
+
+        let sample = MFCreateSample()?;
+        let len = data.len() as u32;
+        let input = MFCreateMemoryBuffer(len)?;
+        let mut ptr_bytes = ptr::null_mut();
+        input.Lock(&mut ptr_bytes, None, None)?;
+        ptr::copy_nonoverlapping(data.as_ptr(), ptr_bytes, data.len());
+        input.Unlock()?;
+        input.SetCurrentLength(len)?;
+        sample.AddBuffer(&input)?;
+        sample.SetSampleTime((pts_us as i64).saturating_mul(10))?;
+        sample.SetSampleDuration(166_667)?;
+        if is_keyframe {
+            sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+        }
+
+        if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
+            if e.code() != MF_E_NOTACCEPTING {
+                return Err(e.into());
+            }
+            self.drain_and_render()?;
+            self.mft.ProcessInput(0, &sample, 0)?;
+        }
+        self.drain_and_render()
+    }
+
+    unsafe fn drain_and_render(&mut self) -> Result<bool> {
+        let mut presented = false;
+        loop {
+            let mut output = MFT_OUTPUT_DATA_BUFFER::default();
+            if self.out_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                let sample = MFCreateSample()?;
+                let size = self
+                    .out_info
+                    .cbSize
+                    .max((self.layout.stride * self.layout.rows * 3 / 2) as u32);
+                let buf =
+                    MFCreateAlignedMemoryBuffer(size, self.out_info.cbAlignment.saturating_sub(1))?;
+                sample.AddBuffer(&buf)?;
+                output.pSample = ManuallyDrop::new(Some(sample));
+            }
+            let res = self.mft.ProcessOutput(0, slice::from_mut(&mut output), &mut 0);
+            let sample = ManuallyDrop::take(&mut output.pSample);
+            drop(ManuallyDrop::take(&mut output.pEvents));
+            match res {
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(presented),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let (layout, info) = Self::select_nv12_output(&self.mft)?;
+                    self.layout = layout;
+                    self.out_info = info;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            if output.dwStatus & 0x300 == 0x300 {
+                continue;
+            }
+            let Some(sample) = sample else { continue };
+            let buffer = sample.GetBufferByIndex(0)?;
+
+            if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>() {
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if dxgi_buf
+                    .GetResource(&ID3D11Texture2D::IID, (&mut tex as *mut Option<ID3D11Texture2D>).cast())
+                    .is_ok()
+                {
+                    if let Some(tex) = tex {
+                        let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                        self.render_nv12_texture(&tex, subresource)?;
+                        presented = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Fallback: copy CPU NV12 buffer into staging/dynamic GPU NV12 texture
+            let tex = self.upload_cpu_nv12(&buffer)?;
+            self.render_nv12_texture(&tex, 0)?;
+            presented = true;
+        }
+    }
+
+    unsafe fn upload_cpu_nv12(&mut self, buffer: &IMFMediaBuffer) -> Result<ID3D11Texture2D> {
+        let w = (self.layout.width as u32).max(2) & !1;
+        let h = (self.layout.height as u32).max(2) & !1;
+        if self.upload_tex.is_none() || self.upload_w != w || self.upload_h != h {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            self.upload_tex = tex;
+            self.upload_w = w;
+            self.upload_h = h;
+        }
+        let tex = self.upload_tex.clone().context("upload_tex")?;
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.context.Map(&tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        let copy_res = (|| -> Result<()> {
+            let dst_pitch = mapped.RowPitch as usize;
+            let dst_base = mapped.pData as *mut u8;
+            if let Ok(two) = buffer.cast::<IMF2DBuffer2>() {
+                let (mut first, mut base, mut pitch, mut len) =
+                    (ptr::null_mut(), ptr::null_mut(), 0, 0);
+                two.Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut first,
+                    &mut pitch,
+                    &mut base,
+                    &mut len,
+                )?;
+                let res = if pitch > 0 {
+                    let src_pitch = pitch as usize;
+                    let src_y = first.add(self.layout.y * src_pitch + self.layout.x);
+                    for row in 0..h as usize {
+                        ptr::copy_nonoverlapping(
+                            src_y.add(row * src_pitch),
+                            dst_base.add(row * dst_pitch),
+                            w as usize,
+                        );
+                    }
+                    let src_uv = first.add(
+                        (self.layout.rows + self.layout.y / 2) * src_pitch + self.layout.x,
+                    );
+                    let dst_uv = dst_base.add(h as usize * dst_pitch);
+                    for row in 0..(h as usize / 2) {
+                        ptr::copy_nonoverlapping(
+                            src_uv.add(row * src_pitch),
+                            dst_uv.add(row * dst_pitch),
+                            w as usize,
+                        );
+                    }
+                    Ok(())
+                } else {
+                    Err(anyhow!("negative NV12 pitch"))
+                };
+                two.Unlock2D()?;
+                res
+            } else {
+                let (mut bytes, mut _len) = (ptr::null_mut(), 0);
+                buffer.Lock(&mut bytes, None, Some(&mut _len))?;
+                let src_pitch = self.layout.stride;
+                let src_y = bytes.add(self.layout.y * src_pitch + self.layout.x);
+                for row in 0..h as usize {
+                    ptr::copy_nonoverlapping(
+                        src_y.add(row * src_pitch),
+                        dst_base.add(row * dst_pitch),
+                        w as usize,
+                    );
+                }
+                let src_uv = bytes
+                    .add((self.layout.rows + self.layout.y / 2) * src_pitch + self.layout.x);
+                let dst_uv = dst_base.add(h as usize * dst_pitch);
+                for row in 0..(h as usize / 2) {
+                    ptr::copy_nonoverlapping(
+                        src_uv.add(row * src_pitch),
+                        dst_uv.add(row * dst_pitch),
+                        w as usize,
+                    );
+                }
+                buffer.Unlock()?;
+                Ok(())
+            }
+        })();
+        self.context.Unmap(&tex, 0);
+        copy_res?;
+        Ok(tex)
+    }
+
+    unsafe fn ensure_video_processor(&mut self, src_w: u32, src_h: u32) -> Result<()> {
+        if self.vp.is_some()
+            && self.vp_src_w == src_w
+            && self.vp_src_h == src_h
+            && self.vp_dst_w == self.back_buffer_w
+            && self.vp_dst_h == self.back_buffer_h
+        {
+            return Ok(());
+        }
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: src_w,
+            InputHeight: src_h,
+            OutputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: self.back_buffer_w,
+            OutputHeight: self.back_buffer_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let vp_enum = self.video_device.CreateVideoProcessorEnumerator(&desc)?;
+        let vp = self.video_device.CreateVideoProcessor(&vp_enum, 0)?;
+
+        // BT.709 color space matching macOS VideoToolbox output
+        let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: (0u32) | (1u32 << 2), // YCbCr_Matrix = 1 (BT.709), nominal range 16-235
+        };
+        let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 0u32, // Full-range RGB
+        };
+        self.video_context.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
+        self.video_context.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
+        self.video_context.VideoProcessorSetOutputBackgroundColor(
+            &vp,
+            false,
+            &D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            },
+        );
+
+        self.vp_enum = Some(vp_enum);
+        self.vp = Some(vp);
+        self.vp_src_w = src_w;
+        self.vp_src_h = src_h;
+        self.vp_dst_w = self.back_buffer_w;
+        self.vp_dst_h = self.back_buffer_h;
+        Ok(())
+    }
+
+    unsafe fn render_nv12_texture(&mut self, tex: &ID3D11Texture2D, subresource: u32) -> Result<()> {
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut tex_desc);
+        let src_w = self.layout.width.min(tex_desc.Width as usize) as u32;
+        let src_h = self.layout.height.min(tex_desc.Height as usize) as u32;
+        self.ensure_video_processor(tex_desc.Width, tex_desc.Height)?;
+
+        let vp_enum = self.vp_enum.as_ref().context("vp_enum")?;
+        let vp = self.vp.as_ref().context("vp")?;
+
+        let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view = None;
+        self.video_device.CreateVideoProcessorOutputView(
+            &back_buffer,
+            vp_enum,
+            &out_view_desc,
+            Some(&mut out_view),
+        )?;
+        let out_view = out_view.context("output view")?;
+
+        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: subresource,
+                },
+            },
+        };
+        let mut in_view = None;
+        self.video_device.CreateVideoProcessorInputView(
+            tex,
+            vp_enum,
+            &in_view_desc,
+            Some(&mut in_view),
+        )?;
+        let in_view = in_view.context("input view")?;
+
+        let src_rect = RECT {
+            left: self.layout.x as i32,
+            top: self.layout.y as i32,
+            right: (self.layout.x as u32 + src_w) as i32,
+            bottom: (self.layout.y as u32 + src_h) as i32,
+        };
+        let fit = ViewportRect::fit(
+            self.back_buffer_w as i32,
+            self.back_buffer_h as i32,
+            src_w,
+            src_h,
+        );
+        let dst_rect = RECT {
+            left: fit.left,
+            top: fit.top,
+            right: fit.left + fit.width,
+            bottom: fit.top + fit.height,
+        };
+        let target_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.back_buffer_w as i32,
+            bottom: self.back_buffer_h as i32,
+        };
+
+        self.video_context
+            .VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rect));
+        self.video_context
+            .VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rect));
+        self.video_context
+            .VideoProcessorSetOutputTargetRect(vp, true, Some(&target_rect));
+
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        };
+        let blt_res = self
+            .video_context
+            .VideoProcessorBlt(vp, &out_view, 0, slice::from_ref(&stream));
+        drop(ManuallyDrop::take(&mut stream.pInputSurface));
+        blt_res?;
+        let _ = self
+            .swap_chain
+            .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+        Ok(())
+    }
+}
+
+impl Drop for D3D11VideoPlayer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if self.dxgi_manager.is_some() {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+        }
+    }
+}

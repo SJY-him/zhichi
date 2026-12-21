@@ -1,0 +1,369 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// Injects remote mouse, wheel, keyboard, and clipboard events into macOS.
+/// Translates encoded video pixel coordinates to logical CGDisplay points and maps
+/// USB HID usage codes (Page 0x07) to macOS virtual key codes with modifier tracking.
+final class MacInputInjector {
+    private let queue = DispatchQueue(label: "com.zhichi.mac.input", qos: .userInteractive)
+    private let eventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+
+    private var videoWidth: Double = 1920
+    private var videoHeight: Double = 1080
+    private var cursorPoint: CGPoint = .zero
+
+    private var pressedButtons: Set<MacProto.MouseButton> = []
+    private var pressedKeys: Set<UInt16> = [] // USB HID codes
+    private var activeModifiers: CGEventFlags = []
+
+    // Double/triple click detection for native macOS double-click behavior
+    private var lastClickButton: MacProto.MouseButton?
+    private var lastClickTime: TimeInterval = 0
+    private var lastClickPoint: CGPoint = .zero
+    private var clickCount: Int64 = 1
+
+    // Clipboard sync state (serialized on main queue for NSPasteboard)
+    private var lastClipboardHash: Data?
+    private var lastChangeCount: Int = 0
+
+    func updateVideoSize(width: UInt16, height: UInt16) {
+        queue.async { [weak self] in
+            self?.videoWidth = max(1, Double(width))
+            self?.videoHeight = max(1, Double(height))
+        }
+    }
+
+    func mouseMoveAbsolute(x: Int32, y: Int32) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let nx = max(0.0, min(1.0, Double(x) / max(1.0, self.videoWidth - 1.0)))
+            let ny = max(0.0, min(1.0, Double(y) / max(1.0, self.videoHeight - 1.0)))
+            let pt = CGPoint(
+                x: bounds.origin.x + nx * max(1.0, bounds.width - 1.0),
+                y: bounds.origin.y + ny * max(1.0, bounds.height - 1.0)
+            )
+            self.cursorPoint = pt
+            self.postPointerMove(to: pt)
+        }
+    }
+
+    func mouseMoveRelative(dx: Int16, dy: Int16) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let current = CGEvent(source: nil)?.location ?? self.cursorPoint
+            let scaleX = bounds.width / max(1.0, self.videoWidth)
+            let scaleY = bounds.height / max(1.0, self.videoHeight)
+            let nx = max(bounds.minX, min(bounds.maxX - 1, current.x + Double(dx) * scaleX))
+            let ny = max(bounds.minY, min(bounds.maxY - 1, current.y + Double(dy) * scaleY))
+            let pt = CGPoint(x: nx, y: ny)
+            self.cursorPoint = pt
+            self.postPointerMove(to: pt)
+        }
+    }
+
+    func mouseButton(_ button: MacProto.MouseButton, down: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let pt = self.cursorPoint == .zero ? (CGEvent(source: nil)?.location ?? .zero) : self.cursorPoint
+            self.cursorPoint = pt
+
+            if down {
+                self.pressedButtons.insert(button)
+                let now = ProcessInfo.processInfo.systemUptime
+                let dist = hypot(pt.x - self.lastClickPoint.x, pt.y - self.lastClickPoint.y)
+                if self.lastClickButton == button && (now - self.lastClickTime) < 0.45 && dist < 8.0 {
+                    self.clickCount = min(3, self.clickCount + 1)
+                } else {
+                    self.clickCount = 1
+                }
+                self.lastClickButton = button
+                self.lastClickTime = now
+                self.lastClickPoint = pt
+            } else {
+                self.pressedButtons.remove(button)
+            }
+
+            let (eventType, cgButton, buttonNumber) = Self.mapMouseButton(button, down: down)
+            if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: eventType, mouseCursorPosition: pt, mouseButton: cgButton) {
+                ev.flags = self.activeModifiers
+                ev.setIntegerValueField(.mouseEventClickState, value: self.clickCount)
+                if let buttonNumber {
+                    ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                }
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    func mouseWheel(dx: Int16, dy: Int16) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            // Windows sends multiples of WHEEL_DELTA (120). Scale to natural macOS pixels.
+            let pixelY = Int32((Double(dy) / 120.0 * 36.0).rounded())
+            let pixelX = Int32((Double(dx) / 120.0 * 36.0).rounded())
+            guard pixelX != 0 || pixelY != 0 else { return }
+            if let ev = CGEvent(
+                scrollWheelEvent2Source: self.eventSource,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: pixelY,
+                wheel2: pixelX,
+                wheel3: 0
+            ) {
+                ev.flags = self.activeModifiers
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    func keyEvent(usbHid: UInt16, down: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard let keyCode = Self.usbHidToCGKeyCode(usbHid) else { return }
+
+            if down {
+                self.pressedKeys.insert(usbHid)
+            } else {
+                self.pressedKeys.remove(usbHid)
+            }
+
+            if let modFlag = Self.modifierFlag(for: usbHid) {
+                if down {
+                    self.activeModifiers.insert(modFlag)
+                } else {
+                    self.activeModifiers.remove(modFlag)
+                }
+            }
+
+            if let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: keyCode, keyDown: down) {
+                ev.flags = self.activeModifiers
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    func releaseAll() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let pt = self.cursorPoint
+            for button in self.pressedButtons {
+                let (eventType, cgButton, buttonNumber) = Self.mapMouseButton(button, down: false)
+                if let ev = CGEvent(mouseEventSource: self.eventSource, mouseType: eventType, mouseCursorPosition: pt, mouseButton: cgButton) {
+                    if let buttonNumber {
+                        ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+                    }
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            self.pressedButtons.removeAll()
+
+            for hid in self.pressedKeys {
+                if let code = Self.usbHidToCGKeyCode(hid),
+                   let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: code, keyDown: false) {
+                    ev.flags = []
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            self.pressedKeys.removeAll()
+            self.activeModifiers = []
+        }
+    }
+
+    // MARK: - Clipboard
+
+    func resetClipboardTracking() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            self.lastChangeCount = pb.changeCount
+            if let text = pb.string(forType: .string) {
+                self.lastClipboardHash = MacProto.sha256(Data(text.utf8))
+            } else {
+                self.lastClipboardHash = nil
+            }
+        }
+    }
+
+    func setClipboardText(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            self.lastChangeCount = pb.changeCount
+            self.lastClipboardHash = MacProto.sha256(Data(text.utf8))
+        }
+    }
+
+    func pollClipboardText(completion: @escaping (String) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            let currentCount = pb.changeCount
+            guard currentCount != self.lastChangeCount else { return }
+            self.lastChangeCount = currentCount
+            guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 256 * 1024 else {
+                return
+            }
+            let hash = MacProto.sha256(Data(text.utf8))
+            guard hash != self.lastClipboardHash else { return }
+            self.lastClipboardHash = hash
+            completion(text)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func postPointerMove(to pt: CGPoint) {
+        let moveType: CGEventType
+        let cgButton: CGMouseButton
+        if pressedButtons.contains(.left) {
+            moveType = .leftMouseDragged
+            cgButton = .left
+        } else if pressedButtons.contains(.right) {
+            moveType = .rightMouseDragged
+            cgButton = .right
+        } else if pressedButtons.contains(.middle) || pressedButtons.contains(.back) || pressedButtons.contains(.forward) {
+            moveType = .otherMouseDragged
+            cgButton = .center
+        } else {
+            moveType = .mouseMoved
+            cgButton = .left
+        }
+
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: moveType, mouseCursorPosition: pt, mouseButton: cgButton) {
+            ev.flags = activeModifiers
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private static func mapMouseButton(_ button: MacProto.MouseButton, down: Bool) -> (CGEventType, CGMouseButton, Int64?) {
+        switch button {
+        case .left:
+            return (down ? .leftMouseDown : .leftMouseUp, .left, nil)
+        case .right:
+            return (down ? .rightMouseDown : .rightMouseUp, .right, nil)
+        case .middle:
+            return (down ? .otherMouseDown : .otherMouseUp, .center, 2)
+        case .back:
+            return (down ? .otherMouseDown : .otherMouseUp, .center, 3)
+        case .forward:
+            return (down ? .otherMouseDown : .otherMouseUp, .center, 4)
+        }
+    }
+
+    private static func modifierFlag(for usbHid: UInt16) -> CGEventFlags? {
+        switch usbHid {
+        case 0xE0, 0xE4: return .maskControl
+        case 0xE1, 0xE5: return .maskShift
+        case 0xE2, 0xE6: return .maskAlternate
+        case 0xE3, 0xE7: return .maskCommand
+        default: return nil
+        }
+    }
+
+    /// Maps USB HID Keyboard/Keypad usage code (Page 0x07) to Carbon virtual key code (CGKeyCode).
+    static func usbHidToCGKeyCode(_ usbHid: UInt16) -> CGKeyCode? {
+        switch usbHid {
+        // Letters A..Z
+        case 0x04: return 0x00 // A
+        case 0x05: return 0x0B // B
+        case 0x06: return 0x08 // C
+        case 0x07: return 0x02 // D
+        case 0x08: return 0x0E // E
+        case 0x09: return 0x03 // F
+        case 0x0A: return 0x05 // G
+        case 0x0B: return 0x04 // H
+        case 0x0C: return 0x22 // I
+        case 0x0D: return 0x26 // J
+        case 0x0E: return 0x28 // K
+        case 0x0F: return 0x25 // L
+        case 0x10: return 0x2E // M
+        case 0x11: return 0x2D // N
+        case 0x12: return 0x1F // O
+        case 0x13: return 0x23 // P
+        case 0x14: return 0x0C // Q
+        case 0x15: return 0x0F // R
+        case 0x16: return 0x01 // S
+        case 0x17: return 0x11 // T
+        case 0x18: return 0x20 // U
+        case 0x19: return 0x09 // V
+        case 0x1A: return 0x0D // W
+        case 0x1B: return 0x07 // X
+        case 0x1C: return 0x10 // Y
+        case 0x1D: return 0x06 // Z
+
+        // Numbers 1..0
+        case 0x1E: return 0x12 // 1
+        case 0x1F: return 0x13 // 2
+        case 0x20: return 0x14 // 3
+        case 0x21: return 0x15 // 4
+        case 0x22: return 0x17 // 5
+        case 0x23: return 0x16 // 6
+        case 0x24: return 0x1A // 7
+        case 0x25: return 0x1C // 8
+        case 0x26: return 0x19 // 9
+        case 0x27: return 0x1D // 0
+
+        // Core keys
+        case 0x28: return 0x24 // Return
+        case 0x29: return 0x35 // Escape
+        case 0x2A: return 0x33 // Backspace (Delete)
+        case 0x2B: return 0x30 // Tab
+        case 0x2C: return 0x31 // Space
+        case 0x2D: return 0x1B // -
+        case 0x2E: return 0x18 // =
+        case 0x2F: return 0x21 // [
+        case 0x30: return 0x1E // ]
+        case 0x31, 0x32: return 0x2A // \
+        case 0x33: return 0x29 // ;
+        case 0x34: return 0x27 // '
+        case 0x35: return 0x32 // `
+        case 0x36: return 0x2B // ,
+        case 0x37: return 0x2F // .
+        case 0x38: return 0x2C // /
+        case 0x39: return 0x39 // CapsLock
+
+        // Function F1..F12
+        case 0x3A: return 0x7A // F1
+        case 0x3B: return 0x78 // F2
+        case 0x3C: return 0x63 // F3
+        case 0x3D: return 0x76 // F4
+        case 0x3E: return 0x60 // F5
+        case 0x3F: return 0x61 // F6
+        case 0x40: return 0x62 // F7
+        case 0x41: return 0x64 // F8
+        case 0x42: return 0x65 // F9
+        case 0x43: return 0x6D // F10
+        case 0x44: return 0x67 // F11
+        case 0x45: return 0x6F // F12
+
+        // Navigation
+        case 0x49: return 0x72 // Insert / Help
+        case 0x4A: return 0x73 // Home
+        case 0x4B: return 0x74 // PageUp
+        case 0x4C: return 0x75 // Forward Delete
+        case 0x4D: return 0x77 // End
+        case 0x4E: return 0x79 // PageDown
+        case 0x4F: return 0x7C // Right
+        case 0x50: return 0x7B // Left
+        case 0x51: return 0x7D // Down
+        case 0x52: return 0x7E // Up
+
+        // Modifiers
+        case 0xE0: return 0x3B // Left Control
+        case 0xE1: return 0x38 // Left Shift
+        case 0xE2: return 0x3A // Left Option (Alt)
+        case 0xE3: return 0x37 // Left Command (Win/Meta)
+        case 0xE4: return 0x3E // Right Control
+        case 0xE5: return 0x3C // Right Shift
+        case 0xE6: return 0x3D // Right Option
+        case 0xE7: return 0x36 // Right Command
+        default: return nil
+        }
+    }
+}

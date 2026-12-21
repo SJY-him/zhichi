@@ -102,7 +102,22 @@ const FPS_OPTIONS: [u8; 4] = [30, 60, 90, 120];
 const BITRATE_OPTIONS_MBPS: [u32; 4] = [10, 20, 35, 50];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Host,
+    Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientFocusField {
+    None,
+    Address,
+    Secret,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitId {
+    TabHost,
+    TabClient,
     ThemeToggle,
     Minimize,
     CloseHide,
@@ -121,6 +136,14 @@ enum HitId {
     AutostartToggle,
     PrivacyToggle,
     QuitApp,
+    ClientAddrField,
+    ClientSecretField,
+    ClientSecretReveal,
+    ClientFps(u8),
+    ClientBitrate(u32),
+    ClientSwapCmd,
+    ClientAudio,
+    ClientConnect,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,6 +433,12 @@ struct AppState {
     tray_added: bool,
     tray_icon: HICON,
     tick_counter: u32,
+    active_tab: ActiveTab,
+    client_cfg: crate::client::ClientConnectConfig,
+    client_addr_draft: String,
+    client_secret_draft: String,
+    client_focus: ClientFocusField,
+    client_reveal_secret: bool,
 }
 
 impl AppState {
@@ -574,6 +603,16 @@ impl AppState {
     unsafe fn handle_click(&mut self, id: HitId) {
         let snap = self.effective_status_snapshot();
         match id {
+            HitId::TabHost => {
+                self.active_tab = ActiveTab::Host;
+                self.client_focus = ClientFocusField::None;
+                self.invalidate();
+            }
+            HitId::TabClient => {
+                self.active_tab = ActiveTab::Client;
+                self.editing_secret = false;
+                self.invalidate();
+            }
             HitId::ThemeToggle => self.toggle_theme(),
             HitId::Minimize => {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
@@ -750,7 +789,72 @@ impl AppState {
                 self.remove_tray_icon();
                 let _ = DestroyWindow(self.hwnd);
             }
+            HitId::ClientAddrField => {
+                self.client_focus = ClientFocusField::Address;
+                self.caret_visible = true;
+                self.invalidate();
+            }
+            HitId::ClientSecretField => {
+                self.client_focus = ClientFocusField::Secret;
+                self.caret_visible = true;
+                self.invalidate();
+            }
+            HitId::ClientSecretReveal => {
+                self.client_reveal_secret = !self.client_reveal_secret;
+                self.invalidate();
+            }
+            HitId::ClientFps(v) => {
+                self.client_cfg.fps = v;
+                let _ = self.client_cfg.save(&crate::client::ClientConnectConfig::config_path());
+                self.invalidate();
+            }
+            HitId::ClientBitrate(mbps) => {
+                self.client_cfg.bitrate_kbps = mbps * 1000;
+                let _ = self.client_cfg.save(&crate::client::ClientConnectConfig::config_path());
+                self.invalidate();
+            }
+            HitId::ClientSwapCmd => {
+                self.client_cfg.swap_ctrl_cmd = !self.client_cfg.swap_ctrl_cmd;
+                let _ = self.client_cfg.save(&crate::client::ClientConnectConfig::config_path());
+                self.invalidate();
+            }
+            HitId::ClientAudio => {
+                self.client_cfg.audio_enabled = !self.client_cfg.audio_enabled;
+                let _ = self.client_cfg.save(&crate::client::ClientConnectConfig::config_path());
+                self.invalidate();
+            }
+            HitId::ClientConnect => {
+                self.launch_client_connection();
+            }
         }
+    }
+
+    unsafe fn launch_client_connection(&mut self) {
+        let (host, port) = crate::client::ClientConnectConfig::parse_address(
+            &self.client_addr_draft,
+            21980,
+        );
+        if host.is_empty() {
+            self.show_toast("请输入远程地址");
+            self.client_focus = ClientFocusField::Address;
+            self.invalidate();
+            return;
+        }
+        let secret = self.client_secret_draft.trim().to_string();
+        if secret.is_empty() {
+            self.show_toast("请输入连接口令");
+            self.client_focus = ClientFocusField::Secret;
+            self.invalidate();
+            return;
+        }
+        self.client_cfg.host = host;
+        self.client_cfg.port = port;
+        self.client_cfg.secret = secret;
+        let _ = self.client_cfg.save(&crate::client::ClientConnectConfig::config_path());
+        self.client_focus = ClientFocusField::None;
+        crate::client::spawn_remote_viewer(self.client_cfg.clone());
+        self.show_toast("正在连接...");
+        self.invalidate();
     }
 
     fn effective_status_snapshot(&self) -> HostStatusSnapshot {
@@ -891,9 +995,9 @@ impl AppState {
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        // Toast pill or live status badge next to title
+        // Toast pill or Host/Client tab switcher next to title
         if let Some(toast) = self.active_toast() {
-            let pill = rect(pad + 86.0, y + 5.0, 76.0, 20.0);
+            let pill = rect(pad + 86.0, y + 5.0, 96.0, 20.0);
             rt.FillRoundedRectangle(&rrect(pill, 10.0), &b_accent);
             draw_text(
                 rt,
@@ -901,6 +1005,40 @@ impl AppState {
                 &self.gfx.fmt_small,
                 pill,
                 &b_accent_fg,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        } else {
+            let seg_r = rect(pad + 94.0, y + 2.0, 108.0, 26.0);
+            rt.FillRoundedRectangle(&rrect(seg_r, 8.0), &b_card_sub);
+            rt.DrawRoundedRectangle(&rrect(seg_r, 8.0), &b_border, 1.0, None);
+            let host_tab = rect(seg_r.left + 2.0, seg_r.top + 2.0, 51.0, 22.0);
+            let client_tab = rect(seg_r.left + 55.0, seg_r.top + 2.0, 51.0, 22.0);
+            self.push_hit(HitId::TabHost, host_tab, false);
+            self.push_hit(HitId::TabClient, client_tab, false);
+            if self.active_tab == ActiveTab::Host {
+                rt.FillRoundedRectangle(&rrect(host_tab, 6.0), &b_accent);
+            } else if self.hover == Some(HitId::TabHost) {
+                rt.FillRoundedRectangle(&rrect(host_tab, 6.0), &b_hover);
+            }
+            if self.active_tab == ActiveTab::Client {
+                rt.FillRoundedRectangle(&rrect(client_tab, 6.0), &b_accent);
+            } else if self.hover == Some(HitId::TabClient) {
+                rt.FillRoundedRectangle(&rrect(client_tab, 6.0), &b_hover);
+            }
+            draw_text(
+                rt,
+                "被控",
+                &self.gfx.fmt_small,
+                host_tab,
+                if self.active_tab == ActiveTab::Host { &b_accent_fg } else { &b_sec },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            draw_text(
+                rt,
+                "主控",
+                &self.gfx.fmt_small,
+                client_tab,
+                if self.active_tab == ActiveTab::Client { &b_accent_fg } else { &b_sec },
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
         }
@@ -928,6 +1066,33 @@ impl AppState {
         draw_theme_icon(rt, theme_r, &b_text, self.dark_mode);
         draw_minimize_icon(rt, min_r, &b_text);
         draw_close_icon(rt, close_r, &b_text);
+
+        if self.active_tab == ActiveTab::Client {
+            self.draw_client_tab(
+                w,
+                h,
+                pad,
+                content_w,
+                y + 42.0,
+                &b_card,
+                &b_card_sub,
+                &b_border,
+                &b_border_strong,
+                &b_hover,
+                &b_text,
+                &b_sec,
+                &b_muted,
+                &b_accent,
+                &b_accent_fg,
+            );
+            rt.DrawRoundedRectangle(
+                &rrect(rect(0.5, 0.5, w - 1.0, h - 1.0), 8.0),
+                &b_border,
+                1.0,
+                None,
+            );
+            return;
+        }
 
         // --- 2. Live Status Strip ---
         y += 42.0;
@@ -1370,6 +1535,268 @@ impl AppState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_client_tab(
+        &self,
+        _w: f32,
+        _h: f32,
+        pad: f32,
+        content_w: f32,
+        start_y: f32,
+        b_card: &ID2D1SolidColorBrush,
+        b_card_sub: &ID2D1SolidColorBrush,
+        b_border: &ID2D1SolidColorBrush,
+        b_border_strong: &ID2D1SolidColorBrush,
+        b_hover: &ID2D1SolidColorBrush,
+        b_text: &ID2D1SolidColorBrush,
+        b_sec: &ID2D1SolidColorBrush,
+        b_muted: &ID2D1SolidColorBrush,
+        b_accent: &ID2D1SolidColorBrush,
+        b_accent_fg: &ID2D1SolidColorBrush,
+    ) {
+        let rt = &self.gfx.rt;
+        let mut y = start_y;
+
+        // Card 1: Remote Host Address
+        let addr_card = rect(pad, y, content_w, 86.0);
+        rt.FillRoundedRectangle(&rrect(addr_card, 14.0), b_card);
+        rt.DrawRoundedRectangle(&rrect(addr_card, 14.0), b_border, 1.0, None);
+        draw_text(
+            rt,
+            "远程地址",
+            &self.gfx.fmt_label,
+            rect(addr_card.left + 16.0, addr_card.top + 10.0, 120.0, 20.0),
+            b_sec,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let addr_field = rect(addr_card.left + 16.0, addr_card.top + 36.0, content_w - 32.0, 36.0);
+        self.push_hit(HitId::ClientAddrField, addr_field, true);
+        rt.FillRoundedRectangle(&rrect(addr_field, 9.0), b_card_sub);
+        let addr_focused = self.client_focus == ClientFocusField::Address;
+        rt.DrawRoundedRectangle(
+            &rrect(addr_field, 9.0),
+            if addr_focused { b_border_strong } else { b_border },
+            if addr_focused { 1.4 } else { 1.0 },
+            None,
+        );
+        let addr_show = if self.client_addr_draft.is_empty() && !addr_focused {
+            "IP 或 IP:21980".to_string()
+        } else if addr_focused && self.caret_visible {
+            format!("{}|", self.client_addr_draft)
+        } else {
+            self.client_addr_draft.clone()
+        };
+        draw_text(
+            rt,
+            &addr_show,
+            &self.gfx.fmt_mono,
+            rect(addr_field.left + 12.0, addr_field.top, addr_field.right - addr_field.left - 24.0, 36.0),
+            if self.client_addr_draft.is_empty() && !addr_focused { b_muted } else { b_text },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        // Card 2: Secret
+        y += 98.0;
+        let sec_card = rect(pad, y, content_w, 86.0);
+        rt.FillRoundedRectangle(&rrect(sec_card, 14.0), b_card);
+        rt.DrawRoundedRectangle(&rrect(sec_card, 14.0), b_border, 1.0, None);
+        draw_text(
+            rt,
+            "连接口令",
+            &self.gfx.fmt_label,
+            rect(sec_card.left + 16.0, sec_card.top + 10.0, 120.0, 20.0),
+            b_sec,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let rev_btn = rect(sec_card.right - 60.0, sec_card.top + 8.0, 44.0, 22.0);
+        self.push_hit(HitId::ClientSecretReveal, rev_btn, false);
+        if self.hover == Some(HitId::ClientSecretReveal) {
+            rt.FillRoundedRectangle(&rrect(rev_btn, 6.0), b_hover);
+        }
+        draw_text(
+            rt,
+            if self.client_reveal_secret { "隐藏" } else { "显示" },
+            &self.gfx.fmt_small,
+            rev_btn,
+            b_sec,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        let sec_field = rect(sec_card.left + 16.0, sec_card.top + 36.0, content_w - 32.0, 36.0);
+        self.push_hit(HitId::ClientSecretField, sec_field, true);
+        rt.FillRoundedRectangle(&rrect(sec_field, 9.0), b_card_sub);
+        let sec_focused = self.client_focus == ClientFocusField::Secret;
+        rt.DrawRoundedRectangle(
+            &rrect(sec_field, 9.0),
+            if sec_focused { b_border_strong } else { b_border },
+            if sec_focused { 1.4 } else { 1.0 },
+            None,
+        );
+        let sec_show = if self.client_secret_draft.is_empty() && !sec_focused {
+            "输入远端连接口令".to_string()
+        } else {
+            let base = if self.client_reveal_secret || sec_focused {
+                self.client_secret_draft.clone()
+            } else {
+                "•".repeat(self.client_secret_draft.chars().count().clamp(6, 16))
+            };
+            if sec_focused && self.caret_visible {
+                format!("{base}|")
+            } else {
+                base
+            }
+        };
+        draw_text(
+            rt,
+            &sec_show,
+            &self.gfx.fmt_mono,
+            rect(sec_field.left + 12.0, sec_field.top, sec_field.right - sec_field.left - 24.0, 36.0),
+            if self.client_secret_draft.is_empty() && !sec_focused { b_muted } else { b_text },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        // Card 3: Quality (FPS + Bitrate)
+        y += 98.0;
+        let q_card = rect(pad, y, content_w, 96.0);
+        rt.FillRoundedRectangle(&rrect(q_card, 14.0), b_card);
+        rt.DrawRoundedRectangle(&rrect(q_card, 14.0), b_border, 1.0, None);
+        draw_text(
+            rt,
+            "帧率",
+            &self.gfx.fmt_body,
+            rect(q_card.left + 16.0, q_card.top + 10.0, 52.0, 32.0),
+            b_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        for (i, fps) in [30u8, 60u8].iter().enumerate() {
+            let pill = rect(q_card.right - 134.0 + i as f32 * 62.0, q_card.top + 12.0, 56.0, 28.0);
+            let id = HitId::ClientFps(*fps);
+            self.push_hit(id, pill, false);
+            let active = self.client_cfg.fps == *fps;
+            if active {
+                rt.FillRoundedRectangle(&rrect(pill, 8.0), b_accent);
+            } else {
+                if self.hover == Some(id) {
+                    rt.FillRoundedRectangle(&rrect(pill, 8.0), b_hover);
+                }
+                rt.DrawRoundedRectangle(&rrect(pill, 8.0), b_border, 1.0, None);
+            }
+            draw_text(
+                rt,
+                &format!("{fps}"),
+                &self.gfx.fmt_pill,
+                pill,
+                if active { b_accent_fg } else { b_text },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
+        rt.DrawLine(
+            pt2(q_card.left + 14.0, q_card.top + 48.0),
+            pt2(q_card.right - 14.0, q_card.top + 48.0),
+            b_border,
+            0.8,
+            None,
+        );
+        draw_text(
+            rt,
+            "码率",
+            &self.gfx.fmt_body,
+            rect(q_card.left + 16.0, q_card.top + 54.0, 52.0, 32.0),
+            b_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let cur_mbps = self.client_cfg.bitrate_kbps / 1000;
+        for (i, mbps) in BITRATE_OPTIONS_MBPS.iter().enumerate() {
+            let pill = rect(q_card.right - 256.0 + i as f32 * 62.0, q_card.top + 56.0, 56.0, 28.0);
+            let id = HitId::ClientBitrate(*mbps);
+            self.push_hit(id, pill, false);
+            let active = cur_mbps == *mbps;
+            if active {
+                rt.FillRoundedRectangle(&rrect(pill, 8.0), b_accent);
+            } else {
+                if self.hover == Some(id) {
+                    rt.FillRoundedRectangle(&rrect(pill, 8.0), b_hover);
+                }
+                rt.DrawRoundedRectangle(&rrect(pill, 8.0), b_border, 1.0, None);
+            }
+            draw_text(
+                rt,
+                &format!("{mbps}M"),
+                &self.gfx.fmt_pill,
+                pill,
+                if active { b_accent_fg } else { b_text },
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
+
+        // Card 4: Options (Ctrl<->Cmd + Audio)
+        y += 108.0;
+        let opt_card = rect(pad, y, content_w, 52.0);
+        rt.FillRoundedRectangle(&rrect(opt_card, 14.0), b_card);
+        rt.DrawRoundedRectangle(&rrect(opt_card, 14.0), b_border, 1.0, None);
+        let draw_toggle = |r: D2D_RECT_F, on: bool| {
+            let radius = (r.bottom - r.top) * 0.5;
+            if on {
+                rt.FillRoundedRectangle(&rrect(r, radius), b_accent);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt2(r.right - radius, (r.top + r.bottom) * 0.5),
+                        radiusX: radius - 3.0,
+                        radiusY: radius - 3.0,
+                    },
+                    b_accent_fg,
+                );
+            } else {
+                rt.FillRoundedRectangle(&rrect(r, radius), b_card_sub);
+                rt.DrawRoundedRectangle(&rrect(r, radius), b_border, 1.0, None);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt2(r.left + radius, (r.top + r.bottom) * 0.5),
+                        radiusX: radius - 3.5,
+                        radiusY: radius - 3.5,
+                    },
+                    b_sec,
+                );
+            }
+        };
+        draw_text(
+            rt,
+            "Ctrl↔Cmd",
+            &self.gfx.fmt_body,
+            rect(opt_card.left + 16.0, opt_card.top, 84.0, 52.0),
+            b_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let swap_sw = rect(opt_card.left + 104.0, opt_card.top + 14.0, 42.0, 24.0);
+        self.push_hit(HitId::ClientSwapCmd, swap_sw, false);
+        draw_toggle(swap_sw, self.client_cfg.swap_ctrl_cmd);
+
+        draw_text(
+            rt,
+            "同步声音",
+            &self.gfx.fmt_body,
+            rect(opt_card.right - 134.0, opt_card.top, 74.0, 52.0),
+            b_text,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let audio_sw = rect(opt_card.right - 56.0, opt_card.top + 14.0, 42.0, 24.0);
+        self.push_hit(HitId::ClientAudio, audio_sw, false);
+        draw_toggle(audio_sw, self.client_cfg.audio_enabled);
+
+        // Primary Connect Button
+        y += 66.0;
+        let conn_btn = rect(pad, y, content_w, 44.0);
+        self.push_hit(HitId::ClientConnect, conn_btn, false);
+        rt.FillRoundedRectangle(&rrect(conn_btn, 12.0), b_accent);
+        draw_text(
+            rt,
+            "连接",
+            &self.gfx.fmt_body,
+            conn_btn,
+            b_accent_fg,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+    }
+
     fn push_hit(&self, id: HitId, rect: D2D_RECT_F, cursor_ibeam: bool) {
         self.hit_zones.borrow_mut().push(HitZone {
             id,
@@ -1647,6 +2074,11 @@ unsafe fn run_gui_inner(
     } else {
         None
     };
+    let client_cfg = crate::client::ClientConnectConfig::load_or_default(
+        &crate::client::ClientConnectConfig::config_path(),
+    );
+    let client_addr_draft = client_cfg.display_address();
+    let client_secret_draft = client_cfg.secret.clone();
     let state = Box::new(AppState {
         hwnd,
         runtime,
@@ -1675,6 +2107,12 @@ unsafe fn run_gui_inner(
         tray_added: false,
         tray_icon: app_icon,
         tick_counter: 0,
+        active_tab: ActiveTab::Host,
+        client_cfg,
+        client_addr_draft,
+        client_secret_draft,
+        client_focus: ClientFocusField::None,
+        client_reveal_secret: false,
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -1801,15 +2239,48 @@ unsafe extern "system" fn wnd_proc(
                     st.handle_click(zone.id);
                 } else if st.editing_secret {
                     st.commit_secret_edit();
+                } else if st.client_focus != ClientFocusField::None {
+                    st.client_focus = ClientFocusField::None;
+                    st.invalidate();
                 }
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if let Some(st) = get_state(hwnd) {
-                if st.editing_secret {
-                    let vk = wparam.0 as u16;
-                    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let vk = wparam.0 as u16;
+                let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                if st.active_tab == ActiveTab::Client && st.client_focus != ClientFocusField::None {
+                    let target = match st.client_focus {
+                        ClientFocusField::Address => &mut st.client_addr_draft,
+                        ClientFocusField::Secret => &mut st.client_secret_draft,
+                        ClientFocusField::None => unreachable!(),
+                    };
+                    if vk == VK_RETURN.0 {
+                        st.launch_client_connection();
+                    } else if vk == VK_ESCAPE.0 {
+                        st.client_focus = ClientFocusField::None;
+                        st.invalidate();
+                    } else if vk == VK_BACK.0 {
+                        target.pop();
+                        st.caret_visible = true;
+                        st.invalidate();
+                    } else if ctrl && (vk == b'V' as u16) {
+                        if let Some(clip) = read_clipboard_text() {
+                            let clean: String = clip
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(64)
+                                .collect();
+                            target.push_str(&clean);
+                            target.truncate(96);
+                            st.invalidate();
+                        }
+                    } else if ctrl && (vk == b'A' as u16) {
+                        target.clear();
+                        st.invalidate();
+                    }
+                } else if st.editing_secret {
                     if vk == VK_RETURN.0 {
                         st.commit_secret_edit();
                     } else if vk == VK_ESCAPE.0 {
@@ -1840,9 +2311,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CHAR => {
             if let Some(st) = get_state(hwnd) {
-                if st.editing_secret {
-                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        if !ch.is_control() && st.secret_draft.chars().count() < 48 {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        if st.active_tab == ActiveTab::Client
+                            && st.client_focus != ClientFocusField::None
+                        {
+                            let target = match st.client_focus {
+                                ClientFocusField::Address => &mut st.client_addr_draft,
+                                ClientFocusField::Secret => &mut st.client_secret_draft,
+                                ClientFocusField::None => unreachable!(),
+                            };
+                            if target.chars().count() < 64 {
+                                target.push(ch);
+                                st.caret_visible = true;
+                                st.invalidate();
+                            }
+                        } else if st.editing_secret && st.secret_draft.chars().count() < 48 {
                             st.secret_draft.push(ch);
                             st.caret_visible = true;
                             st.invalidate();
@@ -1860,7 +2344,7 @@ unsafe extern "system" fn wnd_proc(
                     st.driver_state = state;
                     if let Some(text) = notice { st.show_toast(text); }
                 }
-                if st.editing_secret {
+                if st.editing_secret || st.client_focus != ClientFocusField::None {
                     st.caret_visible = !st.caret_visible;
                 }
                 if st.tick_counter % 2 == 0 {

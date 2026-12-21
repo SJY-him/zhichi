@@ -3,6 +3,7 @@
 mod audio;
 mod camera;
 mod caret;
+mod client;
 mod clipboard_img;
 mod gui;
 mod driver;
@@ -485,6 +486,27 @@ fn main() -> Result<()> {
 
     if args.get(1).map(String::as_str) == Some("--window-capture") {
         return window_worker::capture(&args[2..]);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--connect") {
+        init_logging(Some("zhichi-client.log"));
+        let raw_addr = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        let mut cfg = client::ClientConnectConfig::load_or_default(&client::ClientConnectConfig::config_path());
+        if !raw_addr.is_empty() {
+            let (h, p) = client::ClientConnectConfig::parse_address(raw_addr, cfg.port);
+            cfg.host = h;
+            cfg.port = p;
+        }
+        if let Some(spos) = args.iter().position(|a| a == "--secret") {
+            if let Some(sec) = args.get(spos + 1) {
+                cfg.secret = sec.clone();
+            }
+        }
+        if cfg.host.is_empty() {
+            anyhow::bail!("--connect requires host[:port]");
+        }
+        let _ = cfg.save(&client::ClientConnectConfig::config_path());
+        return client::window::run_viewer_window(cfg);
     }
 
     if args.len() == 2 && matches!(args[1].as_str(), "--install-display" | "--remove-display") {

@@ -1,0 +1,550 @@
+use crate::client::input::{remap_hid_for_host, win_scancode_to_usb_hid, ViewportRect};
+use crate::client::session::{ClientSessionHandle, ConnectionPhase};
+use crate::client::ClientConnectConfig;
+use anyhow::{anyhow, Result};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Once;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITOR_DEFAULTTONEAREST,
+    MonitorFromWindow, GetMonitorInfoW, MONITORINFO, PAINTSTRUCT, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_F11, VK_LWIN, VK_MENU, VK_RWIN,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use zhichi_proto::{ControlMessage, HostOs, MouseButtonKind};
+
+const VIEWER_CLASS: PCWSTR = w!("ZhichiRemoteViewerClass");
+const TIMER_STATUS: usize = 1;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
+
+static REGISTER_VIEWER_CLASS: Once = Once::new();
+static ACTIVE_VIEWER_HWND: AtomicIsize = AtomicIsize::new(0);
+static INTERCEPT_WIN_KEY: AtomicBool = AtomicBool::new(false);
+
+const WM_APP_WIN_KEY: u32 = WM_APP + 61;
+
+struct ViewerState {
+    hwnd: HWND,
+    cfg: ClientConnectConfig,
+    session: Option<ClientSessionHandle>,
+    pressed_hids: HashSet<u16>,
+    fullscreen: bool,
+    saved_style: i32,
+    saved_rect: RECT,
+    hook: Option<HHOOK>,
+}
+
+impl ViewerState {
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if !self.fullscreen {
+                self.saved_style = GetWindowLongW(self.hwnd, GWL_STYLE);
+                let _ = GetWindowRect(self.hwnd, &mut self.saved_rect);
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    let new_style = (self.saved_style as u32) & !(WS_OVERLAPPEDWINDOW.0);
+                    SetWindowLongW(self.hwnd, GWL_STYLE, new_style as i32);
+                    let r = mi.rcMonitor;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOP),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                    self.fullscreen = true;
+                }
+            } else {
+                SetWindowLongW(self.hwnd, GWL_STYLE, self.saved_style);
+                let r = self.saved_rect;
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+                self.fullscreen = false;
+            }
+            self.update_title();
+        }
+    }
+
+    fn send_hid_key(&mut self, raw_hid: u16, down: bool) {
+        let host_os = self
+            .session
+            .as_ref()
+            .map(|s| s.snapshot().host_os)
+            .unwrap_or(HostOs::MacOs);
+        let mapped = remap_hid_for_host(raw_hid, host_os, self.cfg.swap_ctrl_cmd);
+        if down {
+            self.pressed_hids.insert(mapped);
+        } else {
+            self.pressed_hids.remove(&mapped);
+        }
+        if let Some(session) = &self.session {
+            session.send(ControlMessage::KeyEvent {
+                usb_hid: mapped,
+                down,
+            });
+        }
+    }
+
+    fn release_all_keys(&mut self) {
+        let keys: Vec<u16> = self.pressed_hids.drain().collect();
+        if let Some(session) = &self.session {
+            for hid in keys {
+                session.send(ControlMessage::KeyEvent {
+                    usb_hid: hid,
+                    down: false,
+                });
+            }
+        }
+    }
+
+    fn map_mouse_xy(&self, lparam: LPARAM) -> Option<(i32, i32)> {
+        let session = self.session.as_ref()?;
+        let snap = session.snapshot();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let vp = ViewportRect::fit(cw, ch, snap.video_w.max(2), snap.video_h.max(2));
+        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        Some(vp.map_client_to_remote(x, y, snap.remote_w.max(2), snap.remote_h.max(2)))
+    }
+
+    unsafe fn update_title(&self) {
+        let title = if let Some(session) = &self.session {
+            let snap = session.snapshot();
+            let os_label = match snap.host_os {
+                HostOs::MacOs => "macOS",
+                HostOs::Windows => "Windows",
+            };
+            let keymap = if snap.host_os == HostOs::MacOs {
+                if self.cfg.swap_ctrl_cmd {
+                    " · Ctrl↔Cmd"
+                } else {
+                    " · Win↔Cmd"
+                }
+            } else {
+                ""
+            };
+            let mute = if self.cfg.audio_enabled { "" } else { " · 静音" };
+            match snap.phase {
+                ConnectionPhase::Connecting => {
+                    format!("咫尺 · 正在连接 {}:{} ...", self.cfg.host, self.cfg.port)
+                }
+                ConnectionPhase::Connected => format!(
+                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{} · F11全屏 · Ctrl+Alt+M切键",
+                    self.cfg.host,
+                    os_label,
+                    snap.video_w,
+                    snap.video_h,
+                    snap.fps,
+                    snap.rtt_ms,
+                    keymap,
+                    mute
+                ),
+                ConnectionPhase::Failed(err) => {
+                    format!("咫尺 · 连接失败 ({}) · {}", self.cfg.host, err)
+                }
+                ConnectionPhase::Disconnected => {
+                    format!("咫尺 · 连接已断开 ({})", self.cfg.host)
+                }
+            }
+        } else {
+            format!("咫尺 · {}", self.cfg.host)
+        };
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 && INTERCEPT_WIN_KEY.load(Ordering::Relaxed) {
+        let active_raw = ACTIVE_VIEWER_HWND.load(Ordering::Relaxed);
+        if active_raw != 0 {
+            let viewer_hwnd = HWND(active_raw as *mut _);
+            if GetForegroundWindow() == viewer_hwnd {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let vk = kb.vkCode as u16;
+                if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+                    let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                    let hid = if vk == VK_LWIN.0 { 0xE3usize } else { 0xE7usize };
+                    let _ = PostMessageW(
+                        Some(viewer_hwnd),
+                        WM_APP_WIN_KEY,
+                        WPARAM(hid),
+                        LPARAM(if down { 1 } else { 0 }),
+                    );
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        REGISTER_VIEWER_CLASS.call_once(|| {
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfnWndProc: Some(viewer_wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: VIEWER_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        let scr_w = GetSystemMetrics(SM_CXSCREEN).max(1280);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN).max(800);
+        let init_w = ((scr_w as f32 * 0.82) as i32).clamp(960, 1600);
+        let init_h = ((scr_h as f32 * 0.82) as i32).clamp(600, 1000);
+        let x = (scr_w - init_w) / 2;
+        let y = (scr_h - init_h) / 2;
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            VIEWER_CLASS,
+            w!("咫尺 · 正在连接..."),
+            WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            init_w,
+            init_h,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )?;
+        if hwnd.is_invalid() {
+            return Err(anyhow!("创建远控窗口失败"));
+        }
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(DWMWA_USE_IMMERSIVE_DARK_MODE),
+            &dark as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(2) as u32;
+        let ch = (rc.bottom - rc.top).max(2) as u32;
+
+        let session = ClientSessionHandle::start(cfg.clone(), hwnd, cw, ch);
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0).ok();
+
+        let state = Box::new(ViewerState {
+            hwnd,
+            cfg,
+            session: Some(session),
+            pressed_hids: HashSet::new(),
+            fullscreen: false,
+            saved_style: 0,
+            saved_rect: RECT::default(),
+            hook,
+        });
+        let raw_ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+        ACTIVE_VIEWER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        INTERCEPT_WIN_KEY.store(true, Ordering::Relaxed);
+
+        let _ = SetTimer(Some(hwnd), TIMER_STATUS, 350, None);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        (*raw_ptr).update_title();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn viewer_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let show_overlay = state
+                .session
+                .as_ref()
+                .map(|s| {
+                    let snap = s.snapshot();
+                    !snap.first_frame || !matches!(snap.phase, ConnectionPhase::Connected)
+                })
+                .unwrap_or(true);
+            if show_overlay && !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let brush: HBRUSH = CreateSolidBrush(COLORREF(0x00121212));
+                FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(brush.into());
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(0x00E6E6E6));
+                let text = match state.session.as_ref().map(|s| s.snapshot().phase) {
+                    Some(ConnectionPhase::Connecting) => {
+                        format!("正在连接 {}:{} ...", state.cfg.host, state.cfg.port)
+                    }
+                    Some(ConnectionPhase::Connected) => "等待首帧画面...".to_string(),
+                    Some(ConnectionPhase::Failed(err)) => format!("连接失败：{err}"),
+                    _ => "远程连接已断开".to_string(),
+                };
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(hdc, &mut wide, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if w >= 2 && h >= 2 {
+                if let Some(session) = &state.session {
+                    session.notify_resize(w, h);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_STATUS => {
+            state.update_title();
+            let needs_paint = state
+                .session
+                .as_ref()
+                .map(|s| {
+                    let snap = s.snapshot();
+                    !snap.first_frame || !matches!(snap.phase, ConnectionPhase::Connected)
+                })
+                .unwrap_or(true);
+            if needs_paint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            ACTIVE_VIEWER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            INTERCEPT_WIN_KEY.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            INTERCEPT_WIN_KEY.store(false, Ordering::Relaxed);
+            state.release_all_keys();
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                if let Some(session) = &state.session {
+                    session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                if let Some(session) = &state.session {
+                    session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
+                    session.send(ControlMessage::MouseButton {
+                        button: MouseButtonKind::Left,
+                        down: true,
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseButton {
+                    button: MouseButtonKind::Left,
+                    down: false,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
+            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                if let Some(session) = &state.session {
+                    session.send(ControlMessage::MouseMoveAbsolute { x: rx, y: ry });
+                    session.send(ControlMessage::MouseButton {
+                        button: MouseButtonKind::Right,
+                        down: true,
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseButton {
+                    button: MouseButtonKind::Right,
+                    down: false,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseButton {
+                    button: MouseButtonKind::Middle,
+                    down: true,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseButton {
+                    button: MouseButtonKind::Middle,
+                    down: false,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
+            let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let button = if xbtn == 1 {
+                MouseButtonKind::Back
+            } else {
+                MouseButtonKind::Forward
+            };
+            let down = msg != WM_XBUTTONUP;
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseButton { button, down });
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEWHEEL => {
+            let dy = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseWheel { dx: 0, dy });
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEHWHEEL => {
+            let dx = -(((wparam.0 >> 16) & 0xFFFF) as i16);
+            if let Some(session) = &state.session {
+                session.send(ControlMessage::MouseWheel { dx, dy: 0 });
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_KEY => {
+            let hid = wparam.0 as u16;
+            let down = lparam.0 != 0;
+            state.send_hid_key(hid, down);
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let vk = wparam.0 as u16;
+            let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+
+            if down {
+                if vk == VK_F11.0 || (ctrl_down && alt_down && vk == b'F' as u16) {
+                    state.release_all_keys();
+                    state.toggle_fullscreen();
+                    return LRESULT(0);
+                }
+                if ctrl_down && alt_down && vk == b'M' as u16 {
+                    state.release_all_keys();
+                    state.cfg.swap_ctrl_cmd = !state.cfg.swap_ctrl_cmd;
+                    let _ = state.cfg.save(&ClientConnectConfig::config_path());
+                    state.update_title();
+                    return LRESULT(0);
+                }
+                if ctrl_down && alt_down && vk == b'A' as u16 {
+                    state.cfg.audio_enabled = !state.cfg.audio_enabled;
+                    if let Some(session) = &state.session {
+                        session.set_audio_enabled(state.cfg.audio_enabled);
+                    }
+                    state.update_title();
+                    return LRESULT(0);
+                }
+                if ctrl_down && alt_down && vk == b'K' as u16 {
+                    if let Some(session) = &state.session {
+                        session.request_keyframe(state.cfg.fps, state.cfg.bitrate_kbps);
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl_down && alt_down && vk == b'Q' as u16 {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+            }
+
+            let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
+            let extended = ((lparam.0 >> 24) & 1) != 0;
+            if let Some(hid) = win_scancode_to_usb_hid(scancode, extended) {
+                state.send_hid_key(hid, down);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_STATUS);
+            INTERCEPT_WIN_KEY.store(false, Ordering::Relaxed);
+            if ACTIVE_VIEWER_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
+                ACTIVE_VIEWER_HWND.store(0, Ordering::Relaxed);
+            }
+            if let Some(hook) = state.hook.take() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            state.release_all_keys();
+            if let Some(mut session) = state.session.take() {
+                session.shutdown();
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
