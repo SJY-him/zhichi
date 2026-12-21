@@ -13,6 +13,7 @@ final class MacInputInjector {
     private var pendingAbsMove: (Int32, Int32)?
     private var moveScheduled = false
 
+    private var targetDisplayID: CGDirectDisplayID?
     private var videoWidth: Double = 1920
     private var videoHeight: Double = 1080
     private var cursorPoint: CGPoint = .zero
@@ -38,10 +39,13 @@ final class MacInputInjector {
         self.eventSource = src
     }
 
-    func updateVideoSize(width: UInt16, height: UInt16) {
+    func updateVideoSize(width: UInt16, height: UInt16, displayID: CGDirectDisplayID? = nil) {
         queue.async { [weak self] in
             self?.videoWidth = max(1, Double(width))
             self?.videoHeight = max(1, Double(height))
+            if let displayID {
+                self?.targetDisplayID = displayID
+            }
         }
     }
 
@@ -66,7 +70,7 @@ final class MacInputInjector {
         moveLock.unlock()
 
         guard let (x, y) = next else { return }
-        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let bounds = CGDisplayBounds(self.targetDisplayID ?? CGMainDisplayID())
         let nx = max(0.0, min(1.0, Double(x) / max(1.0, self.videoWidth - 1.0)))
         let ny = max(0.0, min(1.0, Double(y) / max(1.0, self.videoHeight - 1.0)))
         let pt = CGPoint(
@@ -80,7 +84,7 @@ final class MacInputInjector {
     func mouseMoveRelative(dx: Int16, dy: Int16) {
         queue.async { [weak self] in
             guard let self else { return }
-            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let bounds = CGDisplayBounds(self.targetDisplayID ?? CGMainDisplayID())
             let current = CGEvent(source: nil)?.location ?? self.cursorPoint
             let scaleX = bounds.width / max(1.0, self.videoWidth)
             let scaleY = bounds.height / max(1.0, self.videoHeight)

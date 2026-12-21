@@ -34,8 +34,21 @@ final class MacHostServer: ObservableObject {
     @Published var defaultBitrateMbps: Int {
         didSet { UserDefaults.standard.set(defaultBitrateMbps, forKey: "zhichi.mac.bitrateMbps") }
     }
+    @Published var virtualDisplayPreset: VirtualDisplayPreset {
+        didSet { UserDefaults.standard.set(virtualDisplayPreset.rawValue, forKey: "zhichi.mac.vdisp.preset") }
+    }
+    @Published var virtualDisplayHiDPI: Bool {
+        didSet { UserDefaults.standard.set(virtualDisplayHiDPI, forKey: "zhichi.mac.vdisp.hidpi") }
+    }
+    @Published var virtualDisplayCustomW: Int {
+        didSet { UserDefaults.standard.set(virtualDisplayCustomW, forKey: "zhichi.mac.vdisp.customW") }
+    }
+    @Published var virtualDisplayCustomH: Int {
+        didSet { UserDefaults.standard.set(virtualDisplayCustomH, forKey: "zhichi.mac.vdisp.customH") }
+    }
 
     private let netQueue = DispatchQueue(label: "com.zhichi.mac.server", qos: .userInteractive)
+    private let virtualDisplay = MacVirtualDisplayManager()
     private var listener: NWListener?
     private var activeSession: MacClientSession?
     private var statusTimer: Timer?
@@ -47,8 +60,21 @@ final class MacHostServer: ObservableObject {
         let savedFps = UserDefaults.standard.integer(forKey: "zhichi.mac.fps")
         self.defaultFps = savedFps > 0 ? savedFps : 60
         let savedBr = UserDefaults.standard.integer(forKey: "zhichi.mac.bitrateMbps")
-        self.defaultBitrateMbps = savedBr > 0 ? savedBr : 20
+        self.defaultBitrateMbps = savedBr > 0 ? savedBr : 35
+        let savedPreset = UserDefaults.standard.string(forKey: "zhichi.mac.vdisp.preset")
+            .flatMap(VirtualDisplayPreset.init(rawValue:)) ?? .p2560x1600
+        self.virtualDisplayPreset = savedPreset
+        if UserDefaults.standard.object(forKey: "zhichi.mac.vdisp.hidpi") != nil {
+            self.virtualDisplayHiDPI = UserDefaults.standard.bool(forKey: "zhichi.mac.vdisp.hidpi")
+        } else {
+            self.virtualDisplayHiDPI = true
+        }
+        let savedCW = UserDefaults.standard.integer(forKey: "zhichi.mac.vdisp.customW")
+        let savedCH = UserDefaults.standard.integer(forKey: "zhichi.mac.vdisp.customH")
+        self.virtualDisplayCustomW = savedCW >= 1280 ? savedCW : 2560
+        self.virtualDisplayCustomH = savedCH >= 720 ? savedCH : 1600
 
+        applyVirtualDisplay(reconfigureActiveSession: false)
         refreshEnvironment()
         start()
 
@@ -60,10 +86,42 @@ final class MacHostServer: ObservableObject {
     deinit {
         statusTimer?.invalidate()
         stop()
+        virtualDisplay.disable()
+    }
+
+    func applyVirtualDisplay(reconfigureActiveSession: Bool = true) {
+        do {
+            _ = try virtualDisplay.apply(
+                preset: virtualDisplayPreset,
+                customWidth: virtualDisplayCustomW,
+                customHeight: virtualDisplayCustomH,
+                hiDPI: virtualDisplayHiDPI,
+                refreshRate: Double(max(30, defaultFps))
+            )
+            DispatchQueue.main.async {
+                self.lastError = nil
+            }
+        } catch {
+            publishError(error.localizedDescription)
+        }
+
+        let targetId = virtualDisplay.activeDisplayID
+        let targetPixels = virtualDisplay.activePixelSize
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.refreshEnvironment()
+            if reconfigureActiveSession {
+                self?.netQueue.async {
+                    self?.activeSession?.reconfigureDisplay(targetDisplayID: targetId, preferredPixelSize: targetPixels)
+                }
+            }
+        }
     }
 
     func refreshEnvironment() {
-        let (w, h) = MacScreenCapture.mainDisplayCaptureSize()
+        let (w, h) = MacScreenCapture.captureSize(
+            for: virtualDisplay.activeDisplayID,
+            preferred: virtualDisplay.activePixelSize
+        )
         let ifaces = Self.enumerateIPv4Addresses()
         let screenOk = CGPreflightScreenCaptureAccess()
         let axOk = AXIsProcessTrusted()
@@ -168,6 +226,9 @@ final class MacHostServer: ObservableObject {
             connection: connection,
             queue: netQueue,
             secretProvider: { [weak self] in self?.secret ?? "zhichi-change-me" },
+            displayProvider: { [weak self] in
+                (self?.virtualDisplay.activeDisplayID, self?.virtualDisplay.activePixelSize)
+            },
             defaultFps: defaultFps,
             defaultBitrateKbps: defaultBitrateMbps * 1000,
             onStateChange: { [weak self] peer, fps, errorText in
@@ -238,6 +299,7 @@ private final class MacClientSession {
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let secretProvider: () -> String
+    private let displayProvider: () -> (CGDirectDisplayID?, (UInt16, UInt16)?)
     private let defaultFps: Int
     private let defaultBitrateKbps: Int
     private let onStateChange: (String?, Int, String?) -> Void
@@ -251,6 +313,7 @@ private final class MacClientSession {
     private var nonce = Data(count: 32)
     private var authenticated = false
     private var closed = false
+    private var activeFps: Int = 60
     private let inFlightLock = NSLock()
     private var inFlightVideoFrames = 0
     private let maxInFlightVideoFrames = 2
@@ -271,6 +334,7 @@ private final class MacClientSession {
         connection: NWConnection,
         queue: DispatchQueue,
         secretProvider: @escaping () -> String,
+        displayProvider: @escaping () -> (CGDirectDisplayID?, (UInt16, UInt16)?),
         defaultFps: Int,
         defaultBitrateKbps: Int,
         onStateChange: @escaping (String?, Int, String?) -> Void,
@@ -279,8 +343,10 @@ private final class MacClientSession {
         self.connection = connection
         self.queue = queue
         self.secretProvider = secretProvider
+        self.displayProvider = displayProvider
         self.defaultFps = defaultFps
         self.defaultBitrateKbps = defaultBitrateKbps
+        self.activeFps = defaultFps
         self.onStateChange = onStateChange
         self.onClosed = onClosed
     }
@@ -294,7 +360,8 @@ private final class MacClientSession {
             guard let self else { return }
             switch state {
             case .ready:
-                let (w, h) = MacScreenCapture.mainDisplayCaptureSize()
+                let (dispId, prefSize) = self.displayProvider()
+                let (w, h) = MacScreenCapture.captureSize(for: dispId, preferred: prefSize)
                 self.send(.authChallenge(
                     version: MacProto.protocolVersion,
                     nonce: self.nonce,
@@ -310,6 +377,27 @@ private final class MacClientSession {
             }
         }
         connection.start(queue: queue)
+    }
+
+    func reconfigureDisplay(targetDisplayID: CGDirectDisplayID?, preferredPixelSize: (UInt16, UInt16)?) {
+        guard authenticated, !closed else { return }
+        capture.stop()
+        encoder.requestKeyframe()
+        let fps = activeFps
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (w, h, actualId) = try await self.capture.start(
+                    fps: fps,
+                    targetDisplayID: targetDisplayID,
+                    preferredPixelSize: preferredPixelSize
+                )
+                self.injector.updateVideoSize(width: w, height: h, displayID: actualId)
+                self.encoder.requestKeyframe()
+            } catch {
+                self.onStateChange(nil, 0, "切换虚拟屏失败: \(error.localizedDescription)")
+            }
+        }
     }
 
     func close() {
@@ -454,6 +542,7 @@ private final class MacClientSession {
     }
 
     private func startStreaming(fps: Int, bitrateKbps: Int) {
+        activeFps = fps
         encoder.configure(fps: fps, bitrateKbps: bitrateKbps)
         encoder.onEncodedFrame = { [weak self] encoded in
             guard let self else { return }
@@ -509,11 +598,16 @@ private final class MacClientSession {
             self.queue.async { [weak self] in self?.close() }
         }
 
+        let (targetDisplayID, preferredPixels) = displayProvider()
         Task { [weak self] in
             guard let self else { return }
             do {
-                let (w, h) = try await self.capture.start(fps: fps)
-                self.injector.updateVideoSize(width: w, height: h)
+                let (w, h, actualDisplayID) = try await self.capture.start(
+                    fps: fps,
+                    targetDisplayID: targetDisplayID,
+                    preferredPixelSize: preferredPixels
+                )
+                self.injector.updateVideoSize(width: w, height: h, displayID: actualDisplayID)
                 self.injector.resetClipboardTracking()
                 var token: UInt64 = 0
                 _ = SecRandomCopyBytes(kSecRandomDefault, MemoryLayout<UInt64>.size, &token)

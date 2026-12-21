@@ -21,10 +21,12 @@ private struct MacHostMenuView: View {
     @State private var revealSecret = false
     @State private var editingSecret = false
     @State private var secretDraft = ""
+    @State private var customWidthText = ""
+    @State private var customHeightText = ""
     @State private var toast: String?
 
     private let fpsOptions = [30, 60]
-    private let bitrateOptions = [10, 20, 35, 50]
+    private let bitrateOptions = [20, 35, 50, 80]
 
     private var currentInterface: HostInterfaceAddress {
         if server.interfaces.isEmpty {
@@ -34,18 +36,21 @@ private struct MacHostMenuView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             headerRow
             statusCard
             addressCard
             secretCard
+            virtualDisplayCard
             qualityCard
             permissionCard
             footerRow
         }
         .padding(14)
-        .frame(width: 312)
+        .frame(width: 326)
         .onAppear {
+            customWidthText = "\(server.virtualDisplayCustomW)"
+            customHeightText = "\(server.virtualDisplayCustomH)"
             server.refreshEnvironment()
         }
     }
@@ -180,6 +185,86 @@ private struct MacHostMenuView: View {
                     Button("修改") {
                         secretDraft = server.secret
                         editingSecret = true
+                    }
+                    .font(.system(size: 11))
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var virtualDisplayCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("虚拟屏")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                Spacer()
+                if server.virtualDisplayPreset != .off {
+                    Toggle("HiDPI", isOn: Binding(
+                        get: { server.virtualDisplayHiDPI },
+                        set: { newVal in
+                            server.virtualDisplayHiDPI = newVal
+                            server.applyVirtualDisplay()
+                            showToast(newVal ? "HiDPI 已开" : "1x 原生")
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 11))
+                }
+            }
+
+            let row1: [VirtualDisplayPreset] = [.off, .p2560x1600, .p2560x1440]
+            let row2: [VirtualDisplayPreset] = [.p3072x1920, .p3840x2160, .ipadAir, .custom]
+            HStack(spacing: 4) {
+                ForEach(row1) { preset in
+                    pillButton(preset.label, selected: server.virtualDisplayPreset == preset) {
+                        server.virtualDisplayPreset = preset
+                        server.applyVirtualDisplay()
+                        showToast(preset.label)
+                    }
+                }
+            }
+            HStack(spacing: 4) {
+                ForEach(row2) { preset in
+                    pillButton(preset.label, selected: server.virtualDisplayPreset == preset) {
+                        server.virtualDisplayPreset = preset
+                        if preset != .custom {
+                            server.applyVirtualDisplay()
+                            showToast(preset.label)
+                        }
+                    }
+                }
+            }
+
+            if server.virtualDisplayPreset == .custom {
+                HStack(spacing: 6) {
+                    TextField("宽", text: $customWidthText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 72)
+                    Text("×")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    TextField("高", text: $customHeightText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 72)
+                    Spacer()
+                    Button("应用") {
+                        if let w = Int(customWidthText.trimmingCharacters(in: .whitespaces)),
+                           let h = Int(customHeightText.trimmingCharacters(in: .whitespaces)),
+                           w >= 1280, w <= 3840, h >= 720, h <= 2400 {
+                            server.virtualDisplayCustomW = w
+                            server.virtualDisplayCustomH = h
+                            server.applyVirtualDisplay()
+                            showToast("\(w)×\(h)")
+                        } else {
+                            showToast("范围 1280-3840 × 720-2400")
+                        }
                     }
                     .font(.system(size: 11))
                 }

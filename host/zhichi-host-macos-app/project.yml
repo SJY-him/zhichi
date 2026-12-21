@@ -32,6 +32,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zhichi.host.macos
+        SWIFT_OBJC_BRIDGING_HEADER: ZhichiHostMac/Display/CGVirtualDisplayBridge.h
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""

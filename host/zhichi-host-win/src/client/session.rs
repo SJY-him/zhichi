@@ -328,6 +328,8 @@ unsafe fn run_video_render_thread(
                     if vw >= 2 && vh >= 2 {
                         st.video_w = vw;
                         st.video_h = vh;
+                        st.remote_w = vw as u16;
+                        st.remote_h = vh as u16;
                     }
                     if elapsed >= Duration::from_secs(1) {
                         st.fps = ((fps_frames as f64) / elapsed.as_secs_f64()).round() as u32;

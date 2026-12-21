@@ -32,12 +32,15 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onAudioChunk: ((CapturedAudioChunk) -> Void)?
     var onStreamError: ((Error) -> Void)?
 
-    static func mainDisplayCaptureSize() -> (UInt16, UInt16) {
-        let displayId = CGMainDisplayID()
-        let bounds = CGDisplayBounds(displayId)
-        let mode = CGDisplayCopyDisplayMode(displayId)
+    static func captureSize(for displayID: CGDirectDisplayID? = nil, preferred: (UInt16, UInt16)? = nil) -> (UInt16, UInt16) {
+        if let preferred, preferred.0 >= 640, preferred.1 >= 480 {
+            return clampEvenSize(width: Int(preferred.0), height: Int(preferred.1))
+        }
+        let targetId = displayID ?? CGMainDisplayID()
+        let bounds = CGDisplayBounds(targetId)
+        let mode = CGDisplayCopyDisplayMode(targetId)
         let backingScale = NSScreen.screens
-            .first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayId })?
+            .first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == targetId })?
             .backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
         let scaledW = Int((bounds.width * backingScale).rounded())
         let scaledH = Int((bounds.height * backingScale).rounded())
@@ -46,9 +49,13 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return clampEvenSize(width: rawW, height: rawH)
     }
 
+    static func mainDisplayCaptureSize() -> (UInt16, UInt16) {
+        captureSize(for: nil, preferred: nil)
+    }
+
     private static func clampEvenSize(width: Int, height: Int) -> (UInt16, UInt16) {
         let maxW = 3840.0
-        let maxH = 2160.0
+        let maxH = 2400.0
         let w = Double(max(640, width))
         let h = Double(max(480, height))
         let scale = min(1.0, min(maxW / w, maxH / h))
@@ -66,14 +73,20 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func start(fps: Int) async throws -> (UInt16, UInt16) {
+    func start(
+        fps: Int,
+        targetDisplayID: CGDirectDisplayID? = nil,
+        preferredPixelSize: (UInt16, UInt16)? = nil
+    ) async throws -> (UInt16, UInt16, CGDirectDisplayID) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let mainId = CGMainDisplayID()
-        guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
+        let desiredId = targetDisplayID ?? CGMainDisplayID()
+        guard let display = content.displays.first(where: { $0.displayID == desiredId })
+            ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? content.displays.first else {
             throw NSError(domain: "ZhichiHostMac", code: -1, userInfo: [NSLocalizedDescriptionKey: "未找到可用显示器"])
         }
 
-        let (targetW, targetH) = Self.mainDisplayCaptureSize()
+        let (targetW, targetH) = Self.captureSize(for: display.displayID, preferred: preferredPixelSize)
         self.captureWidth = targetW
         self.captureHeight = targetH
         self.startTimeNs = DispatchTime.now().uptimeNanoseconds
@@ -97,7 +110,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         try await scStream.startCapture()
         self.stream = scStream
-        return (targetW, targetH)
+        return (targetW, targetH, display.displayID)
     }
 
     func updateFps(_ fps: Int) {
