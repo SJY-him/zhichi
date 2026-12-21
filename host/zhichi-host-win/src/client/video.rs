@@ -6,13 +6,14 @@ use std::ptr;
 use std::slice;
 use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_DESC, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory, IDXGISwapChain, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory, IDXGIFactory1, IDXGISwapChain,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Media::MediaFoundation::*;
@@ -85,6 +86,7 @@ pub struct D3D11VideoPlayer {
 
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
     vp: Option<ID3D11VideoProcessor>,
+    out_view: Option<ID3D11VideoProcessorOutputView>,
     vp_src_w: u32,
     vp_src_h: u32,
     vp_dst_w: u32,
@@ -99,24 +101,78 @@ pub struct D3D11VideoPlayer {
     layout: Nv12Layout,
     out_info: MFT_OUTPUT_STREAM_INFO,
     got_first_keyframe: bool,
+    pub zero_copy_frames: u64,
+    pub cpu_upload_frames: u64,
+    pub stream_changes: u64,
+}
+
+unsafe fn pick_best_gpu_adapter() -> Option<(IDXGIAdapter1, String)> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let mut best: Option<(IDXGIAdapter1, String, usize)> = None;
+    for idx in 0..16u32 {
+        let Ok(adapter) = factory.EnumAdapters1(idx) else {
+            break;
+        };
+        let Ok(desc) = adapter.GetDesc1() else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let vram = desc.DedicatedVideoMemory;
+        if best.as_ref().map_or(true, |(_, _, bv)| vram > *bv) {
+            best = Some((adapter, name, vram));
+        }
+    }
+    best.map(|(a, n, _)| (a, n))
 }
 
 impl D3D11VideoPlayer {
     pub unsafe fn new(hwnd: HWND, init_w: u32, init_h: u32, win_w: u32, win_h: u32) -> Result<Self> {
         let mut device = None;
         let mut context = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .context("D3D11CreateDevice")?;
+        let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        let picked = pick_best_gpu_adapter();
+        if let Some((adapter, name)) = &picked {
+            let res = D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            );
+            if res.is_ok() && device.is_some() {
+                log::info!("Client D3D11 using high-performance GPU: {name}");
+            } else {
+                device = None;
+                context = None;
+            }
+        }
+        if device.is_none() {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice")?;
+            log::info!("Client D3D11 using default hardware GPU");
+        }
         let device = device.context("missing ID3D11Device")?;
         let context = context.context("missing ID3D11DeviceContext")?;
         let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
@@ -165,6 +221,7 @@ impl D3D11VideoPlayer {
             back_buffer_h: bh,
             vp_enum: None,
             vp: None,
+            out_view: None,
             vp_src_w: 0,
             vp_src_h: 0,
             vp_dst_w: 0,
@@ -177,6 +234,9 @@ impl D3D11VideoPlayer {
             layout,
             out_info,
             got_first_keyframe: false,
+            zero_copy_frames: 0,
+            cpu_upload_frames: 0,
+            stream_changes: 0,
         };
         player.clear_black();
         Ok(player)
@@ -259,6 +319,7 @@ impl D3D11VideoPlayer {
             return;
         }
         self.context.ClearState();
+        self.out_view = None;
         self.vp = None;
         self.vp_enum = None;
         if self
@@ -293,6 +354,7 @@ impl D3D11VideoPlayer {
         data: &Bytes,
         pts_us: u64,
         is_keyframe: bool,
+        present: bool,
     ) -> Result<bool> {
         if !self.got_first_keyframe {
             if !is_keyframe {
@@ -320,13 +382,13 @@ impl D3D11VideoPlayer {
             if e.code() != MF_E_NOTACCEPTING {
                 return Err(e.into());
             }
-            self.drain_and_render()?;
+            self.drain_and_render(false)?;
             self.mft.ProcessInput(0, &sample, 0)?;
         }
-        self.drain_and_render()
+        self.drain_and_render(present)
     }
 
-    unsafe fn drain_and_render(&mut self) -> Result<bool> {
+    unsafe fn drain_and_render(&mut self, present: bool) -> Result<bool> {
         let mut presented = false;
         loop {
             let mut output = MFT_OUTPUT_DATA_BUFFER::default();
@@ -347,6 +409,7 @@ impl D3D11VideoPlayer {
             match res {
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(presented),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.stream_changes += 1;
                     let (layout, info) = Self::select_nv12_output(&self.mft)?;
                     self.layout = layout;
                     self.out_info = info;
@@ -359,6 +422,11 @@ impl D3D11VideoPlayer {
                 continue;
             }
             let Some(sample) = sample else { continue };
+            if !present {
+                // Frame decoded to keep H.264 reference chain intact; skip GPU blit/present
+                // because newer frames are already waiting in the queue.
+                continue;
+            }
             let buffer = sample.GetBufferByIndex(0)?;
 
             if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>() {
@@ -369,6 +437,7 @@ impl D3D11VideoPlayer {
                 {
                     if let Some(tex) = tex {
                         let subresource = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                        self.zero_copy_frames += 1;
                         self.render_nv12_texture(&tex, subresource)?;
                         presented = true;
                         continue;
@@ -377,6 +446,7 @@ impl D3D11VideoPlayer {
             }
 
             // Fallback: copy CPU NV12 buffer into staging/dynamic GPU NV12 texture
+            self.cpu_upload_frames += 1;
             let tex = self.upload_cpu_nv12(&buffer)?;
             self.render_nv12_texture(&tex, 0)?;
             presented = true;
@@ -534,8 +604,24 @@ impl D3D11VideoPlayer {
             },
         );
 
+        let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view = None;
+        self.video_device.CreateVideoProcessorOutputView(
+            &back_buffer,
+            &vp_enum,
+            &out_view_desc,
+            Some(&mut out_view),
+        )?;
+
         self.vp_enum = Some(vp_enum);
         self.vp = Some(vp);
+        self.out_view = out_view;
         self.vp_src_w = src_w;
         self.vp_src_h = src_h;
         self.vp_dst_w = self.back_buffer_w;
@@ -552,22 +638,7 @@ impl D3D11VideoPlayer {
 
         let vp_enum = self.vp_enum.as_ref().context("vp_enum")?;
         let vp = self.vp.as_ref().context("vp")?;
-
-        let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
-        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut out_view = None;
-        self.video_device.CreateVideoProcessorOutputView(
-            &back_buffer,
-            vp_enum,
-            &out_view_desc,
-            Some(&mut out_view),
-        )?;
-        let out_view = out_view.context("output view")?;
+        let out_view = self.out_view.as_ref().context("out_view")?;
 
         let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -627,7 +698,7 @@ impl D3D11VideoPlayer {
         };
         let blt_res = self
             .video_context
-            .VideoProcessorBlt(vp, &out_view, 0, slice::from_ref(&stream));
+            .VideoProcessorBlt(vp, out_view, 0, slice::from_ref(&stream));
         drop(ManuallyDrop::take(&mut stream.pInputSurface));
         blt_res?;
         let _ = self

@@ -306,7 +306,7 @@ unsafe fn run_video_render_thread(
     let mut stat_max_q = 0usize;
 
     loop {
-        let (resize, frame, q_len) = {
+        let (resize, frame, q_len, remaining_after_pop) = {
             let mut guard = queue.state.lock().unwrap();
             while !guard.stop && guard.resize.is_none() && guard.frames.is_empty() {
                 guard = queue.cv.wait(guard).unwrap();
@@ -317,7 +317,8 @@ unsafe fn run_video_render_thread(
             let r = guard.resize.take();
             let q = guard.frames.len();
             let f = guard.frames.pop_front();
-            (r, f, q)
+            let rem = guard.frames.len();
+            (r, f, q, rem)
         };
         stat_max_q = stat_max_q.max(q_len);
 
@@ -327,9 +328,10 @@ unsafe fn run_video_render_thread(
 
         if let Some((data, pts_us, is_kf)) = frame {
             let frame_len = data.len();
+            let should_present = remaining_after_pop == 0;
             let t0 = Instant::now();
-            match player.decode_and_present(&data, pts_us, is_kf) {
-                Ok(true) => {
+            match player.decode_and_present(&data, pts_us, is_kf, should_present) {
+                Ok(presented) => {
                     let dec_us = t0.elapsed().as_micros() as u64;
                     stat_frames += 1;
                     stat_bytes += frame_len;
@@ -337,10 +339,14 @@ unsafe fn run_video_render_thread(
                     stat_max_decode_us = stat_max_decode_us.max(dec_us);
 
                     let (vw, vh) = player.current_video_size();
-                    fps_frames += 1;
+                    if presented {
+                        fps_frames += 1;
+                    }
                     let elapsed = fps_tick.elapsed();
                     let mut st = status.lock().unwrap();
-                    st.first_frame = true;
+                    if presented {
+                        st.first_frame = true;
+                    }
                     if vw >= 2 && vh >= 2 {
                         st.video_w = vw;
                         st.video_h = vh;
@@ -357,8 +363,9 @@ unsafe fn run_video_render_thread(
                         let max_ms = stat_max_decode_us as f64 / 1000.0;
                         let avg_kb = (stat_bytes as f64 / stat_frames as f64) / 1024.0;
                         log::info!(
-                            "Client video telemetry: {}x{} fps={} rtt={}ms decode_avg={:.1}ms decode_max={:.1}ms frame_avg={:.1}KB q_max={}",
-                            vw, vh, st.fps, st.rtt_ms, avg_ms, max_ms, avg_kb, stat_max_q
+                            "Client video telemetry: {}x{} fps={} rtt={}ms decode_avg={:.1}ms decode_max={:.1}ms frame_avg={:.1}KB q_max={} zc={} cpu={} sc={}",
+                            vw, vh, st.fps, st.rtt_ms, avg_ms, max_ms, avg_kb, stat_max_q,
+                            player.zero_copy_frames, player.cpu_upload_frames, player.stream_changes
                         );
                         stat_tick = Instant::now();
                         stat_frames = 0;
@@ -368,7 +375,6 @@ unsafe fn run_video_render_thread(
                         stat_max_q = 0;
                     }
                 }
-                Ok(false) => {}
                 Err(e) => {
                     log::warn!("Client video frame decode error (rebuilding decoder): {e:#}");
                     let (vw, vh) = player.current_video_size();
