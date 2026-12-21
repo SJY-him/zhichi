@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod input;
 pub mod session;
+pub mod sps;
 pub mod video;
 pub mod window;
 

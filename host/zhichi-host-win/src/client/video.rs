@@ -109,6 +109,7 @@ pub struct D3D11VideoPlayer {
     pub frames_out: u64,
     pub last_pts_lag_ms: i64,
     last_in_pts_us: u64,
+    logged_sps: bool,
 }
 
 unsafe fn pick_best_gpu_adapter() -> Option<(IDXGIAdapter1, String)> {
@@ -246,6 +247,7 @@ impl D3D11VideoPlayer {
             frames_out: 0,
             last_pts_lag_ms: 0,
             last_in_pts_us: 0,
+            logged_sps: false,
         };
         player.clear_black();
         Ok(player)
@@ -396,12 +398,28 @@ impl D3D11VideoPlayer {
             self.got_first_keyframe = true;
         }
 
+        let patched_buf = if is_keyframe {
+            crate::client::sps::patch_annexb_sps_zero_reorder(data)
+        } else {
+            None
+        };
+        if is_keyframe && !self.logged_sps {
+            self.logged_sps = true;
+            let raw_hex = crate::client::sps::extract_sps_hex(data).unwrap_or_default();
+            let patched_hex = patched_buf
+                .as_deref()
+                .and_then(crate::client::sps::extract_sps_hex)
+                .unwrap_or_default();
+            log::info!("Client SPS zero-reorder patch: raw=[{raw_hex}] -> patched=[{patched_hex}]");
+        }
+        let slice_data: &[u8] = patched_buf.as_deref().unwrap_or(data);
+
         let sample = MFCreateSample()?;
-        let len = data.len() as u32;
+        let len = slice_data.len() as u32;
         let input = MFCreateMemoryBuffer(len)?;
         let mut ptr_bytes = ptr::null_mut();
         input.Lock(&mut ptr_bytes, None, None)?;
-        ptr::copy_nonoverlapping(data.as_ptr(), ptr_bytes, data.len());
+        ptr::copy_nonoverlapping(slice_data.as_ptr(), ptr_bytes, slice_data.len());
         input.Unlock()?;
         input.SetCurrentLength(len)?;
         sample.AddBuffer(&input)?;
@@ -803,7 +821,7 @@ mod tests {
             out_mt.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1).unwrap();
             out_mt.SetUINT32(&MF_MT_AVG_BITRATE, 10_000_000).unwrap();
             out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).unwrap();
-            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, 66).unwrap(); // Baseline
+            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, 100).unwrap(); // High Profile (like macOS High_AutoLevel)
             enc.SetOutputType(0, &out_mt, 0).unwrap();
             let in_mt = MFCreateMediaType().unwrap();
             in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
@@ -890,63 +908,98 @@ mod tests {
             eprintln!("Encoded {} packets", packets.len());
             assert!(!packets.is_empty());
 
-            let (mft, _mgr, mut layout, mut info) =
-                D3D11VideoPlayer::configure_mft(Some(&dev), 1920, 1080).unwrap();
-            let mut total_out = 0usize;
-            for (idx, (data, pts, kf)) in packets.iter().enumerate() {
-                let s = MFCreateSample().unwrap();
-                let b = MFCreateMemoryBuffer(data.len() as u32).unwrap();
-                let mut p = ptr::null_mut();
-                b.Lock(&mut p, None, None).unwrap();
-                ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-                b.Unlock().unwrap();
-                b.SetCurrentLength(data.len() as u32).unwrap();
-                s.AddBuffer(&b).unwrap();
-                s.SetSampleTime((*pts as i64) * 10).unwrap();
-                s.SetSampleDuration(166_667).unwrap();
-                if *kf { let _ = s.SetUINT32(&MFSampleExtension_CleanPoint, 1); }
-                mft.ProcessInput(0, &s, 0).unwrap();
-                let mut got = 0;
-                loop {
-                    let mut ob = MFT_OUTPUT_DATA_BUFFER::default();
-                    if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
-                        let os = MFCreateSample().unwrap();
-                        let obuf = MFCreateAlignedMemoryBuffer(
-                            info.cbSize.max((layout.stride * layout.rows * 3 / 2) as u32),
-                            info.cbAlignment.saturating_sub(1),
-                        ).unwrap();
-                        os.AddBuffer(&obuf).unwrap();
-                        ob.pSample = ManuallyDrop::new(Some(os));
-                    }
-                    let res = mft.ProcessOutput(0, slice::from_mut(&mut ob), &mut 0);
-                    let os = ManuallyDrop::take(&mut ob.pSample);
-                    drop(ManuallyDrop::take(&mut ob.pEvents));
-                    match res {
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                            let (l, i) = D3D11VideoPlayer::select_nv12_output(&mft).unwrap();
-                            layout = l;
-                            info = i;
-                            continue;
+            // 1) Simulate Apple VideoToolbox SPS (stripped VUI, no bitstream_restriction_flag)
+            //    and measure buffered frames WITHOUT patch vs WITH patch!
+            let run_decode = |label: &str, pkts: &[(Vec<u8>, u64, bool)]| -> usize {
+                let (mft, _mgr, mut layout, mut info) =
+                    D3D11VideoPlayer::configure_mft(Some(&dev), 1920, 1080).unwrap();
+                let mut total_out = 0usize;
+                for (idx, (data, pts, kf)) in pkts.iter().enumerate() {
+                    let s = MFCreateSample().unwrap();
+                    let b = MFCreateMemoryBuffer(data.len() as u32).unwrap();
+                    let mut p = ptr::null_mut();
+                    b.Lock(&mut p, None, None).unwrap();
+                    ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                    b.Unlock().unwrap();
+                    b.SetCurrentLength(data.len() as u32).unwrap();
+                    s.AddBuffer(&b).unwrap();
+                    s.SetSampleTime((*pts as i64) * 10).unwrap();
+                    s.SetSampleDuration(166_667).unwrap();
+                    if *kf { let _ = s.SetUINT32(&MFSampleExtension_CleanPoint, 1); }
+                    mft.ProcessInput(0, &s, 0).unwrap();
+                    loop {
+                        let mut ob = MFT_OUTPUT_DATA_BUFFER::default();
+                        if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {
+                            let os = MFCreateSample().unwrap();
+                            let obuf = MFCreateAlignedMemoryBuffer(
+                                info.cbSize.max((layout.stride * layout.rows * 3 / 2) as u32),
+                                info.cbAlignment.saturating_sub(1),
+                            ).unwrap();
+                            os.AddBuffer(&obuf).unwrap();
+                            ob.pSample = ManuallyDrop::new(Some(os));
                         }
-                        Err(e) => panic!("ProcessOutput err: {e}"),
-                        Ok(_) => {
-                            if let Some(os) = os {
-                                let out_pts = os.GetSampleTime().unwrap_or(0) / 10;
-                                got += 1;
-                                total_out += 1;
-                                eprintln!("  in#{idx} (pts={pts} kf={kf}) -> out#{total_out} (out_pts={out_pts}) buffered={}", (idx + 1) - total_out);
+                        let res = mft.ProcessOutput(0, slice::from_mut(&mut ob), &mut 0);
+                        let os = ManuallyDrop::take(&mut ob.pSample);
+                        drop(ManuallyDrop::take(&mut ob.pEvents));
+                        match res {
+                            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                                let (l, i) = D3D11VideoPlayer::select_nv12_output(&mft).unwrap();
+                                layout = l;
+                                info = i;
+                                continue;
+                            }
+                            Err(e) => panic!("ProcessOutput err: {e}"),
+                            Ok(_) => {
+                                if let Some(os) = os {
+                                    let out_pts = (os.GetSampleTime().unwrap_or(0) / 10) as u64;
+                                    total_out += 1;
+                                    if label == "patched-zero-reorder" {
+                                        assert_eq!(out_pts, *pts, "frame #{idx} PTS mismatch");
+                                    }
+                                }
                             }
                         }
                     }
+                    if label == "patched-zero-reorder" {
+                        assert_eq!(total_out, idx + 1, "frame #{idx} must output immediately with 0 buffering");
+                    }
+                    if idx < 3 || idx + 1 == pkts.len() {
+                        eprintln!("  [{label}] in#{} -> total_out={} buffered={}", idx + 1, total_out, (idx + 1) - total_out);
+                    }
                 }
-                if got == 0 {
-                    eprintln!("  in#{idx} (pts={pts} kf={kf}) -> NO OUTPUT YET, buffered={}", (idx + 1) - total_out);
-                }
-            }
-            assert_eq!(total_out, packets.len(), "decoder should not hold buffered frames");
-            drop(mft);
-            drop(_mgr);
+                drop(mft);
+                drop(_mgr);
+                pkts.len() - total_out
+            };
+
+            let stripped: Vec<(Vec<u8>, u64, bool)> = packets
+                .iter()
+                .map(|(d, pts, kf)| {
+                    let nd = if *kf {
+                        crate::client::sps::strip_annexb_sps_vui_for_test(d)
+                    } else {
+                        d.clone()
+                    };
+                    (nd, *pts, *kf)
+                })
+                .collect();
+            let patched: Vec<(Vec<u8>, u64, bool)> = stripped
+                .iter()
+                .map(|(d, pts, kf)| {
+                    let nd = if *kf {
+                        crate::client::sps::patch_annexb_sps_zero_reorder(d).unwrap_or_else(|| d.clone())
+                    } else {
+                        d.clone()
+                    };
+                    (nd, *pts, *kf)
+                })
+                .collect();
+
+            let buf_stripped = run_decode("stripped-no-vui", &stripped);
+            let buf_patched = run_decode("patched-zero-reorder", &patched);
+            eprintln!("SUMMARY: stripped_buffered={buf_stripped}, patched_buffered={buf_patched}");
+            assert_eq!(buf_patched, 0, "patched SPS must yield 0 buffered frames");
             drop(enc);
             drop(dev);
             let _ = MFShutdown();
