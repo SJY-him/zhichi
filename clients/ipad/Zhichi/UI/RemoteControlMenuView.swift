@@ -40,7 +40,11 @@ struct RemoteControlMenuView: View {
     }
 
     private var palette: ZhichiPalette { ZhichiPalette(colorScheme) }
-    private var fpsChoices: [Int] { mode.isVirtualDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120] }
+    private var isMacHost: Bool { session.hostOs == .macOS }
+    private var fpsChoices: [Int] {
+        if isMacHost { return [30, 60] }
+        return mode.isVirtualDisplay ? [30, HostProfile.displayRefreshRate] : [30, 60, 90, 120]
+    }
     private let vdispRow1: [VirtualDisplayResolutionPreset] = [.native, .fhd, .wuxga, .qhd]
     private let vdispRow2: [VirtualDisplayResolutionPreset] = [.wqxga, .uhd, .custom]
     private let bitrateChoices = [10, 20, 35, 50, 80]
@@ -261,7 +265,7 @@ struct RemoteControlMenuView: View {
     private var controlTab: some View {
         VStack(spacing: 12) {
             cardGroup {
-                if mode != .window {
+                if !isMacHost && mode != .window {
                     toggleRow(
                         "隐私屏",
                         isOn: Binding(
@@ -272,52 +276,56 @@ struct RemoteControlMenuView: View {
                     rowDivider
                 }
                 toggleRow("远程音频", isOn: $audioEnabled)
-                rowDivider
-                toggleRow("远程麦克风", isOn: Binding(
-                    get: { session.micEnabled },
-                    set: { session.setMicEnabled($0) }
-                ))
-                if let notice = session.micStatusNotice {
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundColor(palette.secondaryText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 10)
-                }
-                rowDivider
-                Group {
-                    toggleRow("远程摄像头", isOn: Binding(
-                        get: { session.cameraEnabled },
-                        set: { session.setCameraEnabled($0) }
+                if !isMacHost {
+                    rowDivider
+                    toggleRow("远程麦克风", isOn: Binding(
+                        get: { session.micEnabled },
+                        set: { session.setMicEnabled($0) }
                     ))
-                    if session.cameraEnabled {
-                        actionRow(session.cameraBackFacing ? "切换前置摄像头" : "切换后置摄像头",
-                                  icon: "arrow.triangle.2.circlepath.camera") {
-                            session.toggleCameraFacing()
-                        }
-                    }
-                    if let notice = session.cameraStatusNotice {
+                    if let notice = session.micStatusNotice {
                         Text(notice)
                             .font(.footnote)
                             .foregroundColor(palette.secondaryText)
-                            .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 14)
                             .padding(.bottom, 10)
                     }
                     rowDivider
+                    Group {
+                        toggleRow("远程摄像头", isOn: Binding(
+                            get: { session.cameraEnabled },
+                            set: { session.setCameraEnabled($0) }
+                        ))
+                        if session.cameraEnabled {
+                            actionRow(session.cameraBackFacing ? "切换前置摄像头" : "切换后置摄像头",
+                                      icon: "arrow.triangle.2.circlepath.camera") {
+                                session.toggleCameraFacing()
+                            }
+                        }
+                        if let notice = session.cameraStatusNotice {
+                            Text(notice)
+                                .font(.footnote)
+                                .foregroundColor(palette.secondaryText)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 10)
+                        }
+                    }
                 }
-                if mode != .window {
-                    toggleRow("自动剪贴板", isOn: $autoClipboardSync)
+                if isMacHost || mode != .window {
                     rowDivider
+                    toggleRow("自动剪贴板", isOn: $autoClipboardSync)
                 }
                 Group {
+                    rowDivider
                     toggleRow("虚拟鼠标", isOn: $virtualMouseActive)
-                    rowDivider
-                    toggleRow("远程手柄", isOn: $gamepadEnabled)
-                    rowDivider
-                    toggleRow("手柄震动", isOn: $gamepadRumble)
+                    if !isMacHost {
+                        rowDivider
+                        toggleRow("远程手柄", isOn: $gamepadEnabled)
+                        rowDivider
+                        toggleRow("手柄震动", isOn: $gamepadRumble)
+                    }
                     rowDivider
                     toggleRow("锁定画布", isOn: $canvasLocked)
                 }
@@ -378,14 +386,16 @@ struct RemoteControlMenuView: View {
                     }
                 }
                 rowDivider
-                if mode != .window {
-                    actionRow("任务管理器", icon: "cpu") {
-                        sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
-                        isPresented = false
+                if isMacHost || mode != .window {
+                    if !isMacHost {
+                        actionRow("任务管理器", icon: "cpu") {
+                            sendCombo([0xE0, 0xE1, 0x29]) // Ctrl + Shift + Esc
+                            isPresented = false
+                        }
+                        rowDivider
                     }
-                    rowDivider
                     actionRow("锁定远程电脑", icon: "lock") {
-                        sendCombo([0xE3, 0x0F]) // Win + L
+                        sendCombo(isMacHost ? [0xE0, 0xE3, 0x14] : [0xE3, 0x0F]) // Ctrl+Cmd+Q or Win+L
                         isPresented = false
                     }
                     rowDivider
@@ -490,53 +500,55 @@ struct RemoteControlMenuView: View {
 
     private var displayTab: some View {
         VStack(spacing: 12) {
-            cardGroup {
-                Picker("显示模式", selection: Binding(
-                    get: { mode },
-                    set: { if $0 != mode { onSwitchMode($0) } }
-                )) {
-                    ForEach(RemoteDisplayMode.allCases, id: \.self) { option in
-                        Text(option.rawValue).tag(option)
+            if !isMacHost {
+                cardGroup {
+                    Picker("显示模式", selection: Binding(
+                        get: { mode },
+                        set: { if $0 != mode { onSwitchMode($0) } }
+                    )) {
+                        ForEach(RemoteDisplayMode.allCases, id: \.self) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(10)
+                    if mode == .window {
+                        rowDivider
+                        actionRow("选择其他窗口", icon: "macwindow") { onSwitchMode(.window) }
+                    } else if mode == .virtualDisplay {
+                        rowDivider
+                        actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
+                            sendCombo([0xE3, 0xE1, 0x4F])
+                            isPresented = false
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .padding(10)
-                if mode == .window {
-                    rowDivider
-                    actionRow("选择其他窗口", icon: "macwindow") { onSwitchMode(.window) }
-                } else if mode == .virtualDisplay {
-                    rowDivider
-                    actionRow("将当前窗口移到下一屏", icon: "rectangle.on.rectangle") {
-                        sendCombo([0xE3, 0xE1, 0x4F])
-                        isPresented = false
-                    }
+                if mode.isVirtualDisplay {
+                    virtualResolutionCard
                 }
-            }
-            if mode.isVirtualDisplay {
-                virtualResolutionCard
-            }
-            cardGroup {
-                toggleRow(
-                    "4:4:4 色彩",
-                    isOn: Binding(
-                        get: { session.is444Active },
-                        set: { enabled in
-                            session.setChroma444(enabled)
-                            onPersistStreamConfig(nil, nil, nil, enabled)
-                        }
+                cardGroup {
+                    toggleRow(
+                        "4:4:4 色彩",
+                        isOn: Binding(
+                            get: { session.is444Active },
+                            set: { enabled in
+                                session.setChroma444(enabled)
+                                onPersistStreamConfig(nil, nil, nil, enabled)
+                            }
+                        )
                     )
-                )
-                rowDivider
-                toggleRow(
-                    "TCP 视频直传",
-                    isOn: Binding(
-                        get: { session.useTcpVideo },
-                        set: { enabled in
-                            session.setTcpVideoMode(enabled)
-                            onPersistStreamConfig(nil, nil, enabled, nil)
-                        }
+                    rowDivider
+                    toggleRow(
+                        "TCP 视频直传",
+                        isOn: Binding(
+                            get: { session.useTcpVideo },
+                            set: { enabled in
+                                session.setTcpVideoMode(enabled)
+                                onPersistStreamConfig(nil, nil, enabled, nil)
+                            }
+                        )
                     )
-                )
+                }
             }
 
             VStack(alignment: .leading, spacing: 9) {

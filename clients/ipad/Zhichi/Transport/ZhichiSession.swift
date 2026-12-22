@@ -172,11 +172,14 @@ final class ZhichiSession: ObservableObject {
         )
     }
 
+    private var effectiveTcpVideo: Bool {
+        (hostProfile?.preferTcpVideo ?? false) || serverUdpPort == 0
+    }
+
     private func handleAppDidBecomeActive() {
         queue.async { [weak self] in
             guard let self, self.tcpConn != nil, self.sessionToken != 0 else { return }
-            let wantTcp = self.hostProfile?.preferTcpVideo ?? false
-            if !wantTcp {
+            if !self.effectiveTcpVideo {
                 let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: self.sessionToken)
                 self.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
             }
@@ -554,6 +557,10 @@ final class ZhichiSession: ObservableObject {
         let shouldStartUdp = !enabled
         queue.async { [weak self] in
             guard let self else { return }
+            if !enabled && self.serverUdpPort == 0 {
+                DispatchQueue.main.async { self.useTcpVideo = true }
+                return
+            }
             self.hostProfile?.preferTcpVideo = enabled
             let gen = self.connectionGen
             let token = self.sessionToken
@@ -567,6 +574,7 @@ final class ZhichiSession: ObservableObject {
     }
 
     func queryTextCaret() {
+        guard hostOs == .windows else { return }
         send(.queryTextCaret)
     }
 
@@ -1213,7 +1221,7 @@ final class ZhichiSession: ObservableObject {
             self.serverUdpPort = serverUdpPort
             self.negotiatedCodec = codec
             self.lastPongAt = Date()
-            let wantTcp = hostProfile?.preferTcpVideo ?? false
+            let wantTcp = effectiveTcpVideo
             DispatchQueue.main.async {
                 self.activeCodec = codec
                 self.is444Active = codec.is444
@@ -1322,9 +1330,8 @@ final class ZhichiSession: ObservableObject {
 
         let tcpWork = DispatchWorkItem { [weak self] in
             guard let self, self.connectionGen == gen else { return }
-            let wantTcp = self.hostProfile?.preferTcpVideo ?? false
             // Only fall back to full TCP if TCP keyframes succeeded while UDP P-frames are blocked.
-            if !wantTcp && self.totalFramesReceived > 0 && self.udpFramesReceived == 0 {
+            if !self.effectiveTcpVideo && self.totalFramesReceived > 0 && self.udpFramesReceived == 0 {
                 self.setTcpVideoMode(true)
             }
         }
@@ -1409,8 +1416,7 @@ final class ZhichiSession: ObservableObject {
             self.checkFileTimeouts(now)
             let nowUs = UInt64(now.timeIntervalSince1970 * 1_000_000)
             self.send(.ping(clientTsUs: nowUs))
-            let wantTcp = self.hostProfile?.preferTcpVideo ?? false
-            if self.sessionToken != 0 && !wantTcp {
+            if self.sessionToken != 0 && !self.effectiveTcpVideo {
                 let bindPkt = ZhichiProto.makeUdpBindPacket(sessionToken: self.sessionToken)
                 self.udpConn?.send(content: bindPkt, completion: .contentProcessed { _ in })
             }

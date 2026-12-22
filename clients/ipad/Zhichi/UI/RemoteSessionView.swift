@@ -43,6 +43,8 @@ struct RemoteSessionView: View {
     @State private var mode: RemoteDisplayMode = .desktop
     @State private var returnMode: RemoteDisplayMode = .desktop
     private var windowOnly: Bool { mode == .window }
+    private var isMacHost: Bool { session.hostOs == .macOS }
+    private var effectiveTouchMode: Bool { isMacHost ? false : touchMode }
 
     private var pointerLockAllowed: Bool {
         session.state == .connected && !showControlMenu && !showKeymapMenu && !keymapStore.editing && !showNativeKeyboard
@@ -55,10 +57,10 @@ struct RemoteSessionView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                // 1. Metal video + native input + IME avoidance (real Windows cursor is in video)
+                // 1. Metal video + native input + IME avoidance (real host cursor is in video)
                 RemoteCanvasRepresentable(
                     session: session,
-                    touchMode: touchMode,
+                    touchMode: effectiveTouchMode,
                     canvasLocked: canvasLocked,
                     mouseSpeed: mouseSpeed,
                     scrollSpeed: scrollSpeed,
@@ -405,20 +407,22 @@ struct RemoteSessionView: View {
                 Text("等待画面")
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundColor(palette.primaryText)
-                Button("切换 TCP") {
-                    session.setTcpVideoMode(true)
-                    hostStore.updateStreamSettings(id: profile.id, mode: mode, preferTcpVideo: true)
+                if !session.useTcpVideo && !isMacHost {
+                    Button("切换 TCP") {
+                        session.setTcpVideoMode(true)
+                        hostStore.updateStreamSettings(id: profile.id, mode: mode, preferTcpVideo: true)
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(palette.primaryText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(palette.controlFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(palette.border, lineWidth: 0.6)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(palette.primaryText)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(palette.controlFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(palette.border, lineWidth: 0.6)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             case .disconnected:
                 Text("已断开")
                     .font(.system(size: 14.5, weight: .medium))
@@ -492,17 +496,23 @@ struct RemoteSessionView: View {
                     showNativeKeyboard.toggle()
                 }
             }
-            toolbarIcon(touchMode ? "hand.tap" : "computermouse", highlighted: false) {
-                touchMode.toggle()
+            if isMacHost {
+                toolbarIcon("computermouse", highlighted: virtualMouseActive) {
+                    virtualMouseActive.toggle()
+                }
+            } else {
+                toolbarIcon(touchMode ? "hand.tap" : "computermouse", highlighted: false) {
+                    touchMode.toggle()
+                }
+                toolbarIcon("gamecontroller", highlighted: keymapStore.enabled) {
+                    showKeymapMenu = true
+                }
+                toolbarIcon(session.micEnabled ? "mic.fill" : "mic.slash", highlighted: session.micEnabled) {
+                    session.setMicEnabled(!session.micEnabled)
+                }
+                .accessibilityLabel("远程麦克风")
             }
-            toolbarIcon("gamecontroller", highlighted: keymapStore.enabled) {
-                showKeymapMenu = true
-            }
-            toolbarIcon(session.micEnabled ? "mic.fill" : "mic.slash", highlighted: session.micEnabled) {
-                session.setMicEnabled(!session.micEnabled)
-            }
-            .accessibilityLabel("远程麦克风")
-            toolbarIcon("ellipsis", highlighted: showControlMenu || virtualMouseActive) {
+            toolbarIcon("ellipsis", highlighted: showControlMenu || (!isMacHost && virtualMouseActive)) {
                 showControlMenu = true
             }
 

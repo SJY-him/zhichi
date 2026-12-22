@@ -67,6 +67,10 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
     private var mousePrimaryMoved: Bool = false
     private var mouseLongPressFired: Bool = false
     private var mouseLongPressWork: DispatchWorkItem?
+    private var lastMouseTapUpTime: Date = .distantPast
+    private var lastMouseTapUpPoint: CGPoint = .zero
+    private var mouseDragArmed: Bool = false
+    private var mouseDragActive: Bool = false
     private var mouseTouchRemX: Double = 0
     private var mouseTouchRemY: Double = 0
 
@@ -247,14 +251,24 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
         cancelMouseLongPress()
         if activePencilTouch != nil {
             activePencilTouch = nil
-            session.send(.penEvent(
-                phase: .up,
-                flags: 0,
-                x: Int32(pencilLastRemote.x),
-                y: Int32(pencilLastRemote.y),
-                pressure: 0
-            ))
+            if session.hostOs == .macOS {
+                session.send(.mouseButton(button: .left, down: false))
+            } else {
+                session.send(.penEvent(
+                    phase: .up,
+                    flags: 0,
+                    x: Int32(pencilLastRemote.x),
+                    y: Int32(pencilLastRemote.y),
+                    pressure: 0
+                ))
+            }
         }
+        if mouseDragActive {
+            mouseDragActive = false
+            session.send(.mouseButton(button: .left, down: false))
+        }
+        mouseDragArmed = false
+        lastMouseTapUpTime = .distantPast
         if !touchSlots.isEmpty {
             let slots = Array(touchSlots.values)
             touchSlots.removeAll()
@@ -283,12 +297,16 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             activeKeyboardHeight = keyboardHeight
 
             pendingCaretFallback?.cancel()
-            session.queryTextCaret()
-            let fallback = DispatchWorkItem { [weak self] in
-                self?.applyAvoidanceForRect(nil)
+            if session.hostOs == .macOS {
+                applyAvoidanceForRect(nil)
+            } else {
+                session.queryTextCaret()
+                let fallback = DispatchWorkItem { [weak self] in
+                    self?.applyAvoidanceForRect(nil)
+                }
+                pendingCaretFallback = fallback
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: fallback)
             }
-            pendingCaretFallback = fallback
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: fallback)
         } else {
             pendingCaretFallback?.cancel()
             pendingCaretFallback = nil
@@ -381,14 +399,19 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             let key = ObjectIdentifier(touch)
             let loc = touch.location(in: mtkView)
 
-            // Apple Pencil always streams directly to native Windows Ink (PT_PEN)
+            // Apple Pencil streams directly to Windows Ink (PT_PEN), or absolute mouse on macOS
             if touch.type == .pencil {
                 guard let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) else { continue }
                 recordRemoteInteraction(remote)
                 activePencilTouch = key
                 pencilLastRemote = remote
-                let p = extractPenPressure(touch)
-                session.send(.penEvent(phase: .down, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: p))
+                if session.hostOs == .macOS {
+                    session.send(.mouseMoveAbsolute(x: Int32(remote.x), y: Int32(remote.y)))
+                    session.send(.mouseButton(button: .left, down: true))
+                } else {
+                    let p = extractPenPressure(touch)
+                    session.send(.penEvent(phase: .down, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: p))
+                }
                 continue
             }
 
@@ -403,21 +426,32 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
                 continue
             }
 
-            // Relative-mouse touch mode (1-finger move/tap/long-press-right-click + 2-finger scroll/zoom/right-tap)
+            // Relative-mouse touch mode (1-finger move/tap/tap-and-drag/long-press-right-click + 2-finger scroll/zoom/right-tap)
             mouseTouches[key] = loc
             if mouseTouches.count == 1 && !twoFingerActive {
                 if let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) {
                     recordRemoteInteraction(remote)
                 }
+                let sinceLastTap = Date().timeIntervalSince(lastMouseTapUpTime)
+                let distFromLastTap = hypot(loc.x - lastMouseTapUpPoint.x, loc.y - lastMouseTapUpPoint.y)
+                mouseDragArmed = sinceLastTap < 0.30 && distFromLastTap < 36
+                mouseDragActive = false
                 mousePrimaryTouch = key
                 mousePrimaryDownPoint = loc
                 mousePrimaryMoved = false
                 mouseLongPressFired = false
                 mouseTouchRemX = 0
                 mouseTouchRemY = 0
-                scheduleMouseLongPress(for: key)
+                if !mouseDragArmed {
+                    scheduleMouseLongPress(for: key)
+                }
             } else if mouseTouches.count == 2 {
                 cancelMouseLongPress()
+                if mouseDragActive {
+                    mouseDragActive = false
+                    session.send(.mouseButton(button: .left, down: false))
+                }
+                mouseDragArmed = false
                 let pts = Array(mouseTouches.values)
                 let mid = CGPoint(x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5)
                 let dist = max(1.0, hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y))
@@ -450,8 +484,12 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             if touch.type == .pencil && activePencilTouch == key {
                 if let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) {
                     pencilLastRemote = remote
-                    let p = extractPenPressure(touch)
-                    session.send(.penEvent(phase: .move, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: p))
+                    if session.hostOs == .macOS {
+                        session.send(.mouseMoveAbsolute(x: Int32(remote.x), y: Int32(remote.y)))
+                    } else {
+                        let p = extractPenPressure(touch)
+                        session.send(.penEvent(phase: .move, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: p))
+                    }
                 }
                 continue
             }
@@ -468,7 +506,14 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             if mouseTouches[key] != nil {
                 if !twoFingerActive && mousePrimaryTouch == key, let prev = mouseTouches[key] {
                     let totalDist = hypot(loc.x - mousePrimaryDownPoint.x, loc.y - mousePrimaryDownPoint.y)
-                    if totalDist > 8 {
+                    if mouseDragArmed && !mouseDragActive && totalDist > 5 {
+                        mouseDragActive = true
+                        mousePrimaryMoved = true
+                        cancelMouseLongPress()
+                        let gen = UIImpactFeedbackGenerator(style: .light)
+                        gen.impactOccurred()
+                        session.send(.mouseButton(button: .left, down: true))
+                    } else if totalDist > 8 {
                         mousePrimaryMoved = true
                         cancelMouseLongPress()
                     }
@@ -511,8 +556,12 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
 
             if touch.type == .pencil && activePencilTouch == key {
                 activePencilTouch = nil
-                let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) ?? pencilLastRemote
-                session.send(.penEvent(phase: phase, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: 0))
+                if session.hostOs == .macOS {
+                    session.send(.mouseButton(button: .left, down: false))
+                } else {
+                    let remote = renderer.viewPointToRemote(loc, viewSize: mtkView.bounds.size) ?? pencilLastRemote
+                    session.send(.penEvent(phase: phase, flags: 0, x: Int32(remote.x), y: Int32(remote.y), pressure: 0))
+                }
                 continue
             }
 
@@ -528,11 +577,24 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             if mouseTouches.removeValue(forKey: key) != nil {
                 if mousePrimaryTouch == key {
                     cancelMouseLongPress()
-                    if phase == .up && !twoFingerActive && !mousePrimaryMoved && !mouseLongPressFired {
+                    if mouseDragActive {
+                        mouseDragActive = false
+                        session.send(.mouseButton(button: .left, down: false))
+                        lastMouseTapUpTime = .distantPast
+                    } else if phase == .up && !twoFingerActive && !mousePrimaryMoved && !mouseLongPressFired {
                         recordRemoteInteraction(session.cursorPosition)
                         session.send(.mouseButton(button: .left, down: true))
                         session.send(.mouseButton(button: .left, down: false))
+                        if mouseDragArmed {
+                            lastMouseTapUpTime = .distantPast
+                        } else {
+                            lastMouseTapUpTime = Date()
+                            lastMouseTapUpPoint = loc
+                        }
+                    } else if mousePrimaryMoved || mouseLongPressFired {
+                        lastMouseTapUpTime = .distantPast
                     }
+                    mouseDragArmed = false
                     mousePrimaryTouch = nil
                 }
 
@@ -613,8 +675,9 @@ final class RemoteCanvasViewController: UIViewController, UIGestureRecognizerDel
             mtkView.setNeedsDisplay()
         } else {
             // Two-finger remote mouse wheel scroll
-            let dMidX = Double(mid.x - twoFingerPrevMid.x) * scrollSpeed * 2.2
-            let dMidY = Double(mid.y - twoFingerPrevMid.y) * scrollSpeed * 2.2
+            let sign = reverseScroll ? -1.0 : 1.0
+            let dMidX = Double(mid.x - twoFingerPrevMid.x) * scrollSpeed * 2.2 * sign
+            let dMidY = Double(mid.y - twoFingerPrevMid.y) * scrollSpeed * 2.2 * sign
             twoFingerScrollRemX += dMidX
             twoFingerScrollRemY += dMidY
             let sx = Int(twoFingerScrollRemX.rounded(.towardZero))
