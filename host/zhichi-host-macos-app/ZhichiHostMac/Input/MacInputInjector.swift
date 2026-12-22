@@ -11,12 +11,17 @@ final class MacInputInjector {
     private let eventSource: CGEventSource?
     private let moveLock = NSLock()
     private var pendingAbsMove: (Int32, Int32)?
+    private var pendingRelMove: (Int32, Int32) = (0, 0)
+    private var hasPendingRelMove = false
     private var moveScheduled = false
 
     private var targetDisplayID: CGDirectDisplayID?
     private var videoWidth: Double = 1920
     private var videoHeight: Double = 1080
     private var cursorPoint: CGPoint = .zero
+    private var hasCursorPoint = false
+    private var deltaRemX: Double = 0
+    private var deltaRemY: Double = 0
 
     private var pressedButtons: Set<MacProto.MouseButton> = []
     private var pressedKeys: Set<UInt16> = [] // USB HID codes
@@ -52,56 +57,102 @@ final class MacInputInjector {
     func mouseMoveAbsolute(x: Int32, y: Int32) {
         moveLock.lock()
         pendingAbsMove = (x, y)
+        pendingRelMove = (0, 0)
+        hasPendingRelMove = false
         let shouldSchedule = !moveScheduled
         moveScheduled = true
         moveLock.unlock()
 
         guard shouldSchedule else { return }
         queue.async { [weak self] in
-            self?.flushPendingAbsoluteMove()
+            self?.flushPendingMoves()
         }
     }
 
-    private func flushPendingAbsoluteMove() {
+    private func flushPendingMoves() {
         moveLock.lock()
-        let next = pendingAbsMove
+        let nextAbs = pendingAbsMove
         pendingAbsMove = nil
+        let nextRel = hasPendingRelMove ? pendingRelMove : nil
+        pendingRelMove = (0, 0)
+        hasPendingRelMove = false
         moveScheduled = false
         moveLock.unlock()
 
-        guard let (x, y) = next else { return }
-        let bounds = CGDisplayBounds(self.targetDisplayID ?? CGMainDisplayID())
-        let nx = max(0.0, min(1.0, Double(x) / max(1.0, self.videoWidth - 1.0)))
-        let ny = max(0.0, min(1.0, Double(y) / max(1.0, self.videoHeight - 1.0)))
-        let pt = CGPoint(
-            x: bounds.origin.x + nx * max(1.0, bounds.width - 1.0),
-            y: bounds.origin.y + ny * max(1.0, bounds.height - 1.0)
-        )
-        self.cursorPoint = pt
-        self.postPointerMove(to: pt)
+        if let (x, y) = nextAbs {
+            let bounds = CGDisplayBounds(self.targetDisplayID ?? CGMainDisplayID())
+            let nx = max(0.0, min(1.0, Double(x) / max(1.0, self.videoWidth - 1.0)))
+            let ny = max(0.0, min(1.0, Double(y) / max(1.0, self.videoHeight - 1.0)))
+            let pt = CGPoint(
+                x: bounds.origin.x + nx * max(1.0, bounds.width - 1.0),
+                y: bounds.origin.y + ny * max(1.0, bounds.height - 1.0)
+            )
+            var deltaX: Int64 = 0
+            var deltaY: Int64 = 0
+            if self.hasCursorPoint {
+                self.deltaRemX += Double(pt.x - self.cursorPoint.x)
+                self.deltaRemY += Double(pt.y - self.cursorPoint.y)
+                deltaX = Int64(self.deltaRemX.rounded(.towardZero))
+                deltaY = Int64(self.deltaRemY.rounded(.towardZero))
+                self.deltaRemX -= Double(deltaX)
+                self.deltaRemY -= Double(deltaY)
+            } else {
+                self.hasCursorPoint = true
+            }
+            self.cursorPoint = pt
+            self.postPointerMove(to: pt, deltaX: deltaX, deltaY: deltaY)
+        }
+
+        if let (dx, dy) = nextRel, dx != 0 || dy != 0 {
+            let bounds = CGDisplayBounds(self.targetDisplayID ?? CGMainDisplayID())
+            if !self.hasCursorPoint {
+                self.cursorPoint = CGEvent(source: nil)?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
+                self.hasCursorPoint = true
+            }
+            let scaleX = bounds.width / max(1.0, self.videoWidth)
+            let scaleY = bounds.height / max(1.0, self.videoHeight)
+            let fdx = Double(dx) * scaleX
+            let fdy = Double(dy) * scaleY
+            self.deltaRemX += fdx
+            self.deltaRemY += fdy
+            let deltaX = Int64(self.deltaRemX.rounded(.towardZero))
+            let deltaY = Int64(self.deltaRemY.rounded(.towardZero))
+            self.deltaRemX -= Double(deltaX)
+            self.deltaRemY -= Double(deltaY)
+
+            let nx = max(bounds.minX, min(bounds.maxX - 1, self.cursorPoint.x + fdx))
+            let ny = max(bounds.minY, min(bounds.maxY - 1, self.cursorPoint.y + fdy))
+            let pt = CGPoint(x: nx, y: ny)
+            self.cursorPoint = pt
+            self.postPointerMove(to: pt, deltaX: deltaX, deltaY: deltaY)
+        }
     }
 
     func mouseMoveRelative(dx: Int16, dy: Int16) {
+        guard dx != 0 || dy != 0 else { return }
+        moveLock.lock()
+        pendingRelMove.0 = pendingRelMove.0 &+ Int32(dx)
+        pendingRelMove.1 = pendingRelMove.1 &+ Int32(dy)
+        hasPendingRelMove = true
+        let shouldSchedule = !moveScheduled
+        moveScheduled = true
+        moveLock.unlock()
+
+        guard shouldSchedule else { return }
         queue.async { [weak self] in
-            guard let self else { return }
-            let bounds = CGDisplayBounds(self.targetDisplayID ?? CGMainDisplayID())
-            let current = CGEvent(source: nil)?.location ?? self.cursorPoint
-            let scaleX = bounds.width / max(1.0, self.videoWidth)
-            let scaleY = bounds.height / max(1.0, self.videoHeight)
-            let nx = max(bounds.minX, min(bounds.maxX - 1, current.x + Double(dx) * scaleX))
-            let ny = max(bounds.minY, min(bounds.maxY - 1, current.y + Double(dy) * scaleY))
-            let pt = CGPoint(x: nx, y: ny)
-            self.cursorPoint = pt
-            self.postPointerMove(to: pt)
+            self?.flushPendingMoves()
         }
     }
 
     func mouseButton(_ button: MacProto.MouseButton, down: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.flushPendingAbsoluteMove()
-            let pt = self.cursorPoint == .zero ? (CGEvent(source: nil)?.location ?? .zero) : self.cursorPoint
+            self.flushPendingMoves()
+            let pt = self.hasCursorPoint ? self.cursorPoint : (CGEvent(source: nil)?.location ?? .zero)
             self.cursorPoint = pt
+            self.hasCursorPoint = true
+            self.deltaRemX = 0
+            self.deltaRemY = 0
 
             if down {
                 self.pressedButtons.insert(button)
@@ -290,18 +341,28 @@ final class MacInputInjector {
 
     // MARK: - Helpers
 
-    private func postPointerMove(to pt: CGPoint) {
+    private func postPointerMove(to pt: CGPoint, deltaX: Int64, deltaY: Int64) {
         let moveType: CGEventType
         let cgButton: CGMouseButton
+        var buttonNumber: Int64? = nil
         if pressedButtons.contains(.left) {
             moveType = .leftMouseDragged
             cgButton = .left
         } else if pressedButtons.contains(.right) {
             moveType = .rightMouseDragged
             cgButton = .right
-        } else if pressedButtons.contains(.middle) || pressedButtons.contains(.back) || pressedButtons.contains(.forward) {
+        } else if pressedButtons.contains(.middle) {
             moveType = .otherMouseDragged
             cgButton = .center
+            buttonNumber = 2
+        } else if pressedButtons.contains(.back) {
+            moveType = .otherMouseDragged
+            cgButton = .center
+            buttonNumber = 3
+        } else if pressedButtons.contains(.forward) {
+            moveType = .otherMouseDragged
+            cgButton = .center
+            buttonNumber = 4
         } else {
             moveType = .mouseMoved
             cgButton = .left
@@ -309,6 +370,15 @@ final class MacInputInjector {
 
         if let ev = CGEvent(mouseEventSource: eventSource, mouseType: moveType, mouseCursorPosition: pt, mouseButton: cgButton) {
             ev.flags = activeModifiers
+            if deltaX != 0 {
+                ev.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
+            }
+            if deltaY != 0 {
+                ev.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
+            }
+            if let buttonNumber {
+                ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            }
             ev.post(tap: .cghidEventTap)
         }
     }

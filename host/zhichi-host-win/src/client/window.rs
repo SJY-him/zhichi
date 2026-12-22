@@ -23,7 +23,11 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_F11, VK_LWIN, VK_MENU, VK_RWIN,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F11, VK_LWIN, VK_MENU, VK_RWIN,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, ShellExecuteW,
@@ -48,19 +52,33 @@ static INTERCEPT_WIN_KEY: AtomicBool = AtomicBool::new(false);
 
 const WM_APP_WIN_KEY: u32 = WM_APP + 61;
 
+const BTN_LEFT: u8 = 1 << 0;
+const BTN_RIGHT: u8 = 1 << 1;
+const BTN_MIDDLE: u8 = 1 << 2;
+const BTN_BACK: u8 = 1 << 3;
+const BTN_FORWARD: u8 = 1 << 4;
+
 struct ViewerState {
     hwnd: HWND,
     cfg: ClientConnectConfig,
     session: Option<ClientSessionHandle>,
     pressed_hids: HashSet<u16>,
+    pressed_buttons: u8,
     fullscreen: bool,
     saved_style: i32,
     saved_rect: RECT,
     hook: Option<HHOOK>,
     hide_local_cursor: bool,
+    relative_mouse_lock: bool,
+    relative_anchor: Option<POINT>,
+    rel_rem_x: f64,
+    rel_rem_y: f64,
+    pending_rel_dx: i32,
+    pending_rel_dy: i32,
     last_sent_mouse: Option<(i32, i32)>,
     pending_mouse: Option<(i32, i32)>,
     last_mouse_send: Instant,
+    last_rel_send: Instant,
 }
 
 impl ViewerState {
@@ -139,6 +157,242 @@ impl ViewerState {
         }
     }
 
+    fn button_bit(button: MouseButtonKind) -> u8 {
+        match button {
+            MouseButtonKind::Left => BTN_LEFT,
+            MouseButtonKind::Right => BTN_RIGHT,
+            MouseButtonKind::Middle => BTN_MIDDLE,
+            MouseButtonKind::Back => BTN_BACK,
+            MouseButtonKind::Forward => BTN_FORWARD,
+        }
+    }
+
+    fn is_relative_mouse_active(&self) -> bool {
+        self.relative_mouse_lock || (self.pressed_buttons & (BTN_RIGHT | BTN_MIDDLE)) != 0
+    }
+
+    fn capture_relative_anchor(&mut self) {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                self.relative_anchor = Some(pt);
+            }
+        }
+    }
+
+    fn release_all_mouse_buttons(&mut self, release_capture: bool) {
+        self.flush_pending_mouse();
+        let mask = self.pressed_buttons;
+        self.pressed_buttons = 0;
+        self.relative_mouse_lock = false;
+        self.relative_anchor = None;
+        self.rel_rem_x = 0.0;
+        self.rel_rem_y = 0.0;
+        if release_capture {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if let Some(session) = &self.session {
+            for (bit, btn) in [
+                (BTN_LEFT, MouseButtonKind::Left),
+                (BTN_RIGHT, MouseButtonKind::Right),
+                (BTN_MIDDLE, MouseButtonKind::Middle),
+                (BTN_BACK, MouseButtonKind::Back),
+                (BTN_FORWARD, MouseButtonKind::Forward),
+            ] {
+                if (mask & bit) != 0 {
+                    session.send(ControlMessage::MouseButton {
+                        button: btn,
+                        down: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_mouse_button(&mut self, button: MouseButtonKind, down: bool, lparam: Option<LPARAM>) {
+        let bit = Self::button_bit(button);
+        let was_relative = self.is_relative_mouse_active();
+        if !was_relative {
+            if let Some(lp) = lparam {
+                if let Some((rx, ry)) = self.map_mouse_xy(lp) {
+                    self.send_mouse_move(rx, ry, true);
+                }
+            }
+        } else {
+            self.flush_pending_mouse();
+        }
+
+        if down {
+            if self.pressed_buttons == 0 {
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            self.pressed_buttons |= bit;
+        } else {
+            self.pressed_buttons &= !bit;
+            if self.pressed_buttons == 0 && !self.relative_mouse_lock {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+
+        let now_relative = self.is_relative_mouse_active();
+        if now_relative && !was_relative {
+            self.rel_rem_x = 0.0;
+            self.rel_rem_y = 0.0;
+            self.pending_rel_dx = 0;
+            self.pending_rel_dy = 0;
+            self.capture_relative_anchor();
+        } else if !now_relative && was_relative {
+            self.relative_anchor = None;
+            self.rel_rem_x = 0.0;
+            self.rel_rem_y = 0.0;
+        }
+
+        if let Some(session) = &self.session {
+            session.send(ControlMessage::MouseButton { button, down });
+        }
+    }
+
+    fn mouse_scale_to_remote(&self) -> (f64, f64) {
+        let Some(session) = &self.session else {
+            return (1.0, 1.0);
+        };
+        let snap = session.snapshot();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let vp = ViewportRect::fit(cw, ch, snap.video_w.max(2), snap.video_h.max(2));
+        let sx = snap.remote_w.max(2) as f64 / vp.width.max(1) as f64;
+        let sy = snap.remote_h.max(2) as f64 / vp.height.max(1) as f64;
+        (sx, sy)
+    }
+
+    fn enqueue_relative_mouse(&mut self, raw_dx: i32, raw_dy: i32) {
+        if raw_dx == 0 && raw_dy == 0 {
+            return;
+        }
+        let (sx, sy) = self.mouse_scale_to_remote();
+        self.rel_rem_x += raw_dx as f64 * sx;
+        self.rel_rem_y += raw_dy as f64 * sy;
+        let ix = self.rel_rem_x.trunc() as i32;
+        let iy = self.rel_rem_y.trunc() as i32;
+        self.rel_rem_x -= ix as f64;
+        self.rel_rem_y -= iy as f64;
+        if ix == 0 && iy == 0 {
+            return;
+        }
+        self.pending_rel_dx = self.pending_rel_dx.saturating_add(ix);
+        self.pending_rel_dy = self.pending_rel_dy.saturating_add(iy);
+        let now = Instant::now();
+        if now.duration_since(self.last_rel_send) >= Duration::from_millis(8) {
+            self.flush_pending_relative();
+        }
+    }
+
+    fn flush_pending_relative(&mut self) {
+        let dx = self.pending_rel_dx;
+        let dy = self.pending_rel_dy;
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.pending_rel_dx = 0;
+        self.pending_rel_dy = 0;
+        self.last_rel_send = Instant::now();
+        if let Some(session) = &self.session {
+            session.send(ControlMessage::MouseMoveRelative {
+                dx: dx.clamp(-32000, 32000) as i16,
+                dy: dy.clamp(-32000, 32000) as i16,
+            });
+        }
+    }
+
+    fn recenter_cursor_if_needed(&self) {
+        let Some(anchor) = self.relative_anchor else {
+            return;
+        };
+        unsafe {
+            let mut cur = POINT::default();
+            if GetCursorPos(&mut cur).is_ok() {
+                if (cur.x - anchor.x).abs() > 40 || (cur.y - anchor.y).abs() > 40 {
+                    let _ = SetCursorPos(anchor.x, anchor.y);
+                }
+            }
+        }
+    }
+
+    fn handle_raw_mouse_input(&mut self, lparam: LPARAM) {
+        let connected = self
+            .session
+            .as_ref()
+            .map(|s| matches!(s.snapshot().phase, ConnectionPhase::Connected))
+            .unwrap_or(false);
+        if !connected {
+            return;
+        }
+        let rel_active = self.is_relative_mouse_active();
+        let left_drag = (self.pressed_buttons & BTN_LEFT) != 0;
+        if !rel_active && !left_drag {
+            return;
+        }
+
+        unsafe {
+            let hraw = HRAWINPUT(lparam.0 as *mut _);
+            let mut raw = RAWINPUT::default();
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let got = GetRawInputData(
+                hraw,
+                RID_INPUT,
+                Some(&mut raw as *mut _ as *mut _),
+                &mut size,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if got == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+                return;
+            }
+            let mouse = raw.data.mouse;
+            // Ignore absolute digitizer/touchpad packets (MOUSE_MOVE_ABSOLUTE = 0x01);
+            // only consume true relative hardware deltas.
+            if (mouse.usFlags.0 & 0x01) != 0 {
+                return;
+            }
+            let dx = mouse.lLastX;
+            let dy = mouse.lLastY;
+            if dx == 0 && dy == 0 {
+                return;
+            }
+            if rel_active {
+                self.enqueue_relative_mouse(dx, dy);
+                self.recenter_cursor_if_needed();
+            } else if left_drag {
+                // During left-drag (e.g. Alt+Left orbit), keep exact 1:1 absolute tracking inside
+                // the viewport and only spill over into relative deltas when pinned at an edge.
+                if let Some((lx, ly)) = self.last_sent_mouse {
+                    if let Some(session) = &self.session {
+                        let snap = session.snapshot();
+                        let max_x = snap.remote_w.saturating_sub(1) as i32;
+                        let max_y = snap.remote_h.saturating_sub(1) as i32;
+                        let edge_x = (lx <= 0 && dx < 0) || (lx >= max_x && dx > 0);
+                        let edge_y = (ly <= 0 && dy < 0) || (ly >= max_y && dy > 0);
+                        if edge_x || edge_y {
+                            self.enqueue_relative_mouse(
+                                if edge_x { dx } else { 0 },
+                                if edge_y { dy } else { 0 },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn send_mouse_move(&mut self, rx: i32, ry: i32, force: bool) {
         if self.last_sent_mouse == Some((rx, ry)) {
             self.pending_mouse = None;
@@ -162,6 +416,7 @@ impl ViewerState {
         if let Some((rx, ry)) = self.pending_mouse.take() {
             self.send_mouse_move(rx, ry, true);
         }
+        self.flush_pending_relative();
     }
 
     fn map_mouse_xy(&self, lparam: LPARAM) -> Option<(i32, i32)> {
@@ -196,6 +451,7 @@ impl ViewerState {
                 ""
             };
             let mute = if self.cfg.audio_enabled { "" } else { " · 静音" };
+            let rel_tag = if self.relative_mouse_lock { " · 相对鼠标" } else { "" };
             let xfer = snap
                 .transfer_notice
                 .as_deref()
@@ -206,7 +462,7 @@ impl ViewerState {
                     format!("咫尺 · 正在连接 {}:{} ...", self.cfg.host, self.cfg.port)
                 }
                 ConnectionPhase::Connected => format!(
-                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{} · F11全屏 · Ctrl+Alt+T文件",
+                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{}{} · F11全屏 · Ctrl+Alt+T文件",
                     self.cfg.host,
                     os_label,
                     snap.video_w,
@@ -215,6 +471,7 @@ impl ViewerState {
                     snap.rtt_ms,
                     keymap,
                     mute,
+                    rel_tag,
                     xfer
                 ),
                 ConnectionPhase::Failed(err) => {
@@ -425,19 +682,36 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
         let session = ClientSessionHandle::start(cfg.clone(), hwnd, cw, ch);
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0).ok();
 
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: RAWINPUTDEVICE_FLAGS(0),
+            hwndTarget: hwnd,
+        };
+        let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+
+        let now = Instant::now() - Duration::from_secs(1);
         let state = Box::new(ViewerState {
             hwnd,
             cfg,
             session: Some(session),
             pressed_hids: HashSet::new(),
+            pressed_buttons: 0,
             fullscreen: false,
             saved_style: 0,
             saved_rect: RECT::default(),
             hook,
             hide_local_cursor: true,
+            relative_mouse_lock: false,
+            relative_anchor: None,
+            rel_rem_x: 0.0,
+            rel_rem_y: 0.0,
+            pending_rel_dx: 0,
+            pending_rel_dy: 0,
             last_sent_mouse: None,
             pending_mouse: None,
-            last_mouse_send: Instant::now() - Duration::from_secs(1),
+            last_mouse_send: now,
+            last_rel_send: now,
         });
         let raw_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
@@ -568,6 +842,19 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_KILLFOCUS => {
             INTERCEPT_WIN_KEY.store(false, Ordering::Relaxed);
             state.release_all_keys();
+            state.release_all_mouse_buttons(true);
+            state.update_title();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if HWND(lparam.0 as *mut _) != hwnd && state.pressed_buttons != 0 {
+                state.release_all_mouse_buttons(false);
+                state.update_title();
+            }
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            state.handle_raw_mouse_input(lparam);
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -588,75 +875,35 @@ unsafe extern "system" fn viewer_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
-            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
-                state.send_mouse_move(rx, ry, false);
+            if !state.is_relative_mouse_active() {
+                if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
+                    state.send_mouse_move(rx, ry, false);
+                }
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
-                state.send_mouse_move(rx, ry, true);
-                if let Some(session) = &state.session {
-                    session.send(ControlMessage::MouseButton {
-                        button: MouseButtonKind::Left,
-                        down: true,
-                    });
-                }
-            }
+            state.handle_mouse_button(MouseButtonKind::Left, true, Some(lparam));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
-                state.send_mouse_move(rx, ry, true);
-            }
-            if let Some(session) = &state.session {
-                session.send(ControlMessage::MouseButton {
-                    button: MouseButtonKind::Left,
-                    down: false,
-                });
-            }
+            state.handle_mouse_button(MouseButtonKind::Left, false, Some(lparam));
             LRESULT(0)
         }
         WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
-            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
-                state.send_mouse_move(rx, ry, true);
-                if let Some(session) = &state.session {
-                    session.send(ControlMessage::MouseButton {
-                        button: MouseButtonKind::Right,
-                        down: true,
-                    });
-                }
-            }
+            state.handle_mouse_button(MouseButtonKind::Right, true, Some(lparam));
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            if let Some((rx, ry)) = state.map_mouse_xy(lparam) {
-                state.send_mouse_move(rx, ry, true);
-            }
-            if let Some(session) = &state.session {
-                session.send(ControlMessage::MouseButton {
-                    button: MouseButtonKind::Right,
-                    down: false,
-                });
-            }
+            state.handle_mouse_button(MouseButtonKind::Right, false, Some(lparam));
             LRESULT(0)
         }
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
-            if let Some(session) = &state.session {
-                session.send(ControlMessage::MouseButton {
-                    button: MouseButtonKind::Middle,
-                    down: true,
-                });
-            }
+            state.handle_mouse_button(MouseButtonKind::Middle, true, Some(lparam));
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            if let Some(session) = &state.session {
-                session.send(ControlMessage::MouseButton {
-                    button: MouseButtonKind::Middle,
-                    down: false,
-                });
-            }
+            state.handle_mouse_button(MouseButtonKind::Middle, false, Some(lparam));
             LRESULT(0)
         }
         WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
@@ -667,9 +914,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                 MouseButtonKind::Forward
             };
             let down = msg != WM_XBUTTONUP;
-            if let Some(session) = &state.session {
-                session.send(ControlMessage::MouseButton { button, down });
-            }
+            state.handle_mouse_button(button, down, Some(lparam));
             LRESULT(1)
         }
         WM_MOUSEWHEEL => {
@@ -730,6 +975,22 @@ unsafe extern "system" fn viewer_wnd_proc(
                     }
                     return LRESULT(0);
                 }
+                if ctrl_down && alt_down && vk == b'G' as u16 {
+                    state.relative_mouse_lock = !state.relative_mouse_lock;
+                    if state.relative_mouse_lock {
+                        state.capture_relative_anchor();
+                        state.rel_rem_x = 0.0;
+                        state.rel_rem_y = 0.0;
+                        SetCapture(hwnd);
+                    } else {
+                        state.relative_anchor = None;
+                        if state.pressed_buttons == 0 {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    state.update_title();
+                    return LRESULT(0);
+                }
                 if ctrl_down && alt_down && vk == b'T' as u16 {
                     state.release_all_keys();
                     state.open_file_menu();
@@ -771,6 +1032,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let _ = UnhookWindowsHookEx(hook);
             }
             state.release_all_keys();
+            state.release_all_mouse_buttons(true);
             if let Some(mut session) = state.session.take() {
                 session.shutdown();
             }
