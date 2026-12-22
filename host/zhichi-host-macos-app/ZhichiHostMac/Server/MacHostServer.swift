@@ -52,6 +52,16 @@ final class MacHostServer: ObservableObject {
             keepAlive.setEnabled(keepAliveEnabled)
         }
     }
+    @Published var launchAtLogin: Bool {
+        didSet {
+            if !MacLaunchAgent.setEnabled(launchAtLogin) {
+                DispatchQueue.main.async { self.launchAtLogin = MacLaunchAgent.isEnabled() }
+            }
+        }
+    }
+    @Published var shareDirPath: String {
+        didSet { UserDefaults.standard.set(shareDirPath, forKey: "zhichi.mac.shareDir") }
+    }
 
     private let netQueue = DispatchQueue(label: "com.zhichi.mac.server", qos: .userInteractive)
     private let virtualDisplay = MacVirtualDisplayManager()
@@ -85,6 +95,8 @@ final class MacHostServer: ObservableObject {
         } else {
             self.keepAliveEnabled = true
         }
+        self.launchAtLogin = MacLaunchAgent.isEnabled()
+        self.shareDirPath = UserDefaults.standard.string(forKey: "zhichi.mac.shareDir") ?? ""
 
         keepAlive.setEnabled(keepAliveEnabled)
         keepAlive.onSystemWake = { [weak self] in
@@ -137,6 +149,36 @@ final class MacHostServer: ObservableObject {
                 }
             }
         }
+    }
+
+    var effectiveShareURL: URL {
+        let trimmed = shareDirPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return URL(fileURLWithPath: trimmed, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Downloads/ZhichiShare", isDirectory: true)
+    }
+
+    func chooseShareFolder() {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.directoryURL = self.effectiveShareURL
+            if panel.runModal() == .OK, let url = panel.url {
+                self.shareDirPath = url.path
+            }
+        }
+    }
+
+    func openShareFolder() {
+        let url = effectiveShareURL
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
     }
 
     func refreshEnvironment() {
@@ -253,6 +295,9 @@ final class MacHostServer: ObservableObject {
             displayProvider: { [weak self] in
                 (self?.virtualDisplay.activeDisplayID, self?.virtualDisplay.activePixelSize)
             },
+            shareDirProvider: { [weak self] in
+                self?.effectiveShareURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/ZhichiShare", isDirectory: true)
+            },
             defaultFps: defaultFps,
             defaultBitrateKbps: defaultBitrateMbps * 1000,
             onStateChange: { [weak self] peer, fps, errorText in
@@ -324,6 +369,7 @@ private final class MacClientSession {
     private let queue: DispatchQueue
     private let secretProvider: () -> String
     private let displayProvider: () -> (CGDirectDisplayID?, (UInt16, UInt16)?)
+    private let shareDirProvider: () -> URL
     private let defaultFps: Int
     private let defaultBitrateKbps: Int
     private let onStateChange: (String?, Int, String?) -> Void
@@ -332,6 +378,7 @@ private final class MacClientSession {
     private let capture = MacScreenCapture()
     private let encoder = MacVideoEncoder()
     private let injector = MacInputInjector()
+    private var fileShare: MacFileShareSession?
 
     private var recvBuffer = Data()
     private var nonce = Data(count: 32)
@@ -359,6 +406,7 @@ private final class MacClientSession {
         queue: DispatchQueue,
         secretProvider: @escaping () -> String,
         displayProvider: @escaping () -> (CGDirectDisplayID?, (UInt16, UInt16)?),
+        shareDirProvider: @escaping () -> URL,
         defaultFps: Int,
         defaultBitrateKbps: Int,
         onStateChange: @escaping (String?, Int, String?) -> Void,
@@ -368,11 +416,30 @@ private final class MacClientSession {
         self.queue = queue
         self.secretProvider = secretProvider
         self.displayProvider = displayProvider
+        self.shareDirProvider = shareDirProvider
         self.defaultFps = defaultFps
         self.defaultBitrateKbps = defaultBitrateKbps
         self.activeFps = defaultFps
         self.onStateChange = onStateChange
         self.onClosed = onClosed
+        self.fileShare = MacFileShareSession(
+            shareDirProvider: shareDirProvider,
+            sendControl: { [weak self] msg in
+                self?.queue.async { [weak self] in self?.send(msg) }
+            },
+            sendBulk: { [weak self] msg, done in
+                guard let self else { done(); return }
+                self.queue.async { [weak self] in
+                    guard let self, !self.closed else { done(); return }
+                    let data = msg.encodeFramed()
+                    guard !data.isEmpty else { done(); return }
+                    self.connection.send(content: data, completion: .contentProcessed { [weak self] err in
+                        if err != nil { self?.close() }
+                        done()
+                    })
+                }
+            }
+        )
     }
 
     func start() {
@@ -429,6 +496,8 @@ private final class MacClientSession {
         closed = true
         clipboardTimer?.cancel()
         clipboardTimer = nil
+        fileShare?.close()
+        fileShare = nil
         capture.stop()
         encoder.stop()
         injector.releaseAll()
@@ -547,6 +616,10 @@ private final class MacClientSession {
             injector.keyEvent(usbHid: usbHid, down: down)
         case let .clipboardText(text):
             injector.setClipboardText(text)
+        case let .clipboardImage(data):
+            injector.setClipboardImage(data)
+        case .fileListRequest, .fileDownloadRequest, .fileOffer, .fileChunk, .fileComplete, .fileAck, .fileCancel:
+            fileShare?.handle(message)
         case .authResponse, .unsupported:
             break
         }
@@ -661,11 +734,16 @@ private final class MacClientSession {
         timer.schedule(deadline: .now() + 0.4, repeating: 0.35)
         timer.setEventHandler { [weak self] in
             guard let self, !self.closed else { return }
-            self.injector.pollClipboardText { [weak self] text in
+            self.injector.pollClipboard { [weak self] update in
                 guard let self else { return }
                 self.queue.async { [weak self] in
                     guard let self, !self.closed else { return }
-                    self.send(.clipboardText(text))
+                    switch update {
+                    case let .text(text):
+                        self.send(.clipboardText(text))
+                    case let .image(png):
+                        self.send(.clipboardImage(png))
+                    }
                 }
             }
         }

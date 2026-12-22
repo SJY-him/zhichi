@@ -1,14 +1,18 @@
 use crate::client::audio::ClientAudioPlayer;
+use crate::client::files::{local_share_dir, sanitize_filename, IncomingDownload, CHUNK_SIZE, MAX_FILE_SIZE};
 use crate::client::video::D3D11VideoPlayer;
 use crate::client::ClientConnectConfig;
+use crate::clipboard_img::{read_clipboard_image, write_clipboard_image};
 use crate::sysinfo::{clipboard_sequence_number, read_clipboard_text, write_clipboard_text};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::HWND;
@@ -16,7 +20,8 @@ use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FU
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use zhichi_proto::{
     clipboard_hash, compute_auth_hmac, read_control_message, write_control_message, ControlMessage,
-    HostOs, VideoCodec, VideoControlAction, VIDEO_FLAG_KEYFRAME,
+    HostOs, SharedFileEntry, VideoCodec, VideoControlAction, MAX_CLIPBOARD_IMAGE,
+    VIDEO_FLAG_KEYFRAME,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +42,9 @@ pub struct SessionStatus {
     pub fps: u32,
     pub rtt_ms: u32,
     pub first_frame: bool,
+    pub remote_files: Vec<SharedFileEntry>,
+    pub transfer_notice: Option<String>,
+    pub transfer_notice_until: Option<Instant>,
 }
 
 impl Default for SessionStatus {
@@ -51,8 +59,17 @@ impl Default for SessionStatus {
             fps: 0,
             rtt_ms: 0,
             first_frame: false,
+            remote_files: Vec::new(),
+            transfer_notice: None,
+            transfer_notice_until: None,
         }
     }
+}
+
+pub enum FileCommand {
+    RefreshList,
+    UploadPaths(Vec<PathBuf>),
+    DownloadName(String),
 }
 
 struct PendingVideo {
@@ -128,6 +145,7 @@ pub struct ClientSessionHandle {
     status: Arc<Mutex<SessionStatus>>,
     stop: Arc<AtomicBool>,
     tx: Mutex<Option<mpsc::Sender<ControlMessage>>>,
+    tx_file: Mutex<Option<mpsc::UnboundedSender<FileCommand>>>,
     video_queue: Arc<VideoQueue>,
     audio: Arc<ClientAudioPlayer>,
     net_thread: Option<JoinHandle<()>>,
@@ -142,7 +160,9 @@ impl ClientSessionHandle {
         let audio = Arc::new(ClientAudioPlayer::start(cfg.audio_enabled));
 
         let (tx_ctrl, rx_ctrl) = mpsc::channel::<ControlMessage>(512);
+        let (tx_file, rx_file) = mpsc::unbounded_channel::<FileCommand>();
         let tx_holder = Mutex::new(Some(tx_ctrl.clone()));
+        let tx_file_holder = Mutex::new(Some(tx_file));
 
         let hwnd_raw = hwnd.0 as isize;
         let vq = video_queue.clone();
@@ -174,6 +194,7 @@ impl ClientSessionHandle {
                             cfg,
                             rx_ctrl,
                             tx_ctrl,
+                            rx_file,
                             st_n.clone(),
                             stop_n.clone(),
                             vq_n,
@@ -201,6 +222,7 @@ impl ClientSessionHandle {
             status,
             stop,
             tx: tx_holder,
+            tx_file: tx_file_holder,
             video_queue,
             audio,
             net_thread,
@@ -210,6 +232,11 @@ impl ClientSessionHandle {
 
     pub fn snapshot(&self) -> SessionStatus {
         let g = self.status.lock().unwrap();
+        let active_notice = match (&g.transfer_notice, g.transfer_notice_until) {
+            (Some(msg), Some(until)) if Instant::now() < until => Some(msg.clone()),
+            (Some(msg), None) => Some(msg.clone()),
+            _ => None,
+        };
         SessionStatus {
             phase: g.phase.clone(),
             host_os: g.host_os,
@@ -220,6 +247,29 @@ impl ClientSessionHandle {
             fps: g.fps,
             rtt_ms: g.rtt_ms,
             first_frame: g.first_frame,
+            remote_files: g.remote_files.clone(),
+            transfer_notice: active_notice,
+            transfer_notice_until: g.transfer_notice_until,
+        }
+    }
+
+    pub fn refresh_remote_files(&self) {
+        if let Some(tx) = self.tx_file.lock().unwrap().as_ref() {
+            let _ = tx.send(FileCommand::RefreshList);
+        }
+    }
+
+    pub fn upload_files(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            if let Some(tx) = self.tx_file.lock().unwrap().as_ref() {
+                let _ = tx.send(FileCommand::UploadPaths(paths));
+            }
+        }
+    }
+
+    pub fn download_remote_file(&self, name: String) {
+        if let Some(tx) = self.tx_file.lock().unwrap().as_ref() {
+            let _ = tx.send(FileCommand::DownloadName(name));
         }
     }
 
@@ -250,6 +300,7 @@ impl ClientSessionHandle {
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         *self.tx.lock().unwrap() = None;
+        *self.tx_file.lock().unwrap() = None;
         self.video_queue.stop();
         if let Some(t) = self.net_thread.take() {
             let _ = t.join();
@@ -392,10 +443,18 @@ unsafe fn run_video_render_thread(
     Ok(())
 }
 
+fn set_transfer_notice(status: &Arc<Mutex<SessionStatus>>, text: String, ttl_secs: Option<u64>) {
+    let mut g = status.lock().unwrap();
+    g.transfer_notice = Some(text);
+    g.transfer_notice_until = ttl_secs.map(|s| Instant::now() + Duration::from_secs(s));
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_network_loop(
     cfg: ClientConnectConfig,
     mut rx_ctrl: mpsc::Receiver<ControlMessage>,
     tx_ctrl: mpsc::Sender<ControlMessage>,
+    mut rx_file: mpsc::UnboundedReceiver<FileCommand>,
     status: Arc<Mutex<SessionStatus>>,
     stop: Arc<AtomicBool>,
     video_queue: Arc<VideoQueue>,
@@ -490,16 +549,25 @@ async fn run_network_loop(
     )
     .await?;
 
+    let (tx_bulk, mut rx_bulk) = mpsc::channel::<ControlMessage>(16);
+    let next_transfer_id = Arc::new(AtomicU32::new(1));
+
+    // Fetch remote shared file list right after connecting.
+    let _ = tx_ctrl.try_send(ControlMessage::FileListRequest);
+
     let last_clip_hash: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(
-        read_clipboard_text().map(|t| clipboard_hash(t.as_bytes())),
+        read_clipboard_text()
+            .map(|t| clipboard_hash(t.as_bytes()))
+            .or_else(|| read_clipboard_image().map(|img| clipboard_hash(&img))),
     ));
     let last_clip_seq = Arc::new(AtomicU32::new(clipboard_sequence_number()));
     let ping_epoch = Instant::now();
     let ping_counter = Arc::new(AtomicU64::new(0));
 
-    // Periodic Ping + local clipboard text sync task
+    // Periodic Ping + local clipboard text/image sync task
     let bg_stop = stop.clone();
     let bg_tx = tx_ctrl.clone();
+    let bg_bulk = tx_bulk.clone();
     let bg_hash = last_clip_hash.clone();
     let bg_seq = last_clip_seq.clone();
     let bg_ping = ping_counter.clone();
@@ -525,23 +593,144 @@ async fn run_network_loop(
                         *guard = Some(h);
                         let _ = bg_tx.try_send(ControlMessage::ClipboardText(text));
                     }
+                } else if let Some(img) = read_clipboard_image()
+                    .filter(|d| !d.is_empty() && d.len() <= MAX_CLIPBOARD_IMAGE)
+                {
+                    let h = clipboard_hash(&img);
+                    let mut guard = bg_hash.lock().unwrap();
+                    if *guard != Some(h) {
+                        *guard = Some(h);
+                        let _ = bg_bulk.try_send(ControlMessage::ClipboardImage(img.into()));
+                    }
                 }
             }
         }
     });
 
-    // Dedicated writer task
+    // Dedicated file upload/download command runner (keeps file I/O off input/video loops)
+    let file_stop = stop.clone();
+    let file_ctrl = tx_ctrl.clone();
+    let file_bulk = tx_bulk.clone();
+    let file_status = status.clone();
+    let file_id_gen = next_transfer_id.clone();
+    let file_task = tokio::spawn(async move {
+        while let Some(cmd) = rx_file.recv().await {
+            if file_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match cmd {
+                FileCommand::RefreshList => {
+                    let _ = file_ctrl.send(ControlMessage::FileListRequest).await;
+                }
+                FileCommand::DownloadName(name) => {
+                    let id = file_id_gen.fetch_add(1, Ordering::Relaxed);
+                    set_transfer_notice(&file_status, format!("正在拉取 {name}..."), None);
+                    let _ = file_ctrl
+                        .send(ControlMessage::FileDownloadRequest { transfer_id: id, name })
+                        .await;
+                }
+                FileCommand::UploadPaths(paths) => {
+                    for path in paths {
+                        if file_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some(raw_name) = path.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let Some(name) = sanitize_filename(raw_name) else {
+                            set_transfer_notice(&file_status, format!("跳过无效文件名 {raw_name}"), Some(4));
+                            continue;
+                        };
+                        let Ok(meta) = tokio::fs::metadata(&path).await else {
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
+                            set_transfer_notice(&file_status, format!("无法发送 {name}"), Some(4));
+                            continue;
+                        }
+                        let size = meta.len();
+                        let Ok(mut f) = tokio::fs::File::open(&path).await else {
+                            continue;
+                        };
+                        let id = file_id_gen.fetch_add(1, Ordering::Relaxed);
+                        set_transfer_notice(&file_status, format!("上传 {name} 0%"), None);
+                        if file_bulk
+                            .send(ControlMessage::FileOffer {
+                                transfer_id: id,
+                                name: name.clone(),
+                                size,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let mut offset = 0u64;
+                        let mut last_pct = 0u64;
+                        let mut failed = false;
+                        while offset < size && !file_stop.load(Ordering::Relaxed) {
+                            let want = (size - offset).min(CHUNK_SIZE as u64) as usize;
+                            let mut buf = vec![0u8; want];
+                            if f.read_exact(&mut buf).await.is_err() {
+                                failed = true;
+                                break;
+                            }
+                            if file_bulk
+                                .send(ControlMessage::FileChunk {
+                                    transfer_id: id,
+                                    offset,
+                                    data: buf.into(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                            offset += want as u64;
+                            let pct = (offset * 100) / size.max(1);
+                            if pct >= last_pct + 5 || offset == size {
+                                last_pct = pct;
+                                set_transfer_notice(&file_status, format!("上传 {name} {pct}%"), None);
+                            }
+                        }
+                        if failed {
+                            let _ = file_ctrl.send(ControlMessage::FileCancel { transfer_id: id }).await;
+                            set_transfer_notice(&file_status, format!("上传失败 {name}"), Some(4));
+                        } else if !file_stop.load(Ordering::Relaxed) {
+                            let _ = file_bulk.send(ControlMessage::FileComplete { transfer_id: id }).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Dedicated writer task: always prioritize control/input over bulk file/image chunks
     let writer_stop = stop.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx_ctrl.recv().await {
+        loop {
             if writer_stop.load(Ordering::Relaxed) {
                 break;
             }
+            let msg = tokio::select! {
+                biased;
+                m = rx_ctrl.recv() => match m {
+                    Some(m) => m,
+                    None => break,
+                },
+                m = rx_bulk.recv() => match m {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             if write_control_message(&mut writer, &msg).await.is_err() {
                 break;
             }
         }
     });
+
+    let mut active_download: Option<IncomingDownload> = None;
 
     // Main reader loop
     let read_res: Result<()> = loop {
@@ -591,12 +780,82 @@ async fn run_network_loop(
                         last_clip_seq.store(clipboard_sequence_number(), Ordering::Relaxed);
                     }
                 }
+                ControlMessage::ClipboardImage(data) => {
+                    if !data.is_empty() && data.len() <= MAX_CLIPBOARD_IMAGE {
+                        let h = clipboard_hash(&data);
+                        *last_clip_hash.lock().unwrap() = Some(h);
+                        write_clipboard_image(&data);
+                        last_clip_seq.store(clipboard_sequence_number(), Ordering::Relaxed);
+                    }
+                }
+                ControlMessage::FileListResponse(entries) => {
+                    status.lock().unwrap().remote_files = entries;
+                }
+                ControlMessage::FileOffer {
+                    transfer_id,
+                    name,
+                    size,
+                } => {
+                    active_download = None;
+                    let dir = local_share_dir();
+                    match IncomingDownload::start(&dir, transfer_id, &name, size) {
+                        Ok(dl) => {
+                            set_transfer_notice(&status, format!("下载 {} 0%", dl.name), None);
+                            active_download = Some(dl);
+                        }
+                        Err(e) => {
+                            set_transfer_notice(&status, format!("下载失败: {e}"), Some(4));
+                            let _ = tx_ctrl.try_send(ControlMessage::FileCancel { transfer_id });
+                        }
+                    }
+                }
+                ControlMessage::FileChunk {
+                    transfer_id,
+                    offset,
+                    data,
+                } => {
+                    if let Some(dl) = active_download.as_mut().filter(|d| d.id == transfer_id) {
+                        if let Err(e) = dl.write_chunk(offset, &data) {
+                            set_transfer_notice(&status, format!("下载失败: {e}"), Some(4));
+                            active_download = None;
+                            let _ = tx_ctrl.try_send(ControlMessage::FileCancel { transfer_id });
+                        } else {
+                            let pct = (dl.written * 100) / dl.size.max(1);
+                            set_transfer_notice(&status, format!("下载 {} {pct}%", dl.name), None);
+                        }
+                    }
+                }
+                ControlMessage::FileComplete { transfer_id } => {
+                    if active_download.as_ref().is_some_and(|d| d.id == transfer_id) {
+                        let dl = active_download.take().unwrap();
+                        match dl.finish() {
+                            Ok(saved) => {
+                                set_transfer_notice(&status, format!("已下载 {saved}"), Some(5));
+                                let _ = tx_ctrl.try_send(ControlMessage::FileAck {
+                                    transfer_id,
+                                    ok: true,
+                                    message: saved,
+                                });
+                            }
+                            Err(e) => {
+                                set_transfer_notice(&status, format!("保存失败: {e}"), Some(5));
+                            }
+                        }
+                    }
+                }
+                ControlMessage::FileAck { ok, message, .. } => {
+                    if ok {
+                        set_transfer_notice(&status, format!("已发送 {message}"), Some(5));
+                        let _ = tx_ctrl.try_send(ControlMessage::FileListRequest);
+                    } else {
+                        set_transfer_notice(&status, format!("传输失败: {message}"), Some(5));
+                    }
+                }
                 _ => {}
             },
             Ok(Ok(None)) => break Ok(()),
             Ok(Err(e)) => break Err(e),
             Err(_) => {
-                // Keep-alive check: request keyframe if stream went quiet
                 let _ = tx_ctrl.try_send(ControlMessage::Ping {
                     client_ts_us: ping_epoch.elapsed().as_micros() as u64,
                 });
@@ -604,8 +863,10 @@ async fn run_network_loop(
         }
     };
 
+    drop(active_download);
     stop.store(true, Ordering::Release);
     bg_task.abort();
+    file_task.abort();
     writer_task.abort();
     read_res
 }

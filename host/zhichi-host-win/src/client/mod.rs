@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod files;
 pub mod input;
 pub mod session;
 pub mod sps;

@@ -4,6 +4,7 @@ import Foundation
 enum MacProto {
     static let protocolVersion: UInt16 = 4
     static let maxFrameLen: Int = 16 * 1024 * 1024
+    static let maxClipboardImage: Int = 12 * 1024 * 1024
     static let videoFlagKeyframe: UInt8 = 0x01
 
     enum HostOs: UInt8 {
@@ -75,6 +76,12 @@ enum MacProto {
     }
 }
 
+struct MacSharedFileEntry: Equatable {
+    let name: String
+    let size: UInt64
+    let modifiedUnixMs: UInt64
+}
+
 enum MacIncomingMessage {
     case authResponse(
         hmac: Data,
@@ -95,6 +102,14 @@ enum MacIncomingMessage {
     case mouseWheel(dx: Int16, dy: Int16)
     case keyEvent(usbHid: UInt16, down: Bool)
     case clipboardText(String)
+    case clipboardImage(Data)
+    case fileListRequest
+    case fileDownloadRequest(transferId: UInt32, name: String)
+    case fileOffer(transferId: UInt32, name: String, size: UInt64)
+    case fileChunk(transferId: UInt32, offset: UInt64, data: Data)
+    case fileComplete(transferId: UInt32)
+    case fileAck(transferId: UInt32, ok: Bool, message: String)
+    case fileCancel(transferId: UInt32)
     case unsupported(UInt8)
 
     static func decode(payload: Data) -> MacIncomingMessage? {
@@ -171,6 +186,40 @@ enum MacIncomingMessage {
             let data = r.readRemaining()
             guard let text = String(data: data, encoding: .utf8) else { return nil }
             return .clipboardText(text)
+        case 0x43:
+            let data = r.readRemaining()
+            guard !data.isEmpty, data.count <= MacProto.maxClipboardImage else { return nil }
+            return .clipboardImage(data)
+        case 0x50 where payload.count == 1:
+            return .fileListRequest
+        case 0x52:
+            guard let id = r.readU32(),
+                  let name = String(data: r.readRemaining(), encoding: .utf8),
+                  !name.isEmpty else { return nil }
+            return .fileDownloadRequest(transferId: id, name: name)
+        case 0x53:
+            guard let id = r.readU32(),
+                  let size = r.readU64(),
+                  let len = r.readU16(), len > 0,
+                  let nameData = r.readBytes(Int(len)),
+                  let name = String(data: nameData, encoding: .utf8),
+                  r.remainingCount == 0 else { return nil }
+            return .fileOffer(transferId: id, name: name, size: size)
+        case 0x54:
+            guard let id = r.readU32(), let offset = r.readU64() else { return nil }
+            let data = r.readRemaining()
+            guard !data.isEmpty else { return nil }
+            return .fileChunk(transferId: id, offset: offset, data: data)
+        case 0x55:
+            guard let id = r.readU32(), r.remainingCount == 0 else { return nil }
+            return .fileComplete(transferId: id)
+        case 0x56:
+            guard let id = r.readU32(), let ok = r.readU8(),
+                  let msg = String(data: r.readRemaining(), encoding: .utf8) else { return nil }
+            return .fileAck(transferId: id, ok: ok != 0, message: msg)
+        case 0x57:
+            guard let id = r.readU32(), r.remainingCount == 0 else { return nil }
+            return .fileCancel(transferId: id)
         default:
             return .unsupported(op)
         }
@@ -186,6 +235,13 @@ enum MacOutgoingMessage {
     case videoFrameTcp(frameId: UInt32, codec: MacProto.VideoCodec, flags: UInt8, ptsUs: UInt64, data: Data)
     case audioFrame(seq: UInt32, codec: MacProto.AudioCodec, sampleRate: UInt32, channels: UInt8, ptsUs: UInt64, data: Data)
     case clipboardText(String)
+    case clipboardImage(Data)
+    case fileListResponse([MacSharedFileEntry])
+    case fileOffer(transferId: UInt32, name: String, size: UInt64)
+    case fileChunk(transferId: UInt32, offset: UInt64, data: Data)
+    case fileComplete(transferId: UInt32)
+    case fileAck(transferId: UInt32, ok: Bool, message: String)
+    case fileCancel(transferId: UInt32)
 
     func encodeFramed() -> Data {
         var body = Data()
@@ -238,6 +294,48 @@ enum MacOutgoingMessage {
             body.reserveCapacity(1 + utf8.count)
             body.append(0x40)
             body.append(utf8)
+        case let .clipboardImage(data):
+            body.reserveCapacity(1 + data.count)
+            body.append(0x43)
+            body.append(data)
+        case let .fileListResponse(entries):
+            body.append(0x51)
+            body.appendBE(UInt16(min(entries.count, 256)))
+            for entry in entries.prefix(256) {
+                let utf8 = Data(entry.name.utf8)
+                guard let len = UInt16(exactly: utf8.count) else { continue }
+                body.appendBE(len)
+                body.append(utf8)
+                body.appendBE(entry.size)
+                body.appendBE(entry.modifiedUnixMs)
+            }
+        case let .fileOffer(id, name, size):
+            let utf8 = Data(name.utf8)
+            guard let len = UInt16(exactly: utf8.count) else { return Data() }
+            body.append(0x53)
+            body.appendBE(id)
+            body.appendBE(size)
+            body.appendBE(len)
+            body.append(utf8)
+        case let .fileChunk(id, offset, data):
+            body.reserveCapacity(13 + data.count)
+            body.append(0x54)
+            body.appendBE(id)
+            body.appendBE(offset)
+            body.append(data)
+        case let .fileComplete(id):
+            body.append(0x55)
+            body.appendBE(id)
+        case let .fileAck(id, ok, message):
+            let utf8 = Data(message.utf8)
+            body.reserveCapacity(6 + utf8.count)
+            body.append(0x56)
+            body.appendBE(id)
+            body.append(ok ? 1 : 0)
+            body.append(utf8)
+        case let .fileCancel(id):
+            body.append(0x57)
+            body.appendBE(id)
         }
         var frame = Data(capacity: 4 + body.count)
         frame.appendBE(UInt32(body.count))

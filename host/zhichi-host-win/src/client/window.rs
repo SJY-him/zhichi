@@ -1,22 +1,33 @@
+use crate::client::files::{format_size, local_share_dir};
 use crate::client::input::{remap_hid_for_host, win_scancode_to_usb_hid, ViewportRect};
 use crate::client::session::{ClientSessionHandle, ConnectionPhase};
 use crate::client::ClientConnectConfig;
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
     SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITOR_DEFAULTTONEAREST,
     MonitorFromWindow, GetMonitorInfoW, MONITORINFO, PAINTSTRUCT, TRANSPARENT,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_F11, VK_LWIN, VK_MENU, VK_RWIN,
+};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, ShellExecuteW,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, HDROP, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zhichi_proto::{ControlMessage, HostOs, MouseButtonKind};
@@ -25,6 +36,11 @@ const VIEWER_CLASS: PCWSTR = w!("ZhichiRemoteViewerClass");
 const TIMER_STATUS: usize = 1;
 const TIMER_MOUSE_FLUSH: usize = 2;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: i32 = 20;
+
+const MENU_UPLOAD_FILES: usize = 2001;
+const MENU_OPEN_LOCAL_SHARE: usize = 2002;
+const MENU_REFRESH_REMOTE: usize = 2003;
+const MENU_DOWNLOAD_BASE: usize = 3000;
 
 static REGISTER_VIEWER_CLASS: Once = Once::new();
 static ACTIVE_VIEWER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -180,12 +196,17 @@ impl ViewerState {
                 ""
             };
             let mute = if self.cfg.audio_enabled { "" } else { " · 静音" };
+            let xfer = snap
+                .transfer_notice
+                .as_deref()
+                .map(|t| format!(" · [{t}]"))
+                .unwrap_or_default();
             match snap.phase {
                 ConnectionPhase::Connecting => {
                     format!("咫尺 · 正在连接 {}:{} ...", self.cfg.host, self.cfg.port)
                 }
                 ConnectionPhase::Connected => format!(
-                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{} · F11全屏 · Ctrl+Alt+M切键",
+                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{} · F11全屏 · Ctrl+Alt+T文件",
                     self.cfg.host,
                     os_label,
                     snap.video_w,
@@ -193,7 +214,8 @@ impl ViewerState {
                     snap.fps,
                     snap.rtt_ms,
                     keymap,
-                    mute
+                    mute,
+                    xfer
                 ),
                 ConnectionPhase::Failed(err) => {
                     format!("咫尺 · 连接失败 ({}) · {}", self.cfg.host, err)
@@ -208,6 +230,114 @@ impl ViewerState {
         let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
     }
+
+    unsafe fn open_file_menu(&mut self) {
+        let Some(session) = &self.session else { return };
+        session.refresh_remote_files();
+        let snap = session.snapshot();
+
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_UPLOAD_FILES, w!("上传文件到远端共享目录…"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_LOCAL_SHARE, w!("打开本地共享文件夹"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_REFRESH_REMOTE, w!("刷新远端文件列表"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let shown: Vec<_> = snap.remote_files.iter().take(30).collect();
+        if shown.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("远端共享目录暂无文件"));
+        } else {
+            for (idx, entry) in shown.iter().enumerate() {
+                let label = format!("下载 {} ({})", entry.name, format_size(entry.size));
+                let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                let _ = AppendMenuW(menu, MF_STRING, MENU_DOWNLOAD_BASE + idx, PCWSTR(wide.as_ptr()));
+            }
+        }
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(self.hwnd);
+        if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(cur));
+        }
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            Some(0),
+            self.hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+
+        match chosen {
+            MENU_UPLOAD_FILES => {
+                if let Some(paths) = pick_files_to_upload(self.hwnd) {
+                    if let Some(s) = &self.session {
+                        s.upload_files(paths);
+                    }
+                }
+            }
+            MENU_OPEN_LOCAL_SHARE => {
+                let dir = local_share_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+                ShellExecuteW(
+                    Some(self.hwnd),
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOW,
+                );
+            }
+            MENU_REFRESH_REMOTE => {
+                if let Some(s) = &self.session {
+                    s.refresh_remote_files();
+                }
+            }
+            id if id >= MENU_DOWNLOAD_BASE => {
+                let idx = id - MENU_DOWNLOAD_BASE;
+                if let Some(entry) = shown.get(idx) {
+                    if let Some(s) = &self.session {
+                        s.download_remote_file(entry.name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+unsafe fn pick_files_to_upload(hwnd: HWND) -> Option<Vec<PathBuf>> {
+    let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let need_uninit = hr.is_ok();
+    let result = (|| -> Result<Vec<PathBuf>> {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT)?;
+        dialog.Show(Some(hwnd))?;
+        let items = dialog.GetResults()?;
+        let count = items.GetCount()?;
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = items.GetItemAt(i) {
+                if let Ok(raw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(s) = raw.to_string() {
+                        paths.push(PathBuf::from(s));
+                    }
+                    CoTaskMemFree(Some(raw.0.cast()));
+                }
+            }
+        }
+        Ok(paths)
+    })()
+    .ok();
+    if need_uninit {
+        CoUninitialize();
+    }
+    result.filter(|v| !v.is_empty())
 }
 
 unsafe extern "system" fn low_level_keyboard_proc(
@@ -316,6 +446,7 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
 
         let _ = SetTimer(Some(hwnd), TIMER_STATUS, 350, None);
         let _ = SetTimer(Some(hwnd), TIMER_MOUSE_FLUSH, 10, None);
+        DragAcceptFiles(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         (*raw_ptr).update_title();
@@ -342,6 +473,30 @@ unsafe extern "system" fn viewer_wnd_proc(
     let state = &mut *ptr;
 
     match msg {
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if written > 0 {
+                        let s = String::from_utf16_lossy(&buf[..written as usize]);
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                if let Some(session) = &state.session {
+                    session.upload_files(paths);
+                }
+                state.update_title();
+            }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -573,6 +728,12 @@ unsafe extern "system" fn viewer_wnd_proc(
                     } else {
                         SetCursor(None);
                     }
+                    return LRESULT(0);
+                }
+                if ctrl_down && alt_down && vk == b'T' as u16 {
+                    state.release_all_keys();
+                    state.open_file_menu();
+                    state.update_title();
                     return LRESULT(0);
                 }
                 if ctrl_down && alt_down && vk == b'K' as u16 {

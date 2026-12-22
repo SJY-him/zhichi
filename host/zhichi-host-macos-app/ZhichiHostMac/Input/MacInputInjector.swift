@@ -207,6 +207,11 @@ final class MacInputInjector {
 
     // MARK: - Clipboard
 
+    enum ClipboardUpdate {
+        case text(String)
+        case image(Data)
+    }
+
     func resetClipboardTracking() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -214,6 +219,8 @@ final class MacInputInjector {
             self.lastChangeCount = pb.changeCount
             if let text = pb.string(forType: .string) {
                 self.lastClipboardHash = MacProto.sha256(Data(text.utf8))
+            } else if let png = Self.readPasteboardPNG(pb) {
+                self.lastClipboardHash = MacProto.sha256(png)
             } else {
                 self.lastClipboardHash = nil
             }
@@ -231,21 +238,54 @@ final class MacInputInjector {
         }
     }
 
-    func pollClipboardText(completion: @escaping (String) -> Void) {
+    func setClipboardImage(_ pngData: Data) {
+        guard !pngData.isEmpty, pngData.count <= MacProto.maxClipboardImage else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setData(pngData, forType: .png)
+            if let img = NSImage(data: pngData), let tiff = img.tiffRepresentation {
+                pb.setData(tiff, forType: .tiff)
+            }
+            self.lastChangeCount = pb.changeCount
+            self.lastClipboardHash = MacProto.sha256(pngData)
+        }
+    }
+
+    func pollClipboard(completion: @escaping (ClipboardUpdate) -> Void) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let pb = NSPasteboard.general
             let currentCount = pb.changeCount
             guard currentCount != self.lastChangeCount else { return }
             self.lastChangeCount = currentCount
-            guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 256 * 1024 else {
+            if let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 256 * 1024 {
+                let hash = MacProto.sha256(Data(text.utf8))
+                guard hash != self.lastClipboardHash else { return }
+                self.lastClipboardHash = hash
+                completion(.text(text))
                 return
             }
-            let hash = MacProto.sha256(Data(text.utf8))
-            guard hash != self.lastClipboardHash else { return }
-            self.lastClipboardHash = hash
-            completion(text)
+            if let png = Self.readPasteboardPNG(pb), !png.isEmpty, png.count <= MacProto.maxClipboardImage {
+                let hash = MacProto.sha256(png)
+                guard hash != self.lastClipboardHash else { return }
+                self.lastClipboardHash = hash
+                completion(.image(png))
+            }
         }
+    }
+
+    private static func readPasteboardPNG(_ pb: NSPasteboard) -> Data? {
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return png
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
     }
 
     // MARK: - Helpers

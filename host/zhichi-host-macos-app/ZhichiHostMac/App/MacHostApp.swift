@@ -312,6 +312,16 @@ private struct MacHostMenuView: View {
     private var permissionCard: some View {
         VStack(spacing: 6) {
             HStack {
+                Text("开机自启")
+                    .font(.system(size: 12))
+                Spacer()
+                Toggle("", isOn: $server.launchAtLogin)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+            Divider()
+            HStack {
                 Text("防休眠保活")
                     .font(.system(size: 12))
                 Spacer()
@@ -319,6 +329,26 @@ private struct MacHostMenuView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+            }
+            Divider()
+            HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("共享文件夹")
+                        .font(.system(size: 12))
+                    Text(server.effectiveShareURL.lastPathComponent)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button("路径") {
+                    server.chooseShareFolder()
+                }
+                .font(.system(size: 11))
+                Button("打开") {
+                    server.openShareFolder()
+                }
+                .font(.system(size: 11))
             }
             Divider()
             permissionRow(
