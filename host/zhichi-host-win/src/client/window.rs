@@ -1,5 +1,7 @@
 use crate::client::files::{format_size, local_share_dir};
-use crate::client::input::{remap_hid_for_host, win_scancode_to_usb_hid, ViewportRect};
+use crate::client::input::{
+    llhook_key_to_usb_hid, remap_hid_for_host, win_scancode_to_usb_hid, ViewportRect,
+};
 use crate::client::session::{ClientSessionHandle, ConnectionPhase};
 use crate::client::ClientConnectConfig;
 use anyhow::{anyhow, Result};
@@ -24,6 +26,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_F11, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -46,11 +49,19 @@ const MENU_OPEN_LOCAL_SHARE: usize = 2002;
 const MENU_REFRESH_REMOTE: usize = 2003;
 const MENU_DOWNLOAD_BASE: usize = 3000;
 
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContext(hwnd: isize, himc: isize) -> isize;
+}
+
 static REGISTER_VIEWER_CLASS: Once = Once::new();
 static ACTIVE_VIEWER_HWND: AtomicIsize = AtomicIsize::new(0);
 static INTERCEPT_WIN_KEY: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN_MAC_CAPTURE: AtomicBool = AtomicBool::new(false);
+static F11_IS_DOWN: AtomicBool = AtomicBool::new(false);
 
-const WM_APP_WIN_KEY: u32 = WM_APP + 61;
+const WM_APP_RAW_KEY: u32 = WM_APP + 61;
+const WM_APP_TOGGLE_FULLSCREEN: u32 = WM_APP + 62;
 
 const BTN_LEFT: u8 = 1 << 0;
 const BTN_RIGHT: u8 = 1 << 1;
@@ -83,6 +94,7 @@ struct ViewerState {
 
 impl ViewerState {
     fn toggle_fullscreen(&mut self) {
+        self.release_all_keys();
         unsafe {
             if !self.fullscreen {
                 self.saved_style = GetWindowLongW(self.hwnd, GWL_STYLE);
@@ -121,6 +133,7 @@ impl ViewerState {
                 );
                 self.fullscreen = false;
             }
+            FULLSCREEN_MAC_CAPTURE.store(self.fullscreen, Ordering::Relaxed);
             self.update_title();
         }
     }
@@ -131,7 +144,7 @@ impl ViewerState {
             .as_ref()
             .map(|s| s.snapshot().host_os)
             .unwrap_or(HostOs::MacOs);
-        let mapped = remap_hid_for_host(raw_hid, host_os, self.cfg.swap_ctrl_cmd);
+        let mapped = remap_hid_for_host(raw_hid, host_os, self.cfg.swap_ctrl_cmd, self.fullscreen);
         if down {
             self.pressed_hids.insert(mapped);
         } else {
@@ -462,7 +475,7 @@ impl ViewerState {
                     format!("咫尺 · 正在连接 {}:{} ...", self.cfg.host, self.cfg.port)
                 }
                 ConnectionPhase::Connected => format!(
-                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{}{} · F11全屏 · Ctrl+Alt+T文件",
+                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{}{} · F11全屏Mac键位 · Ctrl+Alt+T文件",
                     self.cfg.host,
                     os_label,
                     snap.video_w,
@@ -609,12 +622,43 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if GetForegroundWindow() == viewer_hwnd {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let vk = kb.vkCode as u16;
-                if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
-                    let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+
+                // F11 always toggles fullscreen regardless of mode and is never forwarded to macOS.
+                if vk == VK_F11.0 {
+                    if down {
+                        if !F11_IS_DOWN.swap(true, Ordering::Relaxed) {
+                            let _ = PostMessageW(
+                                Some(viewer_hwnd),
+                                WM_APP_TOGGLE_FULLSCREEN,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    } else {
+                        F11_IS_DOWN.store(false, Ordering::Relaxed);
+                    }
+                    return LRESULT(1);
+                }
+
+                // In fullscreen mode, capture all keys directly so Alt+Tab, Alt+Space,
+                // Alt+F4, Ctrl+Space, Win+Space, etc. pass straight through in Mac layout.
+                if FULLSCREEN_MAC_CAPTURE.load(Ordering::Relaxed) {
+                    let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
+                    if let Some(hid) = llhook_key_to_usb_hid(vk, kb.scanCode as u16, extended) {
+                        let _ = PostMessageW(
+                            Some(viewer_hwnd),
+                            WM_APP_RAW_KEY,
+                            WPARAM(hid as usize),
+                            LPARAM(if down { 1 } else { 0 }),
+                        );
+                        return LRESULT(1);
+                    }
+                } else if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
                     let hid = if vk == VK_LWIN.0 { 0xE3usize } else { 0xE7usize };
                     let _ = PostMessageW(
                         Some(viewer_hwnd),
-                        WM_APP_WIN_KEY,
+                        WM_APP_RAW_KEY,
                         WPARAM(hid),
                         LPARAM(if down { 1 } else { 0 }),
                     );
@@ -673,6 +717,8 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
             &dark as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
+        // Disable local Windows IME on the viewer window so Chinese IME never hijacks remote keys.
+        let _ = ImmAssociateContext(hwnd.0 as isize, 0);
 
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -717,6 +763,8 @@ pub fn run_viewer_window(cfg: ClientConnectConfig) -> Result<()> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
         ACTIVE_VIEWER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         INTERCEPT_WIN_KEY.store(true, Ordering::Relaxed);
+        FULLSCREEN_MAC_CAPTURE.store(false, Ordering::Relaxed);
+        F11_IS_DOWN.store(false, Ordering::Relaxed);
 
         let _ = SetTimer(Some(hwnd), TIMER_STATUS, 350, None);
         let _ = SetTimer(Some(hwnd), TIMER_MOUSE_FLUSH, 10, None);
@@ -837,10 +885,13 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_SETFOCUS => {
             ACTIVE_VIEWER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             INTERCEPT_WIN_KEY.store(true, Ordering::Relaxed);
+            FULLSCREEN_MAC_CAPTURE.store(state.fullscreen, Ordering::Relaxed);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
             INTERCEPT_WIN_KEY.store(false, Ordering::Relaxed);
+            FULLSCREEN_MAC_CAPTURE.store(false, Ordering::Relaxed);
+            F11_IS_DOWN.store(false, Ordering::Relaxed);
             state.release_all_keys();
             state.release_all_mouse_buttons(true);
             state.update_title();
@@ -931,32 +982,41 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_APP_WIN_KEY => {
+        WM_APP_RAW_KEY => {
             let hid = wparam.0 as u16;
             let down = lparam.0 != 0;
             state.send_hid_key(hid, down);
             LRESULT(0)
         }
+        WM_APP_TOGGLE_FULLSCREEN => {
+            state.toggle_fullscreen();
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
             let vk = wparam.0 as u16;
+            if down && vk == VK_F11.0 {
+                state.toggle_fullscreen();
+                return LRESULT(0);
+            }
+
             let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
-            if down {
-                if vk == VK_F11.0 || (ctrl_down && alt_down && vk == b'F' as u16) {
-                    state.release_all_keys();
+            if down && !state.fullscreen && ctrl_down && alt_down && !shift_down {
+                if vk == b'F' as u16 {
                     state.toggle_fullscreen();
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'M' as u16 {
+                if vk == b'M' as u16 {
                     state.release_all_keys();
                     state.cfg.swap_ctrl_cmd = !state.cfg.swap_ctrl_cmd;
                     let _ = state.cfg.save(&ClientConnectConfig::config_path());
                     state.update_title();
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'A' as u16 {
+                if vk == b'A' as u16 {
                     state.cfg.audio_enabled = !state.cfg.audio_enabled;
                     if let Some(session) = &state.session {
                         session.set_audio_enabled(state.cfg.audio_enabled);
@@ -964,7 +1024,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     state.update_title();
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'C' as u16 {
+                if vk == b'C' as u16 {
                     state.hide_local_cursor = !state.hide_local_cursor;
                     if !state.hide_local_cursor {
                         if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
@@ -975,7 +1035,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     }
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'G' as u16 {
+                if vk == b'G' as u16 {
                     state.relative_mouse_lock = !state.relative_mouse_lock;
                     if state.relative_mouse_lock {
                         state.capture_relative_anchor();
@@ -991,19 +1051,19 @@ unsafe extern "system" fn viewer_wnd_proc(
                     state.update_title();
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'T' as u16 {
+                if vk == b'T' as u16 {
                     state.release_all_keys();
                     state.open_file_menu();
                     state.update_title();
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'K' as u16 {
+                if vk == b'K' as u16 {
                     if let Some(session) = &state.session {
                         session.request_keyframe(state.cfg.fps, state.cfg.bitrate_kbps);
                     }
                     return LRESULT(0);
                 }
-                if ctrl_down && alt_down && vk == b'Q' as u16 {
+                if vk == b'Q' as u16 {
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
@@ -1025,6 +1085,8 @@ unsafe extern "system" fn viewer_wnd_proc(
             let _ = KillTimer(Some(hwnd), TIMER_STATUS);
             let _ = KillTimer(Some(hwnd), TIMER_MOUSE_FLUSH);
             INTERCEPT_WIN_KEY.store(false, Ordering::Relaxed);
+            FULLSCREEN_MAC_CAPTURE.store(false, Ordering::Relaxed);
+            F11_IS_DOWN.store(false, Ordering::Relaxed);
             if ACTIVE_VIEWER_HWND.load(Ordering::Relaxed) == hwnd.0 as isize {
                 ACTIVE_VIEWER_HWND.store(0, Ordering::Relaxed);
             }

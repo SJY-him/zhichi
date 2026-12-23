@@ -26,6 +26,7 @@ final class MacInputInjector {
     private var pressedButtons: Set<MacProto.MouseButton> = []
     private var pressedKeys: Set<UInt16> = [] // USB HID codes
     private var activeModifiers: CGEventFlags = []
+    private var capsLockOn = false
 
     // Double/triple click detection for native macOS double-click behavior
     private var lastClickButton: MacProto.MouseButton?
@@ -208,22 +209,40 @@ final class MacInputInjector {
             guard let self else { return }
             guard let keyCode = Self.usbHidToCGKeyCode(usbHid) else { return }
 
+            if usbHid == 0x39 {
+                // CapsLock toggles alpha-shift state on press and emits flagsChanged.
+                if down {
+                    self.capsLockOn.toggle()
+                }
+                self.recomputeActiveModifiers()
+                if let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: keyCode, keyDown: down) {
+                    ev.type = .flagsChanged
+                    ev.flags = self.activeModifiers
+                    ev.post(tap: .cghidEventTap)
+                }
+                return
+            }
+
             if down {
                 self.pressedKeys.insert(usbHid)
             } else {
                 self.pressedKeys.remove(usbHid)
             }
 
-            if let modFlag = Self.modifierFlag(for: usbHid) {
-                if down {
-                    self.activeModifiers.insert(modFlag)
-                } else {
-                    self.activeModifiers.remove(modFlag)
+            if Self.isModifierHid(usbHid) {
+                self.recomputeActiveModifiers()
+                if let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: keyCode, keyDown: down) {
+                    ev.type = .flagsChanged
+                    ev.flags = self.activeModifiers
+                    ev.post(tap: .cghidEventTap)
                 }
+                return
             }
 
             if let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: keyCode, keyDown: down) {
-                ev.flags = self.activeModifiers
+                var flags = self.activeModifiers
+                flags.formUnion(Self.extraFlags(for: usbHid))
+                ev.flags = flags
                 ev.post(tap: .cghidEventTap)
             }
         }
@@ -244,15 +263,26 @@ final class MacInputInjector {
             }
             self.pressedButtons.removeAll()
 
-            for hid in self.pressedKeys {
+            let nonModKeys = self.pressedKeys.filter { !Self.isModifierHid($0) }
+            let modKeys = self.pressedKeys.filter { Self.isModifierHid($0) }
+            self.pressedKeys.removeAll()
+            self.recomputeActiveModifiers()
+
+            for hid in nonModKeys {
                 if let code = Self.usbHidToCGKeyCode(hid),
                    let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: code, keyDown: false) {
-                    ev.flags = []
+                    ev.flags = self.activeModifiers
                     ev.post(tap: .cghidEventTap)
                 }
             }
-            self.pressedKeys.removeAll()
-            self.activeModifiers = []
+            for hid in modKeys {
+                if let code = Self.usbHidToCGKeyCode(hid),
+                   let ev = CGEvent(keyboardEventSource: self.eventSource, virtualKey: code, keyDown: false) {
+                    ev.type = .flagsChanged
+                    ev.flags = self.activeModifiers
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
         }
     }
 
@@ -398,13 +428,55 @@ final class MacInputInjector {
         }
     }
 
-    private static func modifierFlag(for usbHid: UInt16) -> CGEventFlags? {
+    private static func isModifierHid(_ usbHid: UInt16) -> Bool {
+        (0xE0...0xE7).contains(usbHid)
+    }
+
+    /// Recomputes combined Quartz + device-side modifier flags from independent left/right keys.
+    private func recomputeActiveModifiers() {
+        var raw: UInt64 = 0
+        if capsLockOn {
+            raw |= CGEventFlags.maskAlphaShift.rawValue
+        }
+        if pressedKeys.contains(0xE0) {
+            raw |= CGEventFlags.maskControl.rawValue | 0x0000_0001 // NX_DEVICELCTLKEYMASK
+        }
+        if pressedKeys.contains(0xE4) {
+            raw |= CGEventFlags.maskControl.rawValue | 0x0000_2000 // NX_DEVICERCTLKEYMASK
+        }
+        if pressedKeys.contains(0xE1) {
+            raw |= CGEventFlags.maskShift.rawValue | 0x0000_0002 // NX_DEVICELSHIFTKEYMASK
+        }
+        if pressedKeys.contains(0xE5) {
+            raw |= CGEventFlags.maskShift.rawValue | 0x0000_0004 // NX_DEVICERSHIFTKEYMASK
+        }
+        if pressedKeys.contains(0xE2) {
+            raw |= CGEventFlags.maskAlternate.rawValue | 0x0000_0020 // NX_DEVICELALTKEYMASK
+        }
+        if pressedKeys.contains(0xE6) {
+            raw |= CGEventFlags.maskAlternate.rawValue | 0x0000_0040 // NX_DEVICERALTKEYMASK
+        }
+        if pressedKeys.contains(0xE3) {
+            raw |= CGEventFlags.maskCommand.rawValue | 0x0000_0008 // NX_DEVICELCMDKEYMASK
+        }
+        if pressedKeys.contains(0xE7) {
+            raw |= CGEventFlags.maskCommand.rawValue | 0x0000_0010 // NX_DEVICERCMDKEYMASK
+        }
+        activeModifiers = CGEventFlags(rawValue: raw)
+    }
+
+    /// Hardware Mac keyboards attach NumericPad and/or SecondaryFn flags to arrows, F-keys,
+    /// navigation keys, and keypad keys; macOS system shortcuts rely on these flags.
+    private static func extraFlags(for usbHid: UInt16) -> CGEventFlags {
         switch usbHid {
-        case 0xE0, 0xE4: return .maskControl
-        case 0xE1, 0xE5: return .maskShift
-        case 0xE2, 0xE6: return .maskAlternate
-        case 0xE3, 0xE7: return .maskCommand
-        default: return nil
+        case 0x4F...0x52:
+            return [.maskNumericPad, .maskSecondaryFn]
+        case 0x3A...0x45, 0x49...0x4E:
+            return .maskSecondaryFn
+        case 0x54...0x63:
+            return .maskNumericPad
+        default:
+            return []
         }
     }
 
@@ -495,6 +567,24 @@ final class MacInputInjector {
         case 0x50: return 0x7B // Left
         case 0x51: return 0x7D // Down
         case 0x52: return 0x7E // Up
+
+        // Keypad (Numpad)
+        case 0x54: return 0x4B // Keypad /
+        case 0x55: return 0x43 // Keypad *
+        case 0x56: return 0x4E // Keypad -
+        case 0x57: return 0x45 // Keypad +
+        case 0x58: return 0x4C // Keypad Enter
+        case 0x59: return 0x53 // Keypad 1
+        case 0x5A: return 0x54 // Keypad 2
+        case 0x5B: return 0x55 // Keypad 3
+        case 0x5C: return 0x56 // Keypad 4
+        case 0x5D: return 0x57 // Keypad 5
+        case 0x5E: return 0x58 // Keypad 6
+        case 0x5F: return 0x59 // Keypad 7
+        case 0x60: return 0x5B // Keypad 8
+        case 0x61: return 0x5C // Keypad 9
+        case 0x62: return 0x52 // Keypad 0
+        case 0x63: return 0x41 // Keypad .
 
         // Modifiers
         case 0xE0: return 0x3B // Left Control
