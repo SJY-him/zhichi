@@ -40,12 +40,14 @@
     NSUInteger _pixelHeight;
     NSUInteger _maxPixelsWide;
     NSUInteger _maxPixelsHigh;
+    double _refreshRate;
     BOOL _hiDPI;
 }
 
 @synthesize displayID = _displayID;
 @synthesize pixelWidth = _pixelWidth;
 @synthesize pixelHeight = _pixelHeight;
+@synthesize refreshRate = _refreshRate;
 @synthesize hiDPI = _hiDPI;
 
 static void AddUniqueMode(NSMutableArray *modes,
@@ -59,7 +61,7 @@ static void AddUniqueMode(NSMutableArray *modes,
     if (w < 640 || h < 480 || w > maxW || h > maxH) {
         return;
     }
-    NSString *key = [NSString stringWithFormat:@"%lux%lu", (unsigned long)w, (unsigned long)h];
+    NSString *key = [NSString stringWithFormat:@"%lux%lu@%.0f", (unsigned long)w, (unsigned long)h, rate];
     if ([seen containsObject:key]) {
         return;
     }
@@ -91,6 +93,10 @@ static void AddHiDPIPair(NSMutableArray *modes,
     // exposes a true 2x Retina HiDPI mode for (lw x lh) rather than blurry 1x scaling.
     AddUniqueMode(modes, seen, modeCls, pw, ph, rate, maxW, maxH);
     AddUniqueMode(modes, seen, modeCls, lw, lh, rate, maxW, maxH);
+    if (rate > 60.5) {
+        AddUniqueMode(modes, seen, modeCls, pw, ph, 60.0, maxW, maxH);
+        AddUniqueMode(modes, seen, modeCls, lw, lh, 60.0, maxW, maxH);
+    }
 }
 
 static void RecommendedDefaultLogicalSize(NSUInteger pixelWidth,
@@ -177,6 +183,9 @@ static id MakeSettings(NSUInteger pixelWidth,
 
     // Always include native 1x resolution as well
     AddUniqueMode(modes, seen, modeCls, pixelWidth, pixelHeight, rate, maxW, maxH);
+    if (rate > 60.5) {
+        AddUniqueMode(modes, seen, modeCls, pixelWidth, pixelHeight, 60.0, maxW, maxH);
+    }
 
     id<ZCCGVirtualDisplaySettings> settings = [[settingsCls alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;
@@ -184,7 +193,11 @@ static id MakeSettings(NSUInteger pixelWidth,
     return settings;
 }
 
-static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger targetPixelW, NSUInteger targetPixelH, BOOL wantHiDPI) {
+static void SelectBestDisplayMode(CGDirectDisplayID displayID,
+                                  NSUInteger targetPixelW,
+                                  NSUInteger targetPixelH,
+                                  double targetRefreshRate,
+                                  BOOL wantHiDPI) {
     if (displayID == kCGNullDirectDisplay) {
         return;
     }
@@ -200,8 +213,11 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
     NSUInteger desiredBackingH = wantHiDPI ? (targetLogicalH * 2) : targetPixelH;
 
     CGDisplayModeRef exactMode = NULL;
+    double exactRate = -1.0;
     CGDisplayModeRef fallbackHiDPI = NULL;
+    double fallbackHiDPIRate = -1.0;
     CGDisplayModeRef fallbackNative = NULL;
+    double fallbackNativeRate = -1.0;
 
     CFIndex count = CFArrayGetCount(modes);
     for (CFIndex i = 0; i < count; i++) {
@@ -210,16 +226,26 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
         size_t ph = CGDisplayModeGetPixelHeight(m);
         size_t lw = CGDisplayModeGetWidth(m);
         size_t lh = CGDisplayModeGetHeight(m);
+        double rate = CGDisplayModeGetRefreshRate(m);
+        double score = (targetRefreshRate > 60.5 && rate > 0.0) ? -fabs(rate - targetRefreshRate) : rate;
 
         if (pw == desiredBackingW && ph == desiredBackingH && lw == targetLogicalW && lh == targetLogicalH) {
-            exactMode = m;
-            break;
+            if (!exactMode || score > exactRate) {
+                exactMode = m;
+                exactRate = score;
+            }
         }
-        if (wantHiDPI && !fallbackHiDPI && pw == targetPixelW && ph == targetPixelH && lw == targetPixelW / 2 && lh == targetPixelH / 2) {
-            fallbackHiDPI = m;
+        if (wantHiDPI && pw == targetPixelW && ph == targetPixelH && lw == targetPixelW / 2 && lh == targetPixelH / 2) {
+            if (!fallbackHiDPI || score > fallbackHiDPIRate) {
+                fallbackHiDPI = m;
+                fallbackHiDPIRate = score;
+            }
         }
-        if (!fallbackNative && pw == targetPixelW && ph == targetPixelH) {
-            fallbackNative = m;
+        if (pw == targetPixelW && ph == targetPixelH) {
+            if (!fallbackNative || score > fallbackNativeRate) {
+                fallbackNative = m;
+                fallbackNativeRate = score;
+            }
         }
     }
 
@@ -300,9 +326,10 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
     _pixelHeight = pixelHeight;
     _maxPixelsWide = maxW;
     _maxPixelsHigh = maxH;
+    _refreshRate = refreshRate > 1.0 ? refreshRate : 60.0;
     _hiDPI = hiDPI;
 
-    SelectBestDisplayMode(_displayID, pixelWidth, pixelHeight, hiDPI);
+    SelectBestDisplayMode(_displayID, pixelWidth, pixelHeight, _refreshRate, hiDPI);
     return self;
 }
 
@@ -330,8 +357,9 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
     }
     _pixelWidth = pixelWidth;
     _pixelHeight = pixelHeight;
+    _refreshRate = refreshRate > 1.0 ? refreshRate : 60.0;
     _hiDPI = hiDPI;
-    SelectBestDisplayMode(_displayID, pixelWidth, pixelHeight, hiDPI);
+    SelectBestDisplayMode(_displayID, pixelWidth, pixelHeight, _refreshRate, hiDPI);
     return YES;
 }
 

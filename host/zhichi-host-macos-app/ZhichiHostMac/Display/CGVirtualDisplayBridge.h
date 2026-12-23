@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) CGDirectDisplayID displayID;
 @property (nonatomic, readonly) NSUInteger pixelWidth;
 @property (nonatomic, readonly) NSUInteger pixelHeight;
+@property (nonatomic, readonly) double refreshRate;
 @property (nonatomic, readonly) BOOL hiDPI;
 
 /// Creates and activates a virtual display with the requested physical pixel dimensions.

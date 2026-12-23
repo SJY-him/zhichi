@@ -102,7 +102,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.itur_709
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(120, fps))))
-        config.queueDepth = 3
+        config.queueDepth = 4
         config.showsCursor = true
         config.capturesAudio = true
         config.sampleRate = 48_000
@@ -127,7 +127,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.itur_709
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
-        config.queueDepth = 3
+        config.queueDepth = 4
         config.showsCursor = true
         config.capturesAudio = true
         config.sampleRate = 48_000

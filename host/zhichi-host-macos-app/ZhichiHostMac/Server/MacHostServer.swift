@@ -75,9 +75,9 @@ final class MacHostServer: ObservableObject {
         self.port = (savedPort > 0 && savedPort <= 65535) ? UInt16(savedPort) : 21980
         self.secret = UserDefaults.standard.string(forKey: "zhichi.mac.secret") ?? "zhichi-change-me"
         let savedFps = UserDefaults.standard.integer(forKey: "zhichi.mac.fps")
-        self.defaultFps = savedFps > 0 ? savedFps : 60
+        self.defaultFps = savedFps > 0 ? savedFps : 120
         let savedBr = UserDefaults.standard.integer(forKey: "zhichi.mac.bitrateMbps")
-        self.defaultBitrateMbps = savedBr > 0 ? savedBr : 35
+        self.defaultBitrateMbps = savedBr > 0 ? savedBr : 60
         let savedPreset = UserDefaults.standard.string(forKey: "zhichi.mac.vdisp.preset")
             .flatMap(VirtualDisplayPreset.init(rawValue:)) ?? .p2560x1600
         self.virtualDisplayPreset = savedPreset
@@ -125,12 +125,15 @@ final class MacHostServer: ObservableObject {
 
     func applyVirtualDisplay(reconfigureActiveSession: Bool = true) {
         do {
+            // Always advertise 120Hz capability on the virtual display so both 60fps and 120fps
+            // clients run natively at ProMotion smoothness without tearing down the display.
+            let targetHz = Double(max(120, defaultFps))
             _ = try virtualDisplay.apply(
                 preset: virtualDisplayPreset,
                 customWidth: virtualDisplayCustomW,
                 customHeight: virtualDisplayCustomH,
                 hiDPI: virtualDisplayHiDPI,
-                refreshRate: Double(max(30, defaultFps))
+                refreshRate: targetHz
             )
             DispatchQueue.main.async {
                 self.lastError = nil
@@ -181,6 +184,14 @@ final class MacHostServer: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
+    func applyStreamQuality() {
+        let fps = defaultFps
+        let brKbps = defaultBitrateMbps * 1000
+        netQueue.async { [weak self] in
+            self?.activeSession?.updateQuality(fps: fps, bitrateKbps: brKbps)
+        }
+    }
+
     func refreshEnvironment() {
         let targetId = virtualDisplay.activeDisplayID ?? CGMainDisplayID()
         let (w, h) = MacScreenCapture.captureSize(
@@ -191,8 +202,10 @@ final class MacHostServer: ObservableObject {
         let lw = mode?.width ?? Int(w)
         let lh = mode?.height ?? Int(h)
         let pw = mode?.pixelWidth ?? Int(w)
+        let hz = Int((mode?.refreshRate ?? 0).rounded())
         let isHiDPI = pw >= lw * 2 && lw > 0
-        let sizeText = isHiDPI ? "\(lw)x\(lh) HiDPI" : "\(w)x\(h)"
+        let hzText = hz > 0 ? " \(hz)Hz" : ""
+        let sizeText = isHiDPI ? "\(lw)x\(lh) HiDPI\(hzText)" : "\(w)x\(h)\(hzText)"
         let ifaces = Self.enumerateIPv4Addresses()
         let screenOk = CGPreflightScreenCaptureAccess()
         let axOk = AXIsProcessTrusted()
@@ -391,10 +404,10 @@ private final class MacClientSession {
     private var nonce = Data(count: 32)
     private var authenticated = false
     private var closed = false
-    private var activeFps: Int = 60
+    private var activeFps: Int = 120
     private let inFlightLock = NSLock()
     private var inFlightVideoFrames = 0
-    private let maxInFlightVideoFrames = 3
+    private let maxInFlightVideoFrames = 5
     private var frameCountWindow = 0
     private var lastFpsTick = DispatchTime.now()
     private var clipboardTimer: DispatchSourceTimer?
@@ -475,6 +488,14 @@ private final class MacClientSession {
             }
         }
         connection.start(queue: queue)
+    }
+
+    func updateQuality(fps: Int, bitrateKbps: Int) {
+        guard authenticated, !closed else { return }
+        activeFps = fps
+        encoder.configure(fps: fps, bitrateKbps: bitrateKbps)
+        capture.updateFps(fps)
+        encoder.requestKeyframe()
     }
 
     func reconfigureDisplay(targetDisplayID: CGDirectDisplayID?, preferredPixelSize: (UInt16, UInt16)?) {

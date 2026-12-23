@@ -26,6 +26,8 @@ pub struct ClientConnectConfig {
     pub swap_ctrl_cmd: bool,
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    #[serde(default = "default_sharpness")]
+    pub sharpness: f32,
 }
 
 fn default_port() -> u16 {
@@ -35,13 +37,16 @@ fn default_secret() -> String {
     "zhichi-change-me".to_string()
 }
 fn default_fps() -> u8 {
-    60
+    120
 }
 fn default_bitrate_kbps() -> u32 {
-    35_000
+    80_000
 }
 fn default_true() -> bool {
     true
+}
+fn default_sharpness() -> f32 {
+    0.45
 }
 
 impl Default for ClientConnectConfig {
@@ -54,6 +59,7 @@ impl Default for ClientConnectConfig {
             bitrate_kbps: default_bitrate_kbps(),
             swap_ctrl_cmd: true,
             audio_enabled: true,
+            sharpness: default_sharpness(),
         }
     }
 }

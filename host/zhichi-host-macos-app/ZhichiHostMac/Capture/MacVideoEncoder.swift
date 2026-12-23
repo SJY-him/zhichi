@@ -37,7 +37,7 @@ final class MacVideoEncoder {
         queue.async { [weak self] in
             guard let self else { return }
             self.fps = max(15, min(120, fps))
-            self.bitrateKbps = max(1_000, min(100_000, bitrateKbps))
+            self.bitrateKbps = max(1_000, min(150_000, bitrateKbps))
             self.applyDynamicProperties()
         }
     }
@@ -189,9 +189,10 @@ final class MacVideoEncoder {
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
-        // Baseline profile forbids B-frames/reordering at the H.264 spec level, guaranteeing
-        // 0-frame DPB decode latency in Windows Media Foundation DXVA even at 2560x1600 / 4K.
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+        // High Profile + CABAC + 8x8 transform yields dramatically sharper HiDPI text than Baseline
+        // at the same bitrate, while AllowFrameReordering=false + client SPS VUI patching keeps 0-frame delay.
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -204,8 +205,8 @@ final class MacVideoEncoder {
         guard let session else { return }
         let bps = bitrateKbps * 1000
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
-        // Cap burst to 1.5x target bitrate so HiDPI frames never cause TCP bufferbloat.
-        let byteLimit = max(250_000, Int(Double(bps) / 8.0 * 1.5))
+        // Allow up to 2.0x short burst so 120fps / HiDPI text frames stay razor sharp without stalling TCP.
+        let byteLimit = max(500_000, Int(Double(bps) / 8.0 * 2.0))
         let limits: [NSNumber] = [NSNumber(value: byteLimit), NSNumber(value: 1.0)]
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))

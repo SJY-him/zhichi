@@ -50,7 +50,7 @@ final class MacVirtualDisplayManager {
         return (UInt16(handle.pixelWidth), UInt16(handle.pixelHeight))
     }
 
-    func apply(preset: VirtualDisplayPreset, customWidth: Int, customHeight: Int, hiDPI: Bool, refreshRate: Double = 60.0) throws -> CGDirectDisplayID? {
+    func apply(preset: VirtualDisplayPreset, customWidth: Int, customHeight: Int, hiDPI: Bool, refreshRate: Double = 120.0) throws -> CGDirectDisplayID? {
         guard preset != .off else {
             disable()
             return nil
@@ -59,13 +59,14 @@ final class MacVirtualDisplayManager {
         let raw = preset.dimensions ?? (customWidth, customHeight)
         let w = Self.clampDimension(raw.0, minVal: 1280, maxVal: 3840)
         let h = Self.clampDimension(raw.1, minVal: 720, maxVal: 2400)
+        let rate = max(60.0, min(120.0, refreshRate))
 
         if let existing = handle, existing.displayID != kCGNullDirectDisplay {
-            if Int(existing.pixelWidth) == w && Int(existing.pixelHeight) == h && existing.hiDPI == hiDPI {
+            if Int(existing.pixelWidth) == w && Int(existing.pixelHeight) == h && existing.hiDPI == hiDPI && abs(existing.refreshRate - rate) < 1.0 {
                 return existing.displayID
             }
             do {
-                try existing.applyPixelWidth(UInt(w), pixelHeight: UInt(h), refreshRate: refreshRate, hiDPI: hiDPI)
+                try existing.applyPixelWidth(UInt(w), pixelHeight: UInt(h), refreshRate: rate, hiDPI: hiDPI)
                 return existing.displayID
             } catch {
                 disable()
@@ -76,7 +77,7 @@ final class MacVirtualDisplayManager {
             name: "Zhichi Virtual Display",
             pixelWidth: UInt(w),
             pixelHeight: UInt(h),
-            refreshRate: refreshRate,
+            refreshRate: rate,
             hiDPI: hiDPI
         )
         handle = created

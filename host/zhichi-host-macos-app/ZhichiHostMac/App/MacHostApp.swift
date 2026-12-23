@@ -25,8 +25,8 @@ private struct MacHostMenuView: View {
     @State private var customHeightText = ""
     @State private var toast: String?
 
-    private let fpsOptions = [30, 60]
-    private let bitrateOptions = [20, 35, 50, 80]
+    private let fpsOptions = [30, 60, 90, 120]
+    private let bitrateOptions = [35, 60, 80, 120]
 
     private var currentInterface: HostInterfaceAddress {
         if server.interfaces.isEmpty {
@@ -286,6 +286,8 @@ private struct MacHostMenuView: View {
                     ForEach(fpsOptions, id: \.self) { fps in
                         pillButton("\(fps)", selected: server.defaultFps == fps) {
                             server.defaultFps = fps
+                            server.applyStreamQuality()
+                            showToast("\(fps) FPS")
                         }
                     }
                 }
@@ -299,6 +301,8 @@ private struct MacHostMenuView: View {
                     ForEach(bitrateOptions, id: \.self) { mbps in
                         pillButton("\(mbps)M", selected: server.defaultBitrateMbps == mbps) {
                             server.defaultBitrateMbps = mbps
+                            server.applyStreamQuality()
+                            showToast("\(mbps) Mbps")
                         }
                     }
                 }

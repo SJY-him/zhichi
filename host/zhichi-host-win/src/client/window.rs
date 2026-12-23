@@ -487,6 +487,15 @@ impl ViewerState {
             };
             let mute = if self.cfg.audio_enabled { "" } else { " · 静音" };
             let rel_tag = if self.relative_mouse_lock { " · 相对鼠标" } else { "" };
+            let sharp_tag = if self.cfg.sharpness <= 0.01 {
+                ""
+            } else if self.cfg.sharpness < 0.35 {
+                " · 锐化轻"
+            } else if self.cfg.sharpness < 0.60 {
+                " · 锐化中"
+            } else {
+                " · 锐化高"
+            };
             let xfer = snap
                 .transfer_notice
                 .as_deref()
@@ -497,7 +506,7 @@ impl ViewerState {
                     format!("咫尺 · 正在连接 {}:{} ...", self.cfg.host, self.cfg.port)
                 }
                 ConnectionPhase::Connected => format!(
-                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{}{} · F11全屏Mac键位 · Ctrl+Alt+T文件",
+                    "咫尺 · {} ({}) · {}x{} · {}fps · {}ms{}{}{}{}{} · F11全屏Mac键位 · Ctrl+Alt+T文件",
                     self.cfg.host,
                     os_label,
                     snap.video_w,
@@ -506,6 +515,7 @@ impl ViewerState {
                     snap.rtt_ms,
                     keymap,
                     mute,
+                    sharp_tag,
                     rel_tag,
                     xfer
                 ),
@@ -1069,6 +1079,25 @@ unsafe extern "system" fn viewer_wnd_proc(
                         if state.pressed_buttons == 0 {
                             let _ = ReleaseCapture();
                         }
+                    }
+                    state.update_title();
+                    return LRESULT(0);
+                }
+                if vk == b'S' as u16 {
+                    let next = if state.cfg.sharpness < 0.1 {
+                        0.25
+                    } else if state.cfg.sharpness < 0.35 {
+                        0.45
+                    } else if state.cfg.sharpness < 0.60 {
+                        0.75
+                    } else {
+                        0.0
+                    };
+                    state.cfg.sharpness = next;
+                    let _ = state.cfg.save(&ClientConnectConfig::config_path());
+                    if let Some(session) = &state.session {
+                        session.set_sharpness(next);
+                        session.request_keyframe(state.cfg.fps, state.cfg.bitrate_kbps);
                     }
                     state.update_title();
                     return LRESULT(0);

@@ -1667,8 +1667,8 @@ impl AppState {
             b_text,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
-        for (i, fps) in [30u8, 60u8].iter().enumerate() {
-            let pill = rect(q_card.right - 134.0 + i as f32 * 62.0, q_card.top + 12.0, 56.0, 28.0);
+        for (i, fps) in [30u8, 60, 90, 120].iter().enumerate() {
+            let pill = rect(q_card.right - 256.0 + i as f32 * 62.0, q_card.top + 12.0, 56.0, 28.0);
             let id = HitId::ClientFps(*fps);
             self.push_hit(id, pill, false);
             let active = self.client_cfg.fps == *fps;
@@ -1705,7 +1705,7 @@ impl AppState {
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
         let cur_mbps = self.client_cfg.bitrate_kbps / 1000;
-        for (i, mbps) in [20u32, 35, 50, 80].iter().enumerate() {
+        for (i, mbps) in [35u32, 60, 80, 120].iter().enumerate() {
             let pill = rect(q_card.right - 256.0 + i as f32 * 62.0, q_card.top + 56.0, 56.0, 28.0);
             let id = HitId::ClientBitrate(*mbps);
             self.push_hit(id, pill, false);

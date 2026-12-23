@@ -75,6 +75,7 @@ pub enum FileCommand {
 struct PendingVideo {
     stop: bool,
     resize: Option<(u32, u32)>,
+    sharpness: Option<f32>,
     waiting_keyframe: bool,
     frames: VecDeque<(Bytes, u64, bool)>,
 }
@@ -85,16 +86,23 @@ struct VideoQueue {
 }
 
 impl VideoQueue {
-    fn new() -> Self {
+    fn new(init_sharpness: f32) -> Self {
         Self {
             state: Mutex::new(PendingVideo {
                 stop: false,
                 resize: None,
+                sharpness: Some(init_sharpness),
                 waiting_keyframe: false,
                 frames: VecDeque::with_capacity(16),
             }),
             cv: Condvar::new(),
         }
+    }
+
+    fn set_sharpness(&self, value: f32) {
+        let mut guard = self.state.lock().unwrap();
+        guard.sharpness = Some(value);
+        self.cv.notify_one();
     }
 
     /// Returns true if the caller should request a fresh IDR keyframe due to severe backlog.
@@ -156,7 +164,7 @@ impl ClientSessionHandle {
     pub fn start(cfg: ClientConnectConfig, hwnd: HWND, win_w: u32, win_h: u32) -> Self {
         let status = Arc::new(Mutex::new(SessionStatus::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let video_queue = Arc::new(VideoQueue::new());
+        let video_queue = Arc::new(VideoQueue::new(cfg.sharpness));
         let audio = Arc::new(ClientAudioPlayer::start(cfg.audio_enabled));
 
         let (tx_ctrl, rx_ctrl) = mpsc::channel::<ControlMessage>(512);
@@ -293,6 +301,10 @@ impl ClientSessionHandle {
         });
     }
 
+    pub fn set_sharpness(&self, value: f32) {
+        self.video_queue.set_sharpness(value);
+    }
+
     pub fn notify_resize(&self, w: u32, h: u32) {
         self.video_queue.request_resize(w, h);
     }
@@ -357,22 +369,30 @@ unsafe fn run_video_render_thread(
     let mut stat_max_q = 0usize;
 
     loop {
-        let (resize, frame, q_len, remaining_after_pop) = {
+        let (resize, sharpness, frame, q_len, remaining_after_pop) = {
             let mut guard = queue.state.lock().unwrap();
-            while !guard.stop && guard.resize.is_none() && guard.frames.is_empty() {
+            while !guard.stop
+                && guard.resize.is_none()
+                && guard.sharpness.is_none()
+                && guard.frames.is_empty()
+            {
                 guard = queue.cv.wait(guard).unwrap();
             }
             if guard.stop {
                 break;
             }
             let r = guard.resize.take();
+            let s = guard.sharpness.take();
             let q = guard.frames.len();
             let f = guard.frames.pop_front();
             let rem = guard.frames.len();
-            (r, f, q, rem)
+            (r, s, f, q, rem)
         };
         stat_max_q = stat_max_q.max(q_len);
 
+        if let Some(s) = sharpness {
+            player.set_sharpness(s);
+        }
         if let Some((w, h)) = resize {
             player.resize(w, h);
         }

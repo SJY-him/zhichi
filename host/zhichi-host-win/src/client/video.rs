@@ -1,13 +1,18 @@
 use crate::client::input::ViewportRect;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytes::Bytes;
+use std::ffi::c_void;
 use std::mem::{size_of, ManuallyDrop};
 use std::ptr;
 use std::slice;
-use windows::core::{Interface, GUID};
+use windows::core::{s, w, Interface, GUID, HRESULT, PCSTR};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_DESC, DXGI_SAMPLE_DESC,
@@ -74,6 +79,146 @@ impl Nv12Layout {
     }
 }
 
+struct CasSharpenPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cb: ID3D11Buffer,
+}
+
+#[repr(C)]
+struct CasConstants {
+    inv_w: f32,
+    inv_h: f32,
+    sharpness: f32,
+    _pad: f32,
+}
+
+const CAS_VS_HLSL: &str = r#"
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+"#;
+
+const CAS_PS_HLSL: &str = r#"
+Texture2D tex : register(t0);
+SamplerState smp : register(s0);
+cbuffer Params : register(b0) { float2 invSize; float sharpness; float pad; };
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float3 e = tex.Sample(smp, uv).rgb;
+    if (sharpness <= 0.001) return float4(e, 1.0);
+    float3 b = tex.Sample(smp, uv + float2(0.0, -invSize.y)).rgb;
+    float3 d = tex.Sample(smp, uv + float2(-invSize.x, 0.0)).rgb;
+    float3 f = tex.Sample(smp, uv + float2(invSize.x, 0.0)).rgb;
+    float3 h = tex.Sample(smp, uv + float2(0.0, invSize.y)).rgb;
+    float3 mn = min(min(min(d, e), min(f, b)), h);
+    float3 mx = max(max(max(d, e), max(f, b)), h);
+    float3 amp = saturate(min(mn, 1.0 - mx) * rcp(max(mx, 1e-4)));
+    amp = sqrt(amp);
+    float s = saturate(sharpness);
+    float peak = -rcp(lerp(8.0, 5.0, s));
+    float3 w = amp * peak * s;
+    float3 outColor = (e + (b + d + f + h) * w) * rcp(1.0 + 4.0 * w);
+    return float4(saturate(outColor), 1.0);
+}
+"#;
+
+unsafe fn compile_hlsl(source: &str, target: PCSTR) -> Option<Vec<u8>> {
+    type D3DCompileFn = unsafe extern "system" fn(
+        *const c_void,
+        usize,
+        PCSTR,
+        *const c_void,
+        *const c_void,
+        PCSTR,
+        PCSTR,
+        u32,
+        u32,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT;
+
+    let module = LoadLibraryW(w!("d3dcompiler_47.dll")).ok()?;
+    let proc = GetProcAddress(module, s!("D3DCompile"))?;
+    let d3d_compile: D3DCompileFn = std::mem::transmute(proc);
+
+    let mut code_ptr: *mut c_void = ptr::null_mut();
+    let mut err_ptr: *mut c_void = ptr::null_mut();
+    let hr = d3d_compile(
+        source.as_ptr().cast(),
+        source.len(),
+        PCSTR::null(),
+        ptr::null(),
+        ptr::null(),
+        s!("main"),
+        target,
+        1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+        0,
+        &mut code_ptr,
+        &mut err_ptr,
+    );
+    if !err_ptr.is_null() {
+        let _err_blob = ID3DBlob::from_raw(err_ptr);
+    }
+    if hr.is_err() || code_ptr.is_null() {
+        return None;
+    }
+    let blob = ID3DBlob::from_raw(code_ptr);
+    let ptr = blob.GetBufferPointer() as *const u8;
+    let len = blob.GetBufferSize();
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    Some(slice::from_raw_parts(ptr, len).to_vec())
+}
+
+impl CasSharpenPass {
+    unsafe fn try_new(device: &ID3D11Device) -> Option<Self> {
+        let vs_bytes = compile_hlsl(CAS_VS_HLSL, s!("vs_5_0"))?;
+        let ps_bytes = compile_hlsl(CAS_PS_HLSL, s!("ps_5_0"))?;
+
+        let mut vs = None;
+        device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).ok()?;
+        let mut ps = None;
+        device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)).ok()?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        device.CreateSamplerState(&samp_desc, Some(&mut sampler)).ok()?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<CasConstants>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cb = None;
+        device.CreateBuffer(&cb_desc, None, Some(&mut cb)).ok()?;
+
+        log::info!("Client D3D11 CAS sharpen shader initialized");
+        Some(Self {
+            vs: vs?,
+            ps: ps?,
+            sampler: sampler?,
+            cb: cb?,
+        })
+    }
+}
+
 /// Hardware H.264 decoder (Media Foundation + DXVA) paired with a zero-copy
 /// D3D11 VideoProcessor NV12 -> BGRA renderer presenting directly to an HWND.
 pub struct D3D11VideoPlayer {
@@ -88,6 +233,12 @@ pub struct D3D11VideoPlayer {
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
     vp: Option<ID3D11VideoProcessor>,
     out_view: Option<ID3D11VideoProcessorOutputView>,
+    cas_pass: Option<CasSharpenPass>,
+    cas_tex: Option<ID3D11Texture2D>,
+    cas_srv: Option<ID3D11ShaderResourceView>,
+    cas_vp_out: Option<ID3D11VideoProcessorOutputView>,
+    back_rtv: Option<ID3D11RenderTargetView>,
+    sharpness: f32,
     vp_src_w: u32,
     vp_src_h: u32,
     vp_dst_w: u32,
@@ -216,6 +367,7 @@ impl D3D11VideoPlayer {
 
         let (mft, dxgi_manager, layout, out_info) =
             Self::create_decoder(&device, init_w.max(640) as usize, init_h.max(480) as usize)?;
+        let cas_pass = CasSharpenPass::try_new(&device);
 
         let player = Self {
             device,
@@ -228,6 +380,12 @@ impl D3D11VideoPlayer {
             vp_enum: None,
             vp: None,
             out_view: None,
+            cas_pass,
+            cas_tex: None,
+            cas_srv: None,
+            cas_vp_out: None,
+            back_rtv: None,
+            sharpness: 0.45,
             vp_src_w: 0,
             vp_src_h: 0,
             vp_dst_w: 0,
@@ -319,7 +477,7 @@ impl D3D11VideoPlayer {
         input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
         input.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
-        input.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+        input.SetUINT64(&MF_MT_FRAME_RATE, (120u64 << 32) | 1)?;
         input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         mft.SetInputType(0, &input, 0)?;
 
@@ -355,6 +513,10 @@ impl D3D11VideoPlayer {
         }
         self.context.ClearState();
         self.out_view = None;
+        self.cas_vp_out = None;
+        self.cas_srv = None;
+        self.cas_tex = None;
+        self.back_rtv = None;
         self.vp = None;
         self.vp_enum = None;
         if self
@@ -366,6 +528,10 @@ impl D3D11VideoPlayer {
             self.back_buffer_h = h;
             self.clear_black();
         }
+    }
+
+    pub fn set_sharpness(&mut self, value: f32) {
+        self.sharpness = value.clamp(0.0, 1.0);
     }
 
     pub fn current_video_size(&self) -> (u32, u32) {
@@ -621,13 +787,13 @@ impl D3D11VideoPlayer {
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
-                Numerator: 60,
+                Numerator: 120,
                 Denominator: 1,
             },
             InputWidth: src_w,
             InputHeight: src_h,
             OutputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
-                Numerator: 60,
+                Numerator: 120,
                 Denominator: 1,
             },
             OutputWidth: self.back_buffer_w,
@@ -678,9 +844,43 @@ impl D3D11VideoPlayer {
             Some(&mut out_view),
         )?;
 
+        let mut cas_tex = None;
+        let mut cas_srv = None;
+        let mut cas_vp_out = None;
+        let mut back_rtv = None;
+        if self.cas_pass.is_some() {
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: self.back_buffer_w,
+                Height: self.back_buffer_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            if self.device.CreateTexture2D(&td, None, Some(&mut cas_tex)).is_ok() {
+                if let Some(ref ctex) = cas_tex {
+                    let _ = self.device.CreateShaderResourceView(ctex, None, Some(&mut cas_srv));
+                    let _ = self.video_device.CreateVideoProcessorOutputView(
+                        ctex,
+                        &vp_enum,
+                        &out_view_desc,
+                        Some(&mut cas_vp_out),
+                    );
+                    let _ = self.device.CreateRenderTargetView(&back_buffer, None, Some(&mut back_rtv));
+                }
+            }
+        }
+
         self.vp_enum = Some(vp_enum);
         self.vp = Some(vp);
         self.out_view = out_view;
+        self.cas_tex = cas_tex;
+        self.cas_srv = cas_srv;
+        self.cas_vp_out = cas_vp_out;
+        self.back_rtv = back_rtv;
         self.vp_src_w = src_w;
         self.vp_src_h = src_h;
         self.vp_dst_w = self.back_buffer_w;
@@ -750,6 +950,17 @@ impl D3D11VideoPlayer {
         self.video_context
             .VideoProcessorSetOutputTargetRect(vp, true, Some(&target_rect));
 
+        let use_cas = self.sharpness > 0.001
+            && self.cas_pass.is_some()
+            && self.cas_vp_out.is_some()
+            && self.cas_srv.is_some()
+            && self.back_rtv.is_some();
+        let target_vp_view = if use_cas {
+            self.cas_vp_out.as_ref().context("cas_vp_out")?
+        } else {
+            out_view
+        };
+
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(in_view)),
@@ -757,9 +968,54 @@ impl D3D11VideoPlayer {
         };
         let blt_res = self
             .video_context
-            .VideoProcessorBlt(vp, out_view, 0, slice::from_ref(&stream));
+            .VideoProcessorBlt(vp, target_vp_view, 0, slice::from_ref(&stream));
         drop(ManuallyDrop::take(&mut stream.pInputSurface));
         blt_res?;
+
+        if use_cas {
+            if let (Some(cas), Some(srv), Some(rtv)) =
+                (&self.cas_pass, &self.cas_srv, &self.back_rtv)
+            {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .context
+                    .Map(&cas.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .is_ok()
+                {
+                    let c = CasConstants {
+                        inv_w: 1.0 / (self.back_buffer_w.max(1) as f32),
+                        inv_h: 1.0 / (self.back_buffer_h.max(1) as f32),
+                        sharpness: self.sharpness,
+                        _pad: 0.0,
+                    };
+                    ptr::copy_nonoverlapping(&c, mapped.pData as *mut CasConstants, 1);
+                    self.context.Unmap(&cas.cb, 0);
+                }
+
+                let vp_rect = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: self.back_buffer_w as f32,
+                    Height: self.back_buffer_h as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context.RSSetViewports(Some(&[vp_rect]));
+                self.context.IASetInputLayout(None);
+                self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                self.context.VSSetShader(&cas.vs, None);
+                self.context.PSSetShader(&cas.ps, None);
+                self.context.PSSetSamplers(0, Some(&[Some(cas.sampler.clone())]));
+                self.context.PSSetConstantBuffers(0, Some(&[Some(cas.cb.clone())]));
+                self.context.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+                self.context.Draw(3, 0);
+                // Unbind SRV immediately so the next frame's VideoProcessorBlt has exclusive write access.
+                self.context.PSSetShaderResources(0, Some(&[None]));
+                self.context.OMSetRenderTargets(None, None);
+            }
+        }
+
         let _ = self
             .swap_chain
             .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
