@@ -182,15 +182,22 @@ final class MacHostServer: ObservableObject {
     }
 
     func refreshEnvironment() {
+        let targetId = virtualDisplay.activeDisplayID ?? CGMainDisplayID()
         let (w, h) = MacScreenCapture.captureSize(
             for: virtualDisplay.activeDisplayID,
             preferred: virtualDisplay.activePixelSize
         )
+        let mode = CGDisplayCopyDisplayMode(targetId)
+        let lw = mode?.width ?? Int(w)
+        let lh = mode?.height ?? Int(h)
+        let pw = mode?.pixelWidth ?? Int(w)
+        let isHiDPI = pw >= lw * 2 && lw > 0
+        let sizeText = isHiDPI ? "\(lw)x\(lh) HiDPI" : "\(w)x\(h)"
         let ifaces = Self.enumerateIPv4Addresses()
         let screenOk = CGPreflightScreenCaptureAccess()
         let axOk = AXIsProcessTrusted()
         DispatchQueue.main.async {
-            self.displaySizeText = "\(w)x\(h)"
+            self.displaySizeText = sizeText
             self.interfaces = ifaces
             self.screenPermissionGranted = screenOk
             self.accessibilityGranted = axOk

@@ -98,6 +98,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = Int(targetW)
         config.height = Int(targetH)
+        config.scalesToFit = true
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.itur_709
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, min(120, fps))))
@@ -122,6 +123,7 @@ final class MacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = Int(captureWidth)
         config.height = Int(captureHeight)
+        config.scalesToFit = true
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.colorSpaceName = CGColorSpace.itur_709
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))

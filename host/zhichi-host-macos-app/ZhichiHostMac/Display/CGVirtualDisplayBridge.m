@@ -38,6 +38,8 @@
     CGDirectDisplayID _displayID;
     NSUInteger _pixelWidth;
     NSUInteger _pixelHeight;
+    NSUInteger _maxPixelsWide;
+    NSUInteger _maxPixelsHigh;
     BOOL _hiDPI;
 }
 
@@ -46,7 +48,82 @@
 @synthesize pixelHeight = _pixelHeight;
 @synthesize hiDPI = _hiDPI;
 
-static id MakeSettings(NSUInteger pixelWidth, NSUInteger pixelHeight, double refreshRate, BOOL hiDPI) {
+static void AddUniqueMode(NSMutableArray *modes,
+                          NSMutableSet<NSString *> *seen,
+                          Class modeCls,
+                          NSUInteger w,
+                          NSUInteger h,
+                          double rate,
+                          NSUInteger maxW,
+                          NSUInteger maxH) {
+    if (w < 640 || h < 480 || w > maxW || h > maxH) {
+        return;
+    }
+    NSString *key = [NSString stringWithFormat:@"%lux%lu", (unsigned long)w, (unsigned long)h];
+    if ([seen containsObject:key]) {
+        return;
+    }
+    id mode = [(id<ZCCGVirtualDisplayMode>)[modeCls alloc] initWithWidth:w
+                                                                  height:h
+                                                             refreshRate:rate];
+    if (mode) {
+        [seen addObject:key];
+        [modes addObject:mode];
+    }
+}
+
+static void AddHiDPIPair(NSMutableArray *modes,
+                         NSMutableSet<NSString *> *seen,
+                         Class modeCls,
+                         NSUInteger logicalW,
+                         NSUInteger logicalH,
+                         double rate,
+                         NSUInteger maxW,
+                         NSUInteger maxH) {
+    NSUInteger lw = logicalW & ~(NSUInteger)1;
+    NSUInteger lh = logicalH & ~(NSUInteger)1;
+    NSUInteger pw = lw * 2;
+    NSUInteger ph = lh * 2;
+    if (pw > maxW || ph > maxH) {
+        return;
+    }
+    // Register both the 2x backing pixel size and 1x logical size so CoreGraphics
+    // exposes a true 2x Retina HiDPI mode for (lw x lh) rather than blurry 1x scaling.
+    AddUniqueMode(modes, seen, modeCls, pw, ph, rate, maxW, maxH);
+    AddUniqueMode(modes, seen, modeCls, lw, lh, rate, maxW, maxH);
+}
+
+static void RecommendedDefaultLogicalSize(NSUInteger pixelWidth,
+                                          NSUInteger pixelHeight,
+                                          BOOL hiDPI,
+                                          NSUInteger *outLogicalW,
+                                          NSUInteger *outLogicalH) {
+    if (!hiDPI) {
+        *outLogicalW = pixelWidth;
+        *outLogicalH = pixelHeight;
+        return;
+    }
+    if (pixelWidth == 2560 && pixelHeight == 1600) {
+        // 1680x1050 @2x (3360x2100 -> downsampled to 2560x1600): sharp Retina + spacious workspace.
+        *outLogicalW = 1680;
+        *outLogicalH = 1050;
+        return;
+    }
+    if (pixelWidth == 2560 && pixelHeight == 1440) {
+        *outLogicalW = 1600;
+        *outLogicalH = 900;
+        return;
+    }
+    *outLogicalW = pixelWidth / 2;
+    *outLogicalH = pixelHeight / 2;
+}
+
+static id MakeSettings(NSUInteger pixelWidth,
+                       NSUInteger pixelHeight,
+                       double refreshRate,
+                       BOOL hiDPI,
+                       NSUInteger maxW,
+                       NSUInteger maxH) {
     Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
     Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
     if (!modeCls || !settingsCls) {
@@ -54,25 +131,52 @@ static id MakeSettings(NSUInteger pixelWidth, NSUInteger pixelHeight, double ref
     }
 
     NSMutableArray *modes = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     double rate = refreshRate > 1.0 ? refreshRate : 60.0;
 
     if (hiDPI && pixelWidth >= 1280 && pixelHeight >= 720) {
-        NSUInteger logicalW = pixelWidth / 2;
-        NSUInteger logicalH = pixelHeight / 2;
-        id retinaMode = [(id<ZCCGVirtualDisplayMode>)[modeCls alloc] initWithWidth:logicalW
-                                                                            height:logicalH
-                                                                       refreshRate:rate];
-        if (retinaMode) {
-            [modes addObject:retinaMode];
+        NSUInteger defW = 0, defH = 0;
+        RecommendedDefaultLogicalSize(pixelWidth, pixelHeight, YES, &defW, &defH);
+        AddHiDPIPair(modes, seen, modeCls, defW, defH, rate, maxW, maxH);
+
+        if (pixelWidth == 2560 && pixelHeight == 1600) {
+            // Complete 16:10 Retina HiDPI ladder (all rendered at true 2x and cleanly downsampled to 2560x1600)
+            const NSUInteger ladder[][2] = {
+                {1920, 1200}, // 2x = 3840x2400
+                {1728, 1080}, // 2x = 3456x2160 (MacBook Pro 16" native)
+                {1680, 1050}, // 2x = 3360x2100
+                {1600, 1000}, // 2x = 3200x2000
+                {1440,  900}, // 2x = 2880x1800
+                {1280,  800}, // 2x = 2560x1600
+            };
+            for (size_t i = 0; i < sizeof(ladder) / sizeof(ladder[0]); i++) {
+                AddHiDPIPair(modes, seen, modeCls, ladder[i][0], ladder[i][1], rate, maxW, maxH);
+            }
+        } else if (pixelWidth == 2560 && pixelHeight == 1440) {
+            // Complete 16:9 2K Retina HiDPI ladder
+            const NSUInteger ladder[][2] = {
+                {1920, 1080}, // 2x = 3840x2160
+                {1792, 1008}, // 2x = 3584x2016
+                {1600,  900}, // 2x = 3200x1800
+                {1440,  810}, // 2x = 2880x1620
+                {1280,  720}, // 2x = 2560x1440
+            };
+            for (size_t i = 0; i < sizeof(ladder) / sizeof(ladder[0]); i++) {
+                AddHiDPIPair(modes, seen, modeCls, ladder[i][0], ladder[i][1], rate, maxW, maxH);
+            }
+        } else {
+            // Generic aspect-preserving HiDPI ladder for iPad Air / 3K / 4K / custom displays
+            const double factors[] = {0.75, 0.675, 0.65625, 0.625, 0.5625, 0.50};
+            for (size_t i = 0; i < sizeof(factors) / sizeof(factors[0]); i++) {
+                NSUInteger lw = ((NSUInteger)llround((double)pixelWidth * factors[i])) & ~(NSUInteger)1;
+                NSUInteger lh = ((NSUInteger)llround((double)pixelHeight * factors[i])) & ~(NSUInteger)1;
+                AddHiDPIPair(modes, seen, modeCls, lw, lh, rate, maxW, maxH);
+            }
         }
     }
 
-    id nativeMode = [(id<ZCCGVirtualDisplayMode>)[modeCls alloc] initWithWidth:pixelWidth
-                                                                        height:pixelHeight
-                                                                   refreshRate:rate];
-    if (nativeMode) {
-        [modes addObject:nativeMode];
-    }
+    // Always include native 1x resolution as well
+    AddUniqueMode(modes, seen, modeCls, pixelWidth, pixelHeight, rate, maxW, maxH);
 
     id<ZCCGVirtualDisplaySettings> settings = [[settingsCls alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;
@@ -90,9 +194,14 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
         return;
     }
 
-    CGDisplayModeRef bestMode = NULL;
-    NSUInteger targetLogicalW = wantHiDPI ? (targetPixelW / 2) : targetPixelW;
-    NSUInteger targetLogicalH = wantHiDPI ? (targetPixelH / 2) : targetPixelH;
+    NSUInteger targetLogicalW = 0, targetLogicalH = 0;
+    RecommendedDefaultLogicalSize(targetPixelW, targetPixelH, wantHiDPI, &targetLogicalW, &targetLogicalH);
+    NSUInteger desiredBackingW = wantHiDPI ? (targetLogicalW * 2) : targetPixelW;
+    NSUInteger desiredBackingH = wantHiDPI ? (targetLogicalH * 2) : targetPixelH;
+
+    CGDisplayModeRef exactMode = NULL;
+    CGDisplayModeRef fallbackHiDPI = NULL;
+    CGDisplayModeRef fallbackNative = NULL;
 
     CFIndex count = CFArrayGetCount(modes);
     for (CFIndex i = 0; i < count; i++) {
@@ -102,17 +211,21 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
         size_t lw = CGDisplayModeGetWidth(m);
         size_t lh = CGDisplayModeGetHeight(m);
 
-        if (pw == targetPixelW && ph == targetPixelH && lw == targetLogicalW && lh == targetLogicalH) {
-            bestMode = m;
+        if (pw == desiredBackingW && ph == desiredBackingH && lw == targetLogicalW && lh == targetLogicalH) {
+            exactMode = m;
             break;
         }
-        if (!bestMode && pw == targetPixelW && ph == targetPixelH) {
-            bestMode = m;
+        if (wantHiDPI && !fallbackHiDPI && pw == targetPixelW && ph == targetPixelH && lw == targetPixelW / 2 && lh == targetPixelH / 2) {
+            fallbackHiDPI = m;
+        }
+        if (!fallbackNative && pw == targetPixelW && ph == targetPixelH) {
+            fallbackNative = m;
         }
     }
 
-    if (bestMode) {
-        CGDisplaySetDisplayMode(displayID, bestMode, NULL);
+    CGDisplayModeRef chosen = exactMode ?: (fallbackHiDPI ?: fallbackNative);
+    if (chosen) {
+        CGDisplaySetDisplayMode(displayID, chosen, NULL);
     }
     CFRelease(modes);
 }
@@ -139,9 +252,10 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
         return nil;
     }
 
-    // Reserve 3840x2400 max pixel canvas so resolution switches can happen live in-place.
-    unsigned int maxW = (unsigned int)MAX((NSUInteger)3840, pixelWidth);
-    unsigned int maxH = (unsigned int)MAX((NSUInteger)2400, pixelHeight);
+    // Reserve up to 5120x3200 (or 6016x3384 for 4K) so 1920x1200@2x (3840x2400) and
+    // 1728x1080@2x / 1680x1050@2x can all run as genuine 2x Retina HiDPI modes.
+    unsigned int maxW = (unsigned int)MIN((NSUInteger)6016, MAX((NSUInteger)5120, pixelWidth * 2));
+    unsigned int maxH = (unsigned int)MIN((NSUInteger)3384, MAX((NSUInteger)3200, pixelHeight * 2));
 
     id<ZCCGVirtualDisplayDescriptor> desc = [[descCls alloc] init];
     desc.name = name.length > 0 ? name : @"Zhichi Virtual Display";
@@ -170,7 +284,7 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
         return nil;
     }
 
-    id settings = MakeSettings(pixelWidth, pixelHeight, refreshRate, hiDPI);
+    id settings = MakeSettings(pixelWidth, pixelHeight, refreshRate, hiDPI, maxW, maxH);
     if (!settings || ![display applySettings:settings]) {
         if (error) {
             *error = [NSError errorWithDomain:@"ZhichiHostMac"
@@ -184,6 +298,8 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
     _displayID = display.displayID;
     _pixelWidth = pixelWidth;
     _pixelHeight = pixelHeight;
+    _maxPixelsWide = maxW;
+    _maxPixelsHigh = maxH;
     _hiDPI = hiDPI;
 
     SelectBestDisplayMode(_displayID, pixelWidth, pixelHeight, hiDPI);
@@ -195,15 +311,15 @@ static void SelectBestDisplayMode(CGDirectDisplayID displayID, NSUInteger target
             refreshRate:(double)refreshRate
                   hiDPI:(BOOL)hiDPI
                   error:(NSError * _Nullable * _Nullable)error {
-    if (!_display) {
+    if (!_display || pixelWidth > _maxPixelsWide || pixelHeight > _maxPixelsHigh) {
         if (error) {
             *error = [NSError errorWithDomain:@"ZhichiHostMac"
                                          code:-13
-                                     userInfo:@{ NSLocalizedDescriptionKey : @"虚拟显示器未初始化" }];
+                                     userInfo:@{ NSLocalizedDescriptionKey : @"需要重建虚拟显示器" }];
         }
         return NO;
     }
-    id settings = MakeSettings(pixelWidth, pixelHeight, refreshRate, hiDPI);
+    id settings = MakeSettings(pixelWidth, pixelHeight, refreshRate, hiDPI, _maxPixelsWide, _maxPixelsHigh);
     if (!settings || ![_display applySettings:settings]) {
         if (error) {
             *error = [NSError errorWithDomain:@"ZhichiHostMac"
