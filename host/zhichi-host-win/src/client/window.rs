@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
     SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITOR_DEFAULTTONEAREST,
-    MonitorFromWindow, GetMonitorInfoW, MONITORINFO, PAINTSTRUCT, TRANSPARENT,
+    MonitorFromPoint, MonitorFromWindow, GetMonitorInfoW, MONITORINFO, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -181,7 +181,7 @@ impl ViewerState {
     }
 
     fn is_relative_mouse_active(&self) -> bool {
-        self.relative_mouse_lock || (self.pressed_buttons & (BTN_RIGHT | BTN_MIDDLE)) != 0
+        self.relative_mouse_lock
     }
 
     fn capture_relative_anchor(&mut self) {
@@ -351,8 +351,8 @@ impl ViewerState {
             return;
         }
         let rel_active = self.is_relative_mouse_active();
-        let left_drag = (self.pressed_buttons & BTN_LEFT) != 0;
-        if !rel_active && !left_drag {
+        let any_drag = self.pressed_buttons != 0;
+        if !rel_active && !any_drag {
             return;
         }
 
@@ -384,23 +384,45 @@ impl ViewerState {
             if rel_active {
                 self.enqueue_relative_mouse(dx, dy);
                 self.recenter_cursor_if_needed();
-            } else if left_drag {
-                // During left-drag (e.g. Alt+Left orbit), keep exact 1:1 absolute tracking inside
-                // the viewport and only spill over into relative deltas when pinned at an edge.
+            } else if any_drag {
+                // During any button drag (left/right/middle), keep exact 1:1 absolute tracking
+                // inside the viewport so releasing never snaps back, and spill over into relative
+                // deltas only when pinned at the viewport or local monitor edge.
+                let mut edge_x = false;
+                let mut edge_y = false;
                 if let Some((lx, ly)) = self.last_sent_mouse {
                     if let Some(session) = &self.session {
                         let snap = session.snapshot();
                         let max_x = snap.remote_w.saturating_sub(1) as i32;
                         let max_y = snap.remote_h.saturating_sub(1) as i32;
-                        let edge_x = (lx <= 0 && dx < 0) || (lx >= max_x && dx > 0);
-                        let edge_y = (ly <= 0 && dy < 0) || (ly >= max_y && dy > 0);
-                        if edge_x || edge_y {
-                            self.enqueue_relative_mouse(
-                                if edge_x { dx } else { 0 },
-                                if edge_y { dy } else { 0 },
-                            );
+                        edge_x = (lx <= 0 && dx < 0) || (lx >= max_x && dx > 0);
+                        edge_y = (ly <= 0 && dy < 0) || (ly >= max_y && dy > 0);
+                    }
+                }
+                if !edge_x || !edge_y {
+                    let mut cur = POINT::default();
+                    if GetCursorPos(&mut cur).is_ok() {
+                        let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                            let r = mi.rcMonitor;
+                            if (cur.x <= r.left && dx < 0) || (cur.x >= r.right - 1 && dx > 0) {
+                                edge_x = true;
+                            }
+                            if (cur.y <= r.top && dy < 0) || (cur.y >= r.bottom - 1 && dy > 0) {
+                                edge_y = true;
+                            }
                         }
                     }
+                }
+                if edge_x || edge_y {
+                    self.enqueue_relative_mouse(
+                        if edge_x { dx } else { 0 },
+                        if edge_y { dy } else { 0 },
+                    );
                 }
             }
         }
